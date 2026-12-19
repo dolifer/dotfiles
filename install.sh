@@ -347,12 +347,29 @@ EOF
   track "📁" "pj — ${shown}, depth ${depth}"
 }
 
-# --- macOS defaults ---
+# --- macOS defaults: applied when scripts/macos.sh is new or changed, not on every update ---
+MACOS_STAMP="$HOME/.config/dotfiles/macos.sha"
+
 setup_macos() {
   step "🍎 macOS defaults"
-  bash "$DOTFILES/scripts/macos.sh" 2>/dev/null | indent
-  ok "Applied"
-  track "🍎" "macOS defaults — applied"
+
+  local sum
+  sum=$(shasum -a 256 "$DOTFILES/scripts/macos.sh" | cut -d' ' -f1)
+  if [[ -f "$MACOS_STAMP" && "$(< "$MACOS_STAMP")" == "$sum" ]]; then
+    skip "Unchanged since last applied ${DIM}(re-apply: bash ~/.dotfiles/scripts/macos.sh)${RESET}"
+    track "🍎" "macOS defaults — unchanged"
+    return
+  fi
+
+  if bash "$DOTFILES/scripts/macos.sh" 2>/dev/null | indent; then
+    mkdir -p "$(dirname "$MACOS_STAMP")"
+    echo "$sum" > "$MACOS_STAMP"
+    ok "Applied"
+    track "🍎" "macOS defaults — applied"
+  else
+    warn "Some defaults failed ${DIM}(see: bash ~/.dotfiles/scripts/macos.sh)${RESET}"
+    track "⚠️" "macOS defaults — failed"
+  fi
 }
 
 # --- Git commit signing ---
