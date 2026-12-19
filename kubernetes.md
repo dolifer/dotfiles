@@ -1,25 +1,31 @@
 # Running Kubernetes locally
 
-## Dashboard
+## Cluster
 
-### Deploy
+OrbStack runs a local single-node cluster: turn on Kubernetes in OrbStack's settings, then
 
 ```shell
-kubectl apply -f https://raw.githubusercontent.com/kubernetes/dashboard/v2.0.0/aio/deploy/recommended.yaml
+kubectx orbstack   # switch kubectl to it (kubectx comes from the Brewfile)
+kubectl get nodes
 ```
 
-### Proxy
+## Looking at a cluster
+
+The old Kubernetes Dashboard is retired; the Kubernetes project points to [Headlamp](https://headlamp.dev) instead
+([announcement](https://kubernetes.io/blog/2026/06/01/dashboard-to-headlamp/)). Desktop apps need nothing
+installed in the cluster: they read `~/.kube/config` and work with every context in it.
+
+- **Freelens** is already installed (Brewfile). Open it and pick a context.
+- **Headlamp**, if you want the officially recommended one: `brew install --cask headlamp`.
+- From the terminal: `kubectl get pods -A`, `kubectl describe pod <name>`, `kubectl logs -f <pod>`.
+
+## A token for a service account
+
+Service accounts no longer get a long-lived token secret (Kubernetes 1.24+). Ask for a short-lived one:
 
 ```shell
-kubectl proxy
-```
-
-Kubectl will make Dashboard available at http://localhost:8001/api/v1/namespaces/kubernetes-dashboard/services/https:kubernetes-dashboard:/proxy/.
-
-### Get token
-
-```shell
-kubectl -n kube-system describe secret $(kubectl -n kube-system get secret | awk '/^deployment-controller-token-/{print $1}') | awk '$1=="token:"{print $2}'
+kubectl -n <namespace> create serviceaccount <name>
+kubectl -n <namespace> create token <name> --duration=1h
 ```
 
 ## Expose deployment
