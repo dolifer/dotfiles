@@ -26,7 +26,7 @@ pj github         # plain folders work too: cd into ~/projects/github
 pj                 # go to ~/projects and show the colored help
 pj pick            # choose from all projects with fzf
 pj dotfiles -e     # cd and open in Zed; -f opens Fork, -w the remote in the browser
-pj add <url> -g    # clone into ~/projects and cd in; every command prints next-step hints
+pj add <url> -g    # clone and cd in (--in <folder> picks the folder); every command prints next-step hints
 pj help            # all subcommands: add, link, unlink, ls, clean, index
 ```
 
@@ -41,7 +41,7 @@ pj drop            # delete it instead (asks first)
 pj prune 30        # delete sandbox projects untouched for 30 days (asks first)
 ```
 
-The index rebuilds itself when it is a day old or a name is not found. An exact name always wins; when a repo and a folder match equally well (`pj git` with a `github` folder and a `gitops` repo), the fzf picker asks which one. Install asks once for your projects folder and how many levels deep the repos sit (it suggests the depth it finds, e.g. 2 for `~/projects/github/<repo>`) and saves the answers to `~/.config/dotfiles/pj.zsh`; delete that file and run install again to be asked again. Set `PJ_ROOTS`, `PJ_DEPTH`, `PJ_SANDBOX`, `PJ_EDITOR` or `PJ_GIT_GUI` in `~/.zshrc.local` to override anything; the sandbox defaults to `sandbox` inside the projects folder. Run `zsh tests/pj.zsh` after changing `pj`.
+The index rebuilds itself when it is a day old or a name is not found. An exact name always wins; when a repo and a folder match equally well (`pj git` with a `github` folder and a `gitops` repo), the fzf picker asks which one. Install asks once for your projects folder and how many levels deep the repos sit (it suggests the depth it finds, e.g. 2 for `~/projects/github/<repo>`) and saves the answers to `~/.config/dotfiles/pj.zsh`; delete that file and run install again to be asked again. Set `PJ_ROOTS`, `PJ_DEPTH`, `PJ_SANDBOX`, `PJ_EDITOR` or `PJ_GIT_GUI` in `~/.zshrc.local` to override anything; the sandbox defaults to `sandbox` inside the projects folder. When repos sit more than one level deep, `pj add` and `pj keep` put a repo into the folder named after its remote's host (`github.com` → `~/projects/github`, `gitlab.acme.io` → `~/projects/gitlab`) if that folder exists; otherwise fzf asks which folder (or the top level). `--in <folder>` skips both. Run `zsh tests/pj.zsh` after changing `pj`.
 
 ## Quick bootstrap (fresh machine)
 
@@ -61,6 +61,8 @@ dot status     # what you've changed; dot diff to see it
 dot doctor     # check tools, links, git identity; re-checks the signing key
 dot cd         # jump into the repo
 ```
+
+Install applies the macOS defaults in `scripts/macos.sh` (and restarts Finder) only when that script is new or has changed since the last run; `bash ~/.dotfiles/scripts/macos.sh` re-applies them by hand.
 
 ## Home and work machines
 

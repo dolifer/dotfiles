@@ -122,6 +122,38 @@ expect_cd fresh "$P/fresh"
 builtin cd "$TMP"
 pj link notes >/dev/null 2>&1 && fail "pj link refuses a folder" || ok "pj link refuses a folder"
 
+# --- where pj add / pj keep put repos (PJ_DEPTH=2) ---
+expect_target() {  # expect_target <label> <expected dir> <url> [in]
+  local got; got=$(_pj_target_dir "$3" "${4-}" 2>/dev/null)
+  [[ "$got" == "$2" ]] && ok "$1" || fail "$1" "got ${got#$HOME/}"
+}
+[[ "$(_pj_remote_host git@github.com:o/r.git) $(_pj_remote_host ssh://git@gitlab.acme.io:2222/o/r) $(_pj_remote_host https://tok@github.com/o/r)" \
+   == "github.com gitlab.acme.io github.com" ]] && ok "remote host parsing" || fail "remote host parsing"
+groups=$(_pj_group_dirs)
+[[ "$groups" == "$P/fresh"$'\n'"$P/github"$'\n'"$P/notes"$'\n'"$P/work" ]] \
+  && ok "group folders skip repos and the sandbox" || fail "group folders skip repos and the sandbox" "$groups"
+expect_target "github.com remote goes into github/" "$P/github" git@github.com:dolifer/new.git
+expect_target "www. prefix is ignored"               "$P/github" https://www.github.com/dolifer/new
+expect_target "--in wins"                            "$P/work"   git@github.com:dolifer/new.git work
+expect_target "unknown host without fzf: top level"  "$P"        git@gitlab.com:work/new.git
+PJ_DEPTH=1 expect_target "PJ_DEPTH=1: top level"     "$P"        git@github.com:dolifer/new.git
+
+# pj keep moves a sandbox project with a github origin into github/
+mkrepo "$P/sandbox/keeper" git@github.com:dolifer/keeper.git
+builtin cd "$TMP"
+pj keep keeper >/dev/null 2>&1
+[[ -d "$P/github/keeper" && ! -e "$P/sandbox/keeper" ]] \
+  && ok "pj keep puts a github repo in github/" || fail "pj keep puts a github repo in github/"
+mkrepo "$P/sandbox/scratchy"
+pj keep scratchy --in notes >/dev/null 2>&1
+[[ -d "$P/notes/scratchy" ]] && ok "pj keep --in notes" || fail "pj keep --in notes"
+
+# pj add clones a github repo into github/
+mkrepo "$TMP/src/clonee"; git -C "$TMP/src/clonee" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+git -C "$TMP/src/clonee" remote add origin "$TMP/src/clonee"
+pj add "$TMP/src/clonee" --in github >/dev/null 2>&1
+[[ -d "$P/github/clonee/.git" ]] && ok "pj add --in github clones there" || fail "pj add --in github clones there"
+
 print
 print "$passes passed, $fails failed"
 (( fails == 0 ))
