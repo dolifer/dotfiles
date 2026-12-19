@@ -565,8 +565,8 @@ _pj_cmd_link() {
     return 1
   fi
 
-  local branch="$2"
-  local hit=$(_pj_find "${1%/}") || return 1
+  local branch="$2" hit
+  hit=$(_pj_find "${1%/}") || return 1
   local project="${hit%%$'\t'*}"
   local repo_path="${hit#*$'\t'}"
 
