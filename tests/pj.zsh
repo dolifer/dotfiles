@@ -140,10 +140,12 @@ expect_target() {  # expect_target <label> <expected dir> <url> [in]
 groups=$(_pj_group_dirs)
 [[ "$groups" == "$P/fresh"$'\n'"$P/github"$'\n'"$P/notes"$'\n'"$P/work" ]] \
   && ok "group folders skip repos and the sandbox" || fail "group folders skip repos and the sandbox" "$groups"
-expect_target "github.com remote goes into github/" "$P/github" git@github.com:dolifer/new.git
+expect_target "no terminal: host folder github/" "$P/github" git@github.com:dolifer/new.git
 expect_target "www. prefix is ignored"               "$P/github" https://www.github.com/dolifer/new
 expect_target "--in wins"                            "$P/work"   git@github.com:dolifer/new.git work
-expect_target "unknown host without fzf: top level"  "$P"        git@gitlab.com:work/new.git
+expect_target "no terminal, unknown host: top level" "$P"        git@gitlab.com:work/new.git
+[[ "$(_pj_resolve_folder .) $(_pj_resolve_folder crm/new/) $(_pj_resolve_folder '~/x') $(_pj_resolve_folder /opt/y)" \
+   == "$P $P/crm/new $HOME/x /opt/y" ]] && ok "typed folder answers resolve" || fail "typed folder answers resolve"
 PJ_DEPTH=1 expect_target "PJ_DEPTH=1: top level"     "$P"        git@github.com:dolifer/new.git
 
 # The current folder directs placement, at any depth

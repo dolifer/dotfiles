@@ -519,16 +519,17 @@ _pj_depth_warn() {
 }
 
 # Folder a new repo goes into, for remote $1 (may be empty); $2 is an explicit --in folder.
-#   --in <folder>                    that folder under the first root
+#   --in <folder>                    that folder under the first root (created if new)
 #   run from a folder under the root the current folder (any depth), e.g. ~/projects/crm
-#   PJ_DEPTH=1                       the first root itself
-#   a group folder named after the   github.com -> github, gitlab.acme.io -> gitlab
-#   remote's host exists
-#   otherwise                        fzf asks which group folder (or the top level)
+#   PJ_DEPTH=1, no group folders     the first root itself
+#   otherwise                        ask: fzf over the group folders (or a typed new path),
+#                                    the one named after the remote's host first
+#                                    (github.com -> github); without a terminal, that
+#                                    host folder if it exists, else the top level
 _pj_target_dir() {
   local root="${PJ_ROOTS[1]}" url="$1" in="$2" dir
   if [[ -n "$in" ]]; then
-    dir="$root/${${in#/}%/}"
+    dir=$(_pj_resolve_folder "$in")
     _pj_depth_warn "$dir"
     print -r -- "$dir"
     return
@@ -538,25 +539,58 @@ _pj_target_dir() {
     print -r -- "$dir"
     return
   fi
-  (( PJ_DEPTH > 1 )) || { print -r -- "$root"; return }
 
   local -a labels groups
+  groups=(${(f)"$(_pj_group_dirs)"})
+  (( PJ_DEPTH > 1 || ${#groups} )) || { print -r -- "$root"; return }
+
+  # Suggestion: the host-named group folder when there is one
+  local suggest="$root"
   labels=(${(s:.:)$(_pj_remote_host "$url")})
   labels=(${labels:#(www|ssh|git)})
-  groups=(${(f)"$(_pj_group_dirs)"})
-  if [[ -n "${labels[1]}" ]] && (( ${groups[(Ie)$root/${labels[1]}]} )); then
-    print -r -- "$root/${labels[1]}"
+  [[ -n "${labels[1]}" ]] && (( ${groups[(Ie)$root/${labels[1]}]} )) && suggest="$root/${labels[1]}"
+
+  if [[ ! -t 2 ]] || ! (: < /dev/tty) 2>/dev/null; then
+    print -r -- "$suggest"   # nobody to ask
     return
   fi
 
-  if (( ! ${#groups} )) || ! _exists fzf; then
-    print -r -- "$root"
-    return
+  local top="." shown="${root/#$HOME/~}" repo="${${url:t}%.git}" answer
+  local -a choices
+  [[ "$suggest" != "$root" ]] && choices=("${suggest#$root/}")
+  choices+=("$top" ${${groups[@]#$root/}:#${suggest#$root/}})
+
+  if _exists fzf; then
+    local res rc
+    res=$(print -rl -- "${choices[@]}" |
+      fzf --height=40% --reverse --no-multi --print-query \
+          --prompt="put ${repo:-it} in ${shown}/" \
+          --header="Enter picks a folder (. = ${shown}); type a new path and Enter to create it")
+    rc=$?
+    (( rc <= 1 )) || return 1                            # Esc / Ctrl-C (1 = typed path, no match)
+    local -a out=("${(@f)res}")
+    answer="${out[2]:-${out[1]}}"                        # the pick, else the typed path
+    [[ -n "$answer" ]] || return 1
+  else
+    read -r "answer?  put ${repo:-it} in ${shown}/ [${choices[1]}]: " < /dev/tty || return 1
+    answer="${answer:-${choices[1]}}"
   fi
-  local top="(top level: ${root/#$HOME/~})" choice
-  choice=$(print -rl -- "$top" "${groups[@]#$root/}" |
-    fzf --height=40% --reverse --prompt="put ${url:t:r} in> " --no-multi) || return 1
-  [[ "$choice" == "$top" ]] && print -r -- "$root" || print -r -- "$root/$choice"
+
+  dir=$(_pj_resolve_folder "$answer")
+  _pj_depth_warn "$dir"
+  print -r -- "$dir"
+}
+
+# A folder answer as a full path: "." is the first root, ~/x and /x are taken as given,
+# anything else is relative to the first root
+_pj_resolve_folder() {
+  local f="${1%/}" root="${PJ_ROOTS[1]}"
+  case "$f" in
+    .|'') print -r -- "$root" ;;
+    \~|\~/*) print -r -- "$HOME${f#\~}" ;;
+    /*)   print -r -- "$f" ;;
+    *)    print -r -- "$root/${f#./}" ;;
+  esac
 }
 
 # Move a sandbox project into the first project root and index it
