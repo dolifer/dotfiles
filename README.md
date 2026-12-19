@@ -20,11 +20,12 @@ Features
 `pj` indexes git repos and plain folders under `~/projects` and jumps to them by name.
 
 ```sh
-pj dotfiles        # cd into the repo (exact, prefix or substring match)
+pj dotfiles        # cd into the repo (exact, prefix, substring, then fuzzy: pj dtf)
 pj dot             # several matches open an fzf picker
 pj github         # plain folders work too: cd into ~/projects/github
 pj                 # go to ~/projects and show the colored help
 pj pick            # choose from all projects with fzf
+pj ls ngq          # list projects, filtered the same way; Tab completes names fuzzily too
 pj dotfiles -e     # cd and open in Zed; -f opens Fork, -w the remote in the browser
 pj add <url> -g    # clone and cd in (into the current folder under ~/projects, or --in <folder>); every command prints next-step hints
 pj help            # all subcommands: add, link, unlink, ls, clean, index

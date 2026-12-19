@@ -93,6 +93,8 @@ expect_cd ngq    "$P/github/ngql"     # repo, prefix
 expect_cd gql    "$P/github/ngql"     # repo, substring
 expect_cd work   "$P/work"            # folder that only holds repos
 expect_cd work--dot "$P/work/dotfiles"
+expect_cd ngl    "$P/github/ngql"     # fuzzy: letters in order
+expect_cd gtps   "$P/github/gitops"   # fuzzy
 expect_miss nope
 
 # A repo and a folder that match equally well: pj asks instead of picking
@@ -117,6 +119,12 @@ expect_cd fresh "$P/fresh"
 # pj ls marks folders
 [[ "$(pj ls)" == *"~/projects/github "*"(folder)"* ]] \
   && ok "pj ls marks folders" || fail "pj ls marks folders" "$(pj ls)"
+
+# pj ls <query> filters with the same tiers
+out=$(pj ls ngl)
+[[ "$out" == *ngql* && "$out" != *gitops* && "$out" != *notes* ]] \
+  && ok "pj ls ngl lists only ngql" || fail "pj ls ngl lists only ngql" "$out"
+pj ls zzzz >/dev/null 2>&1 && fail "pj ls zzzz fails" || ok "pj ls zzzz fails"
 
 # pj link refuses a folder
 builtin cd "$TMP"
@@ -166,6 +174,26 @@ pj add "$TMP/src/clonee" --in github >/dev/null 2>&1
 builtin cd "$P/crm"; rm -rf "$P/github/clonee"
 pj add "$TMP/src/clonee" >/dev/null 2>&1
 [[ -d "$P/crm/clonee/.git" ]] && ok "pj add from crm/ clones into crm/" || fail "pj add from crm/ clones into crm/"
+
+# --- Tab completion, through a real interactive zsh (zpty) ---
+zmodload zsh/zpty
+# expect_tab <typed> <line after Tab>
+expect_tab() {
+  zpty pjc "PS1='> ' HOME='$HOME' zsh -f -i"
+  zpty -w pjc "autoload -Uz compinit; compinit -u -D; PJ_DEPTH=2; source '$REPO/.zsh/aliases.zsh'"
+  zpty -w -n pjc "$1"$'\t'
+  sleep 1
+  local out all=""
+  while zpty -r -t pjc out 2>/dev/null; do all+=$out; done
+  zpty -d pjc
+  all=$(print -rn -- "$all" | sed -E $'s/\x1b\\[[0-9;?]*[A-Za-z]//g')
+  while [[ "$all" == *?$'\b'* ]]; do all=${all/?$'\b'/}; done   # apply backspaces
+  [[ "$all" == *"$2"* ]] && ok "Tab: $1 -> $2" || fail "Tab: $1 -> $2" "${(q+)${all[-80,-1]}}"
+}
+expect_tab "pj ngl"    "pj ngql"
+expect_tab "pj NGQ"    "pj ngql"
+expect_tab "pj ls gtp" "pj ls gitops"
+expect_tab "pj link gtp" "pj link gitops"
 
 print
 print "$passes passed, $fails failed"
