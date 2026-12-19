@@ -93,6 +93,8 @@ expect_cd ngq    "$P/github/ngql"     # repo, prefix
 expect_cd gql    "$P/github/ngql"     # repo, substring
 expect_cd work   "$P/work"            # folder that only holds repos
 expect_cd work--dot "$P/work/dotfiles"
+expect_cd ngl    "$P/github/ngql"     # fuzzy: letters in order
+expect_cd gtps   "$P/github/gitops"   # fuzzy
 expect_miss nope
 
 # A repo and a folder that match equally well: pj asks instead of picking
@@ -118,9 +120,82 @@ expect_cd fresh "$P/fresh"
 [[ "$(pj ls)" == *"~/projects/github "*"(folder)"* ]] \
   && ok "pj ls marks folders" || fail "pj ls marks folders" "$(pj ls)"
 
+# pj ls <query> filters with the same tiers
+out=$(pj ls ngl)
+[[ "$out" == *ngql* && "$out" != *gitops* && "$out" != *notes* ]] \
+  && ok "pj ls ngl lists only ngql" || fail "pj ls ngl lists only ngql" "$out"
+pj ls zzzz >/dev/null 2>&1 && fail "pj ls zzzz fails" || ok "pj ls zzzz fails"
+
 # pj link refuses a folder
 builtin cd "$TMP"
 pj link notes >/dev/null 2>&1 && fail "pj link refuses a folder" || ok "pj link refuses a folder"
+
+# --- where pj add / pj keep put repos (PJ_DEPTH=2) ---
+expect_target() {  # expect_target <label> <expected dir> <url> [in]
+  local got; got=$(_pj_target_dir "$3" "${4-}" 2>/dev/null)
+  [[ "$got" == "$2" ]] && ok "$1" || fail "$1" "got ${got#$HOME/}"
+}
+[[ "$(_pj_remote_host git@github.com:o/r.git) $(_pj_remote_host ssh://git@gitlab.acme.io:2222/o/r) $(_pj_remote_host https://tok@github.com/o/r)" \
+   == "github.com gitlab.acme.io github.com" ]] && ok "remote host parsing" || fail "remote host parsing"
+groups=$(_pj_group_dirs)
+[[ "$groups" == "$P/fresh"$'\n'"$P/github"$'\n'"$P/notes"$'\n'"$P/work" ]] \
+  && ok "group folders skip repos and the sandbox" || fail "group folders skip repos and the sandbox" "$groups"
+expect_target "no terminal: host folder github/" "$P/github" git@github.com:dolifer/new.git
+expect_target "www. prefix is ignored"               "$P/github" https://www.github.com/dolifer/new
+expect_target "--in wins"                            "$P/work"   git@github.com:dolifer/new.git work
+expect_target "no terminal, unknown host: top level" "$P"        git@gitlab.com:work/new.git
+[[ "$(_pj_resolve_folder .) $(_pj_resolve_folder crm/new/) $(_pj_resolve_folder '~/x') $(_pj_resolve_folder /opt/y)" \
+   == "$P $P/crm/new $HOME/x /opt/y" ]] && ok "typed folder answers resolve" || fail "typed folder answers resolve"
+PJ_DEPTH=1 expect_target "PJ_DEPTH=1: top level"     "$P"        git@github.com:dolifer/new.git
+
+# The current folder directs placement, at any depth
+mkdir -p "$P/crm/clients"
+builtin cd "$P/crm";          expect_target "cwd crm/ wins over the host"   "$P/crm"   git@github.com:dolifer/new.git
+builtin cd "$P/github/ngql";  expect_target "cwd inside a repo is ignored"  "$P/github" git@github.com:dolifer/new.git
+builtin cd "$P";              expect_target "cwd at the root is ignored"    "$P/github" git@github.com:dolifer/new.git
+builtin cd "$P/crm/clients"
+warn=$(_pj_target_dir git@github.com:o/r.git 2>&1 >/dev/null)
+[[ "$warn" == *"3 levels deep but PJ_DEPTH is 2"* ]] && ok "deeper than PJ_DEPTH warns" || fail "deeper than PJ_DEPTH warns" "$warn"
+builtin cd "$TMP"
+
+# pj keep moves a sandbox project with a github origin into github/
+mkrepo "$P/sandbox/keeper" git@github.com:dolifer/keeper.git
+builtin cd "$TMP"
+pj keep keeper >/dev/null 2>&1
+[[ -d "$P/github/keeper" && ! -e "$P/sandbox/keeper" ]] \
+  && ok "pj keep puts a github repo in github/" || fail "pj keep puts a github repo in github/"
+mkrepo "$P/sandbox/scratchy"
+pj keep scratchy --in notes >/dev/null 2>&1
+[[ -d "$P/notes/scratchy" ]] && ok "pj keep --in notes" || fail "pj keep --in notes"
+
+# pj add clones a github repo into github/
+mkrepo "$TMP/src/clonee"; git -C "$TMP/src/clonee" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+git -C "$TMP/src/clonee" remote add origin "$TMP/src/clonee"
+pj add "$TMP/src/clonee" --in github >/dev/null 2>&1
+[[ -d "$P/github/clonee/.git" ]] && ok "pj add --in github clones there" || fail "pj add --in github clones there"
+builtin cd "$P/crm"; rm -rf "$P/github/clonee"
+pj add "$TMP/src/clonee" >/dev/null 2>&1
+[[ -d "$P/crm/clonee/.git" ]] && ok "pj add from crm/ clones into crm/" || fail "pj add from crm/ clones into crm/"
+
+# --- Tab completion, through a real interactive zsh (zpty) ---
+zmodload zsh/zpty
+# expect_tab <typed> <line after Tab>
+expect_tab() {
+  zpty pjc "PS1='> ' HOME='$HOME' zsh -f -i"
+  zpty -w pjc "autoload -Uz compinit; compinit -u -D; PJ_DEPTH=2; source '$REPO/.zsh/aliases.zsh'"
+  zpty -w -n pjc "$1"$'\t'
+  sleep 1
+  local out all=""
+  while zpty -r -t pjc out 2>/dev/null; do all+=$out; done
+  zpty -d pjc
+  all=$(print -rn -- "$all" | sed -E $'s/\x1b\\[[0-9;?]*[A-Za-z]//g')
+  while [[ "$all" == *?$'\b'* ]]; do all=${all/?$'\b'/}; done   # apply backspaces
+  [[ "$all" == *"$2"* ]] && ok "Tab: $1 -> $2" || fail "Tab: $1 -> $2" "${(q+)${all[-80,-1]}}"
+}
+expect_tab "pj ngl"    "pj ngql"
+expect_tab "pj NGQ"    "pj ngql"
+expect_tab "pj ls gtp" "pj ls gitops"
+expect_tab "pj link gtp" "pj link gitops"
 
 print
 print "$passes passed, $fails failed"

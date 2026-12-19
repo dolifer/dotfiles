@@ -13,7 +13,9 @@ _cached_eval() {
   local cmd=${1%% *}
   [[ -x $cmd ]] || (( $+commands[$cmd] )) || return
   local cache="${HOME}/.cache/zsh-init/${name}.zsh"
-  if [[ ! -s "$cache" || -n "$cache"(#qN.mh+24) ]]; then
+  # A glob, not [[ ]]: (#q) qualifiers inside [[ ]] need extendedglob, without it the test is always true
+  local -a stale=($cache(N.mh+24))
+  if [[ ! -s $cache ]] || (( $#stale )); then
     mkdir -p "${cache:h}"
     eval "$@" > "$cache" 2>/dev/null
   fi
@@ -83,11 +85,15 @@ zinit wait lucid for \
 
 # --- Completions (single compinit, cached) ---
 autoload -Uz compinit
-if [[ -n ${ZDOTDIR:-$HOME}/.zcompdump(#qN.mh+24) ]]; then
+_zcompdump_stale=(${ZDOTDIR:-$HOME}/.zcompdump(N.mh+24))
+if (( $#_zcompdump_stale )); then
   compinit -u
 else
   compinit -u -C
 fi
+unset _zcompdump_stale
+# Replay the compdefs that zinit queued before compinit (e.g. OMZ git plugin aliases)
+zinit cdreplay -q
 zstyle ':completion:*' list-colors ${(s.:.)LS_COLORS}
 
 # --- Tool inits (cached) ---

@@ -115,21 +115,30 @@ _pj_ensure_index() {
 }
 
 # Print "name<TAB>path" for stdin entries (name<TAB>path[<TAB>...]) matching $1,
-# case-insensitive. Only the best tier is printed: exact, else prefix, else substring.
+# case-insensitive. Only the best tier is printed: exact, else prefix, else substring,
+# else fuzzy (the letters in order, gaps allowed: dtf -> dotfiles).
 # Repos and folders are equal here, so a tie between them opens the picker.
 _pj_candidates() {
   awk -F'\t' -v q="$1" '
+    function fuzzy(n,   i, j) {
+      j = 1
+      for (i = 1; i <= length(n) && j <= length(q); i++)
+        if (substr(n, i, 1) == substr(q, j, 1)) j++
+      return j > length(q)
+    }
     BEGIN { q = tolower(q) }
     {
       n = tolower($1); line = $1 "\t" $2
-      if (n == q)              exact[++e] = line
+      if (n == q)                exact[++e] = line
       else if (index(n, q) == 1) prefix[++p] = line
       else if (index(n, q))      mid[++m] = line
+      else if (fuzzy(n))         fz[++f] = line
     }
     END {
       if (e)      for (i = 1; i <= e; i++) print exact[i]
       else if (p) for (i = 1; i <= p; i++) print prefix[i]
-      else        for (i = 1; i <= m; i++) print mid[i]
+      else if (m) for (i = 1; i <= m; i++) print mid[i]
+      else        for (i = 1; i <= f; i++) print fz[i]
     }'
 }
 
@@ -257,10 +266,10 @@ _pj_help() {
   _pj_help_row() { printf "  ${C}%-28s${R} %s\n" "$1" "$2" }
 
   print -r -- "${B}Projects${R} ${D}${root}${R}"
-  _pj_help_row "pj <name> [flags]"       "jump to a project or folder (exact, prefix or substring)"
+  _pj_help_row "pj <name> [flags]"       "jump to a project or folder (exact, prefix, substring, fuzzy)"
   _pj_help_row "pj pick"                 "choose a project with fzf"
-  _pj_help_row "pj ls"                   "list indexed projects and folders"
-  _pj_help_row "pj add <git-url> [-g]"   "clone into ${root} (-g: cd into it)"
+  _pj_help_row "pj ls [query]"           "list indexed projects and folders (fuzzy filter)"
+  _pj_help_row "pj add <git-url> [-g]"   "clone into ${root} (-g: cd into it, --in <folder>)"
   _pj_help_row "pj index"                "rebuild the index (runs by itself daily)"
   _pj_help_row "pj clean"                "delete local branches whose remote is gone"
   print
@@ -272,7 +281,7 @@ _pj_help() {
   _pj_help_row "pj new [name|git-url]"   "start a scratch project and cd into it"
   _pj_help_row "pj sb [name]"            "go to the sandbox or one of its projects"
   _pj_help_row "pj sb ls"                "list sandbox projects with age and state"
-  _pj_help_row "pj keep [name] [new]"    "move a sandbox project into ${root}"
+  _pj_help_row "pj keep [name] [new]"    "move a sandbox project into ${root} (--in <folder>)"
   _pj_help_row "pj drop [name]"          "delete a sandbox project (asks first)"
   _pj_help_row "pj prune [days]"         "delete sandbox projects idle for N days (30)"
   print
@@ -467,17 +476,148 @@ _pj_sandbox_ls() {
   _pj_hint "pj prune [days]" "delete everything idle for 30 days or N"
 }
 
+# --- Where new repos go (pj add, pj keep) ---
+
+# Host of a git remote: git@github.com:o/r, ssh://git@host:22/o/r, https://host/o/r -> host
+_pj_remote_host() {
+  local u="$1"
+  u="${u#*://}"   # drop the scheme
+  u="${u#*@}"     # drop the user
+  print -r -- "${${u%%/*}%%:*}"
+}
+
+# Group folders under the first root that can hold repos: plain folders up to
+# PJ_DEPTH-1 levels down, not repos, not inside repos, not the sandbox, not hidden
+_pj_group_dirs() {
+  local root="${PJ_ROOTS[1]}"
+  (( PJ_DEPTH > 1 )) || return 0
+  find "$root" -mindepth 1 -maxdepth $(( PJ_DEPTH - 1 )) \
+    \( -name '.*' -o -path "$PJ_SANDBOX" -o -exec test -e {}/.git \; \) -prune \
+    -o -type d -print 2>/dev/null | sort
+}
+
+# The current folder when it is a plain folder below the first root (not the root itself,
+# not inside a repo or the sandbox); fails otherwise
+_pj_cwd_group() {
+  local root="${PJ_ROOTS[1]}" dir="$PWD"
+  [[ "$dir" == "$root"/?* ]] || return 1
+  [[ "$dir" == "$PJ_SANDBOX" || "$dir" == "$PJ_SANDBOX"/* ]] && return 1
+  while [[ "$dir" != "$root" ]]; do
+    [[ -e "$dir/.git" ]] && return 1
+    dir="${dir:h}"
+  done
+  print -r -- "$PWD"
+}
+
+# Warn when a repo in folder $1 would sit deeper than PJ_DEPTH, where the index can't see it
+_pj_depth_warn() {
+  local rel="${1#${PJ_ROOTS[1]}}" levels
+  levels=$(( ${#${rel//[^\/]/}} + 1 ))
+  (( levels > PJ_DEPTH )) || return 0
+  echo "pj: repos in ${1/#$HOME/~} are $levels levels deep but PJ_DEPTH is $PJ_DEPTH, so pj won't find them by name" >&2
+  _pj_hint "PJ_DEPTH=$levels in ~/.config/dotfiles/pj.zsh" "then: pj index" >&2
+}
+
+# Folder a new repo goes into, for remote $1 (may be empty); $2 is an explicit --in folder.
+#   --in <folder>                    that folder under the first root (created if new)
+#   run from a folder under the root the current folder (any depth), e.g. ~/projects/crm
+#   PJ_DEPTH=1, no group folders     the first root itself
+#   otherwise                        ask: fzf over the group folders (or a typed new path),
+#                                    the one named after the remote's host first
+#                                    (github.com -> github); without a terminal, that
+#                                    host folder if it exists, else the top level
+_pj_target_dir() {
+  local root="${PJ_ROOTS[1]}" url="$1" in="$2" dir
+  if [[ -n "$in" ]]; then
+    dir=$(_pj_resolve_folder "$in")
+    _pj_depth_warn "$dir"
+    print -r -- "$dir"
+    return
+  fi
+  if dir=$(_pj_cwd_group); then
+    _pj_depth_warn "$dir"
+    print -r -- "$dir"
+    return
+  fi
+
+  local -a labels groups
+  groups=(${(f)"$(_pj_group_dirs)"})
+  (( PJ_DEPTH > 1 || ${#groups} )) || { print -r -- "$root"; return }
+
+  # Suggestion: the host-named group folder when there is one
+  local suggest="$root"
+  labels=(${(s:.:)$(_pj_remote_host "$url")})
+  labels=(${labels:#(www|ssh|git)})
+  [[ -n "${labels[1]}" ]] && (( ${groups[(Ie)$root/${labels[1]}]} )) && suggest="$root/${labels[1]}"
+
+  if [[ ! -t 2 ]] || ! (: < /dev/tty) 2>/dev/null; then
+    print -r -- "$suggest"   # nobody to ask
+    return
+  fi
+
+  local top="." shown="${root/#$HOME/~}" repo="${${url:t}%.git}" answer
+  local -a choices
+  [[ "$suggest" != "$root" ]] && choices=("${suggest#$root/}")
+  choices+=("$top" ${${groups[@]#$root/}:#${suggest#$root/}})
+
+  if _exists fzf; then
+    local res rc
+    res=$(print -rl -- "${choices[@]}" |
+      fzf --height=40% --reverse --no-multi --print-query \
+          --prompt="put ${repo:-it} in ${shown}/" \
+          --header="Enter picks a folder (. = ${shown}); type a new path and Enter to create it")
+    rc=$?
+    (( rc <= 1 )) || return 1                            # Esc / Ctrl-C (1 = typed path, no match)
+    local -a out=("${(@f)res}")
+    answer="${out[2]:-${out[1]}}"                        # the pick, else the typed path
+    [[ -n "$answer" ]] || return 1
+  else
+    read -r "answer?  put ${repo:-it} in ${shown}/ [${choices[1]}]: " < /dev/tty || return 1
+    answer="${answer:-${choices[1]}}"
+  fi
+
+  dir=$(_pj_resolve_folder "$answer")
+  _pj_depth_warn "$dir"
+  print -r -- "$dir"
+}
+
+# A folder answer as a full path: "." is the first root, ~/x and /x are taken as given,
+# anything else is relative to the first root
+_pj_resolve_folder() {
+  local f="${1%/}" root="${PJ_ROOTS[1]}"
+  case "$f" in
+    .|'') print -r -- "$root" ;;
+    \~|\~/*) print -r -- "$HOME${f#\~}" ;;
+    /*)   print -r -- "$f" ;;
+    *)    print -r -- "$root/${f#./}" ;;
+  esac
+}
+
 # Move a sandbox project into the first project root and index it
-# Usage: pj keep [name] [new-name]
+# Usage: pj keep [name] [new-name] [--in <folder>]
+# With PJ_DEPTH > 1 it goes into a group folder (see _pj_target_dir).
 _pj_cmd_keep() {
-  local src
-  src=$(_pj_sandbox_resolve "$1") || return 1
-  local dest="${PJ_ROOTS[1]}/${2:-${src##*/}}"
+  local in
+  local -a pos
+  while (( $# )); do
+    case "$1" in
+      -i|--in) in="$2"; shift ;;
+      -*)      echo "pj: unknown flag '$1' for keep" >&2; return 1 ;;
+      *)       pos+=("$1") ;;
+    esac
+    shift
+  done
+
+  local src parent
+  src=$(_pj_sandbox_resolve "${pos[1]}") || return 1
+  parent=$(_pj_target_dir "$(git -C "$src" remote get-url origin 2>/dev/null)" "$in") || return 1
+  local dest="${parent}/${pos[2]:-${src##*/}}"
 
   if [[ -e "$dest" ]]; then
     echo "pj: ${dest/#$HOME/~} already exists, pass a new name: pj keep ${src##*/} <new-name>" >&2
     return 1
   fi
+  mkdir -p "$parent" || return 1
 
   local inside
   [[ "$PWD" == "$src" || "$PWD" == "$src"/* ]] && inside="${PWD#$src}"
@@ -565,8 +705,8 @@ _pj_cmd_link() {
     return 1
   fi
 
-  local branch="$2"
-  local hit=$(_pj_find "${1%/}") || return 1
+  local branch="$2" hit
+  hit=$(_pj_find "${1%/}") || return 1
   local project="${hit%%$'\t'*}"
   local repo_path="${hit#*$'\t'}"
 
@@ -621,18 +761,21 @@ _pj_cmd_link() {
 }
 
 # Clone a repo into the first PJ_ROOTS dir, detect default branch, pull it, rebuild index
-# Usage: pj add <git-url> [-g]   (-g: cd into it afterwards)
+# Usage: pj add <git-url> [-g] [--in <folder>]   (-g: cd into it afterwards)
+# With PJ_DEPTH > 1 it goes into a group folder (see _pj_target_dir).
 _pj_cmd_add() {
-  local src go arg
-  for arg in "$@"; do
-    case "$arg" in
+  local src go in
+  while (( $# )); do
+    case "$1" in
       -g|--go) go=1 ;;
-      -*)      echo "pj: unknown flag '$arg' for add" >&2; return 1 ;;
-      *)       src="$arg" ;;
+      -i|--in) in="$2"; shift ;;
+      -*)      echo "pj: unknown flag '$1' for add" >&2; return 1 ;;
+      *)       src="$1" ;;
     esac
+    shift
   done
   if [[ -z "$src" ]]; then
-    echo "Usage: pj add <git-url> [-g]" >&2
+    echo "Usage: pj add <git-url> [-g] [--in <folder>]" >&2
     return 1
   fi
 
@@ -644,13 +787,15 @@ _pj_cmd_add() {
     return 1
   fi
 
-  local dest="${PJ_ROOTS[1]}/${name}"
+  local parent
+  parent=$(_pj_target_dir "$src" "$in") || return 1
+  local dest="${parent}/${name}"
 
   if [[ -d "$dest" ]]; then
     echo "Already exists: $dest"
     # Still pull the default branch
   else
-    mkdir -p "${PJ_ROOTS[1]}"
+    mkdir -p "$parent"
     git clone "$src" "$dest" || return 1
   fi
 
@@ -713,13 +858,28 @@ _pj_cmd_unlink() {
   return 1
 }
 
-# Pretty-print all indexed projects
+# Pretty-print indexed projects; with a query, only the best matches
+# (same tiers as pj <name>: exact, prefix, substring, fuzzy)
+# Usage: pj ls [query]
 _pj_cmd_list() {
   _pj_ensure_index || return 1
 
+  local rows
+  if [[ -n "$1" ]]; then
+    local paths
+    paths=$(_pj_candidates "$1" < "$PJ_INDEX_FILE" | cut -f2)
+    if [[ -z "$paths" ]]; then
+      echo "pj: no project matches '$1'" >&2
+      return 1
+    fi
+    rows=$(awk -F'\t' 'NR == FNR { want[$0] = 1; next } $2 in want' <(print -r -- "$paths") "$PJ_INDEX_FILE")
+  else
+    rows=$(<"$PJ_INDEX_FILE")
+  fi
+
   printf '%-35s %-50s %s\n' "PROJECT" "PATH" "REMOTE"
   printf '%-35s %-50s %s\n' "-------" "----" "------"
-  awk -F'\t' -v home="$HOME" '{ if (index($2, home) == 1) $2 = "~" substr($2, length(home) + 1); gsub(/^git@[^:]+:/, "", $3); printf "%-35s %-50s %s\n", $1, $2, ($3 ? $3 : "(folder)") }' "$PJ_INDEX_FILE"
+  print -r -- "$rows" | awk -F'\t' -v home="$HOME" '{ if (index($2, home) == 1) $2 = "~" substr($2, length(home) + 1); gsub(/^git@[^:]+:/, "", $3); printf "%-35s %-50s %s\n", $1, $2, ($3 ? $3 : "(folder)") }'
 }
 
 # --- Cleanup stale branches across all projects ---
@@ -757,10 +917,18 @@ _pj_cmd_clean() {
 }
 
 # --- Completions ---
+# Complete names from "name<TAB>..." lines on stdin, matching the way pj does
+# (exact, prefix, substring, then fuzzy: dtf<Tab> -> dotfiles): _pj_complete_names <tag> <description>
+_pj_complete_names() {
+  local -a names
+  names=(${(f)"$(_pj_candidates "$PREFIX" | cut -f1)"})
+  (( ${#names} )) || return 1
+  # -U: the candidates are already matched, so zsh mustn't re-filter them by prefix
+  _wanted "$1" expl "$2" compadd -U -a names
+}
+
 _pj_projects_complete() {
-  local -a projects
-  [[ -f "$PJ_INDEX_FILE" ]] && projects=(${(f)"$(cut -f1 "$PJ_INDEX_FILE")"})
-  _wanted projects expl 'project' compadd -a projects
+  [[ -f "$PJ_INDEX_FILE" ]] && _pj_complete_names projects 'project' < "$PJ_INDEX_FILE"
 }
 
 _pj_flags_complete() {
@@ -787,10 +955,15 @@ _pj_link_complete() {
   fi
 }
 
+_pj_group_complete() {
+  local -a groups
+  groups=(${(f)"$(_pj_group_dirs)"})
+  groups=(${groups#${PJ_ROOTS[1]}/})
+  _wanted groups expl 'group folder' compadd -a groups
+}
+
 _pj_sandbox_complete() {
-  local -a names
-  names=(${(f)"$(_pj_sandbox_list | cut -f1)"})
-  _wanted sandbox expl 'sandbox project' compadd -a names
+  _pj_sandbox_list | _pj_complete_names sandbox 'sandbox project'
 }
 
 _pj_unlink_complete() {
@@ -828,15 +1001,23 @@ _pj() {
   fi
 
   case "${words[2]}" in
-    ls|list|clean|help|prune) ;;
-    add)    compadd -- -g ;;
+    ls|list) (( CURRENT == 3 )) && _pj_projects_complete ;;
+    clean|help|prune) ;;
+    add)
+      if [[ "${words[CURRENT-1]}" == (-i|--in) ]]; then _pj_group_complete
+      else compadd -- -g --in; fi ;;
     pick)   _pj_flags_complete ;;
     new)    [[ "$PREFIX" == -* ]] && _pj_flags_complete ;;
     sb)
       if [[ "$PREFIX" == -* ]]; then _pj_flags_complete
       elif (( CURRENT == 3 )); then compadd ls; _pj_sandbox_complete
       fi ;;
-    keep|drop) (( CURRENT == 3 )) && _pj_sandbox_complete ;;
+    keep)
+      if [[ "${words[CURRENT-1]}" == (-i|--in) ]]; then _pj_group_complete
+      elif [[ "$PREFIX" == -* ]]; then compadd -- --in
+      elif (( CURRENT == 3 )); then _pj_sandbox_complete
+      fi ;;
+    drop) (( CURRENT == 3 )) && _pj_sandbox_complete ;;
     index)  compadd -- -q ;;
     link)   (( CURRENT-- )); shift words; _pj_link_complete ;;
     unlink) _pj_unlink_complete ;;
