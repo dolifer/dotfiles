@@ -260,7 +260,7 @@ _pj_help() {
   _pj_help_row "pj <name> [flags]"       "jump to a project or folder (exact, prefix or substring)"
   _pj_help_row "pj pick"                 "choose a project with fzf"
   _pj_help_row "pj ls"                   "list indexed projects and folders"
-  _pj_help_row "pj add <git-url> [-g]"   "clone into ${root} (-g: cd into it)"
+  _pj_help_row "pj add <git-url> [-g]"   "clone into ${root} (-g: cd into it, --in <folder>)"
   _pj_help_row "pj index"                "rebuild the index (runs by itself daily)"
   _pj_help_row "pj clean"                "delete local branches whose remote is gone"
   print
@@ -272,7 +272,7 @@ _pj_help() {
   _pj_help_row "pj new [name|git-url]"   "start a scratch project and cd into it"
   _pj_help_row "pj sb [name]"            "go to the sandbox or one of its projects"
   _pj_help_row "pj sb ls"                "list sandbox projects with age and state"
-  _pj_help_row "pj keep [name] [new]"    "move a sandbox project into ${root}"
+  _pj_help_row "pj keep [name] [new]"    "move a sandbox project into ${root} (--in <folder>)"
   _pj_help_row "pj drop [name]"          "delete a sandbox project (asks first)"
   _pj_help_row "pj prune [days]"         "delete sandbox projects idle for N days (30)"
   print
@@ -467,17 +467,84 @@ _pj_sandbox_ls() {
   _pj_hint "pj prune [days]" "delete everything idle for 30 days or N"
 }
 
+# --- Where new repos go (pj add, pj keep) ---
+
+# Host of a git remote: git@github.com:o/r, ssh://git@host:22/o/r, https://host/o/r -> host
+_pj_remote_host() {
+  local u="$1"
+  u="${u#*://}"   # drop the scheme
+  u="${u#*@}"     # drop the user
+  print -r -- "${${u%%/*}%%:*}"
+}
+
+# Group folders under the first root that can hold repos: plain folders up to
+# PJ_DEPTH-1 levels down, not repos, not inside repos, not the sandbox, not hidden
+_pj_group_dirs() {
+  local root="${PJ_ROOTS[1]}"
+  (( PJ_DEPTH > 1 )) || return 0
+  find "$root" -mindepth 1 -maxdepth $(( PJ_DEPTH - 1 )) \
+    \( -name '.*' -o -path "$PJ_SANDBOX" -o -exec test -e {}/.git \; \) -prune \
+    -o -type d -print 2>/dev/null | sort
+}
+
+# Folder a new repo goes into, for remote $1 (may be empty); $2 is an explicit --in folder.
+#   --in <folder>                    that folder under the first root
+#   PJ_DEPTH=1                       the first root itself
+#   a group folder named after the   github.com -> github, gitlab.acme.io -> gitlab
+#   remote's host exists
+#   otherwise                        fzf asks which group folder (or the top level)
+_pj_target_dir() {
+  local root="${PJ_ROOTS[1]}" url="$1" in="$2"
+  if [[ -n "$in" ]]; then
+    print -r -- "$root/${${in#/}%/}"
+    return
+  fi
+  (( PJ_DEPTH > 1 )) || { print -r -- "$root"; return }
+
+  local -a labels groups
+  labels=(${(s:.:)$(_pj_remote_host "$url")})
+  labels=(${labels:#(www|ssh|git)})
+  groups=(${(f)"$(_pj_group_dirs)"})
+  if [[ -n "${labels[1]}" ]] && (( ${groups[(Ie)$root/${labels[1]}]} )); then
+    print -r -- "$root/${labels[1]}"
+    return
+  fi
+
+  if (( ! ${#groups} )) || ! _exists fzf; then
+    print -r -- "$root"
+    return
+  fi
+  local top="(top level: ${root/#$HOME/~})" choice
+  choice=$(print -rl -- "$top" "${groups[@]#$root/}" |
+    fzf --height=40% --reverse --prompt="put ${url:t:r} in> " --no-multi) || return 1
+  [[ "$choice" == "$top" ]] && print -r -- "$root" || print -r -- "$root/$choice"
+}
+
 # Move a sandbox project into the first project root and index it
-# Usage: pj keep [name] [new-name]
+# Usage: pj keep [name] [new-name] [--in <folder>]
+# With PJ_DEPTH > 1 it goes into a group folder (see _pj_target_dir).
 _pj_cmd_keep() {
-  local src
-  src=$(_pj_sandbox_resolve "$1") || return 1
-  local dest="${PJ_ROOTS[1]}/${2:-${src##*/}}"
+  local in
+  local -a pos
+  while (( $# )); do
+    case "$1" in
+      -i|--in) in="$2"; shift ;;
+      -*)      echo "pj: unknown flag '$1' for keep" >&2; return 1 ;;
+      *)       pos+=("$1") ;;
+    esac
+    shift
+  done
+
+  local src parent
+  src=$(_pj_sandbox_resolve "${pos[1]}") || return 1
+  parent=$(_pj_target_dir "$(git -C "$src" remote get-url origin 2>/dev/null)" "$in") || return 1
+  local dest="${parent}/${pos[2]:-${src##*/}}"
 
   if [[ -e "$dest" ]]; then
     echo "pj: ${dest/#$HOME/~} already exists, pass a new name: pj keep ${src##*/} <new-name>" >&2
     return 1
   fi
+  mkdir -p "$parent" || return 1
 
   local inside
   [[ "$PWD" == "$src" || "$PWD" == "$src"/* ]] && inside="${PWD#$src}"
@@ -621,18 +688,21 @@ _pj_cmd_link() {
 }
 
 # Clone a repo into the first PJ_ROOTS dir, detect default branch, pull it, rebuild index
-# Usage: pj add <git-url> [-g]   (-g: cd into it afterwards)
+# Usage: pj add <git-url> [-g] [--in <folder>]   (-g: cd into it afterwards)
+# With PJ_DEPTH > 1 it goes into a group folder (see _pj_target_dir).
 _pj_cmd_add() {
-  local src go arg
-  for arg in "$@"; do
-    case "$arg" in
+  local src go in
+  while (( $# )); do
+    case "$1" in
       -g|--go) go=1 ;;
-      -*)      echo "pj: unknown flag '$arg' for add" >&2; return 1 ;;
-      *)       src="$arg" ;;
+      -i|--in) in="$2"; shift ;;
+      -*)      echo "pj: unknown flag '$1' for add" >&2; return 1 ;;
+      *)       src="$1" ;;
     esac
+    shift
   done
   if [[ -z "$src" ]]; then
-    echo "Usage: pj add <git-url> [-g]" >&2
+    echo "Usage: pj add <git-url> [-g] [--in <folder>]" >&2
     return 1
   fi
 
@@ -644,13 +714,15 @@ _pj_cmd_add() {
     return 1
   fi
 
-  local dest="${PJ_ROOTS[1]}/${name}"
+  local parent
+  parent=$(_pj_target_dir "$src" "$in") || return 1
+  local dest="${parent}/${name}"
 
   if [[ -d "$dest" ]]; then
     echo "Already exists: $dest"
     # Still pull the default branch
   else
-    mkdir -p "${PJ_ROOTS[1]}"
+    mkdir -p "$parent"
     git clone "$src" "$dest" || return 1
   fi
 
@@ -787,6 +859,13 @@ _pj_link_complete() {
   fi
 }
 
+_pj_group_complete() {
+  local -a groups
+  groups=(${(f)"$(_pj_group_dirs)"})
+  groups=(${groups#${PJ_ROOTS[1]}/})
+  _wanted groups expl 'group folder' compadd -a groups
+}
+
 _pj_sandbox_complete() {
   local -a names
   names=(${(f)"$(_pj_sandbox_list | cut -f1)"})
@@ -829,14 +908,21 @@ _pj() {
 
   case "${words[2]}" in
     ls|list|clean|help|prune) ;;
-    add)    compadd -- -g ;;
+    add)
+      if [[ "${words[CURRENT-1]}" == (-i|--in) ]]; then _pj_group_complete
+      else compadd -- -g --in; fi ;;
     pick)   _pj_flags_complete ;;
     new)    [[ "$PREFIX" == -* ]] && _pj_flags_complete ;;
     sb)
       if [[ "$PREFIX" == -* ]]; then _pj_flags_complete
       elif (( CURRENT == 3 )); then compadd ls; _pj_sandbox_complete
       fi ;;
-    keep|drop) (( CURRENT == 3 )) && _pj_sandbox_complete ;;
+    keep)
+      if [[ "${words[CURRENT-1]}" == (-i|--in) ]]; then _pj_group_complete
+      elif [[ "$PREFIX" == -* ]]; then compadd -- --in
+      elif (( CURRENT == 3 )); then _pj_sandbox_complete
+      fi ;;
+    drop) (( CURRENT == 3 )) && _pj_sandbox_complete ;;
     index)  compadd -- -q ;;
     link)   (( CURRENT-- )); shift words; _pj_link_complete ;;
     unlink) _pj_unlink_complete ;;
