@@ -68,12 +68,14 @@ format = '([\[$all_status$ahead_behind\]]($style) )'
 disabled = false
 format = "([+$added]($added_style) )([-$removed]($removed_style) )"
 
-[docker_context]
-format = 'via 🐳 [(\($context\))](fg:27 bold) '
-disabled = false
-only_with_files = true
-# Hide OrbStack default context — it's always there and not useful
-detect_env_vars = ["DOCKER_HOST"]
+# Docker: only when DOCKER_HOST or DOCKER_CONTEXT points somewhere. The docker_context
+# module would always show OrbStack's context (it can't be told to hide it), and its
+# old detect_env_vars key doesn't exist, which made starship warn.
+[env_var.DOCKER_HOST]
+format = 'via 🐳 [$env_value](fg:27 bold) '
+
+[env_var.DOCKER_CONTEXT]
+format = 'via 🐳 [$env_value](fg:27 bold) '
 
 [cmd_duration]
 min_time = 200
