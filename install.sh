@@ -47,6 +47,12 @@ if [[ "$(uname)" != "Darwin" ]]; then
   exit 1
 fi
 
+# Under `curl ... | bash` (bootstrap.sh) stdin is the piped script, so every prompt
+# would read script text instead of the keyboard. Read answers from the terminal.
+if [[ ! -t 0 ]] && (: < /dev/tty) 2>/dev/null; then
+  exec < /dev/tty
+fi
+
 # Resolve script directory
 DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -150,8 +156,9 @@ load_profile() {
 }
 
 # --- Brew bundle ---
+# Fails when brew bundle does, so a package that didn't install is reported
 bundle() {
-  brew bundle --file="$1" 2>&1 | grep -E '^(Installing|Upgrading|Using)' | indent || true
+  brew bundle --file="$1" 2>&1 | { grep -E '^(Installing|Upgrading|Using)|[Ff]ailed|Error' || true; } | indent
 }
 
 install_software() {
@@ -159,11 +166,16 @@ install_software() {
 
   load_profile
   if _exists brew; then
-    bundle "$DOTFILES/Brewfile"
-    [[ "$PROFILE" == "home" ]] && bundle "$DOTFILES/Brewfile.home"
-    [[ "$PROFILE" == "work" ]] && bundle "$DOTFILES/Brewfile.work"
-    ok "Brew bundle complete"
-    track "📦" "Packages — synced (${PROFILE})"
+    local bundled=true
+    bundle "$DOTFILES/Brewfile" || bundled=false
+    bundle "$DOTFILES/Brewfile.${PROFILE}" || bundled=false
+    if [[ "$bundled" == true ]]; then
+      ok "Brew bundle complete"
+      track "📦" "Packages — synced (${PROFILE})"
+    else
+      warn "Some packages failed to install (see above; re-run: dot install)"
+      track "⚠️" "Packages — some failed (${PROFILE})"
+    fi
   else
     fail "Homebrew not available"
     track "❌" "Packages — Homebrew missing"
