@@ -1,0 +1,9 @@
+{
+  "name": "just011f-dotfiles",
+  "plugins": [
+    {
+      "name": "tm",
+      "source": "./bin/tm-plugin"
+    }
+  ]
+}

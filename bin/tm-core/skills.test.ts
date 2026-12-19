@@ -1,0 +1,487 @@
+// tm-core/skills.test.ts — skill integration / regression tests
+// Run with: deno test --allow-read --allow-write --allow-env --allow-run bin/tm-core/skills.test.ts
+//
+// Each test simulates what a skill does (or what it instructs the agent to do)
+// and verifies the outcome on disk. Tests use a temp project root so they never
+// touch the real .claude/tasks directory.
+//
+// Test groups:
+//   [create]  tm-create skill  → tm new --from-stdin → task created correctly
+//   [analyse] tm analyse       → JSONL parsed, waste detected
+//   [batch]   edit batching    → single edit_version call, not N×1
+//   [handoff] handoff.md       → written, parsed back losslessly
+//   [session] sessions.json    → recordSession appends without duplicate
+
+import { assertEquals, assertMatch, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
+import { join } from "https://deno.land/std@0.224.0/path/mod.ts"
+import { exists } from "https://deno.land/std@0.224.0/fs/mod.ts"
+
+import {
+  parseTask, serialiseTask, parseIndex, serialiseIndex,
+  taskPaths, nextTaskId, makeSlug,
+  serialiseHandoff, parseHandoff,
+  sessionLogPath, parseSessionLog, serialiseSessionLog, appendSession,
+} from "./store.ts"
+import {
+  parseJsonl, extractSessionSummary, aggregateSessions,
+} from "./analyse.ts"
+import type { Task, Index, Handoff, SessionRef } from "./types.ts"
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+async function tmpDir(): Promise<string> {
+  return await Deno.makeTempDir({ prefix: "tm-skill-test-" })
+}
+
+async function initProject(root: string): Promise<void> {
+  await Deno.mkdir(`${root}/.claude/tasks`, { recursive: true })
+  const idx: Index = {
+    version: 1,
+    project: "test-project",
+    projectRoot: root,
+    tasks: [],
+  }
+  await Deno.writeTextFile(`${root}/.claude/tasks/index.json`, serialiseIndex(idx))
+}
+
+async function runTm(root: string, sessionId = "test-session-abc", ...args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const cmd = new Deno.Command("deno", {
+    args: [
+      "run",
+      "--allow-read", "--allow-write", "--allow-env",
+      "--allow-run=gh,git,fzf,mmdc,npx,security",
+      "--allow-net=localhost",
+      new URL("../tm.ts", import.meta.url).pathname,
+      ...args,
+    ],
+    env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: sessionId },
+    cwd: root,
+    stdout: "piped",
+    stderr: "piped",
+  })
+  const { code, stdout, stderr } = await cmd.output()
+  return {
+    code,
+    out: new TextDecoder().decode(stdout),
+    err: new TextDecoder().decode(stderr),
+  }
+}
+
+// ── [create] tm-create skill: tm new --from-stdin ────────────────────────────
+
+Deno.test("[create] creates task from JSON stdin", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+
+  const payload = JSON.stringify({
+    title: "Build auth flow",
+    body: "JWT-based auth for the mobile API.",
+    steps: [
+      "Design token schema",
+      { title: "Implement /auth/login", body: "POST returns access+refresh tokens.", acceptance: ["Returns 401 on bad creds"] },
+      "Write integration tests",
+    ],
+  })
+
+  const cmd = new Deno.Command("deno", {
+    args: [
+      "run", "--allow-read", "--allow-write", "--allow-env",
+      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      new URL("../tm.ts", import.meta.url).pathname,
+      "new", "--from-stdin",
+    ],
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+    env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: "test-session-create" },
+    cwd: root,
+  })
+  const proc = cmd.spawn()
+  const writer = proc.stdin.getWriter()
+  await writer.write(new TextEncoder().encode(payload))
+  await writer.close()
+  const { code, stdout, stderr } = await proc.output()
+  const out = new TextDecoder().decode(stdout)
+  const err = new TextDecoder().decode(stderr)
+
+  assertEquals(code, 0, `tm new failed: ${err}`)
+  assertMatch(out, /TM-\d+/, "Should print task ID")
+  assertStringIncludes(out, "Build auth flow")
+
+  // verify task.md written
+  const idx = parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))
+  assertEquals(idx?.tasks.length, 1)
+  const entry = idx!.tasks[0]
+  assertMatch(entry.id, /TM-\d+/)
+  assertEquals(entry.title, "Build auth flow")
+  assertEquals(entry.totalSteps, 3)
+
+  const taskMd = await Deno.readTextFile(`${root}/.claude/tasks/${entry.slug}/task.md`)
+  const task = parseTask(taskMd)
+  assertEquals(task?.steps.length, 3)
+  assertEquals(task?.steps[0].title, "Design token schema")
+  assertEquals(task?.steps[0].status, "active")
+  assertEquals(task?.steps[1].status, "pending")
+
+  // rich step-2.md should exist
+  const step2 = `${root}/.claude/tasks/${entry.slug}/step-2.md`
+  assertEquals(await exists(step2), true, "step-2.md not written for rich step")
+
+  await Deno.remove(root, { recursive: true })
+})
+
+Deno.test("[create] rejects empty steps", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+
+  const payload = JSON.stringify({ title: "No steps task", steps: [] })
+  const cmd = new Deno.Command("deno", {
+    args: [
+      "run", "--allow-read", "--allow-write", "--allow-env",
+      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      new URL("../tm.ts", import.meta.url).pathname,
+      "new", "--from-stdin",
+    ],
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+    env: { HOME: Deno.env.get("HOME") ?? "/tmp" },
+    cwd: root,
+  })
+  const proc = cmd.spawn()
+  const writer = proc.stdin.getWriter()
+  await writer.write(new TextEncoder().encode(payload))
+  await writer.close()
+  const { code } = await proc.output()
+
+  assertEquals(code, 1, "Should exit 1 for empty steps")
+  await Deno.remove(root, { recursive: true })
+})
+
+Deno.test("[create] skill: batch edits — tm new then tm done in one session", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+
+  const payload = JSON.stringify({ title: "Single-step task", steps: ["Do the work"] })
+  const create = new Deno.Command("deno", {
+    args: [
+      "run", "--allow-read", "--allow-write", "--allow-env",
+      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      new URL("../tm.ts", import.meta.url).pathname,
+      "new", "--from-stdin",
+    ],
+    stdin: "piped", stdout: "piped", stderr: "piped",
+    env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: "test-session-batch" },
+    cwd: root,
+  })
+  const p = create.spawn()
+  const w = p.stdin.getWriter()
+  await w.write(new TextEncoder().encode(payload))
+  await w.close()
+  const { code: c1 } = await p.output()
+  assertEquals(c1, 0, "create failed")
+
+  // mark done
+  const { code: c2, err } = await runTm(root, "test-session-batch", "done")
+  assertEquals(c2, 0, `tm done failed: ${err}`)
+
+  // sessions.json should have exactly one entry for test-session-batch
+  const idx = parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))!
+  const entry = idx.tasks[0]
+  const logPath = sessionLogPath(`${root}/.claude/tasks/${entry.slug}`)
+  const logRaw = await Deno.readTextFile(logPath)
+  const log = parseSessionLog(logRaw)
+  assertEquals(log?.sessions.length, 1, "should have exactly one session entry (new+done merged)")
+  assertEquals(log?.sessions[0].sessionId, "test-session-batch")
+  assertStringIncludes(log?.sessions[0].note ?? "", "done")
+
+  await Deno.remove(root, { recursive: true })
+})
+
+// ── [handoff] handoff parsing round-trip ─────────────────────────────────────
+
+Deno.test("[handoff] serialise + parse round-trip preserves sessionId", () => {
+  const h: Handoff = {
+    task: "TM-003",
+    step: 2,
+    updated: "2026-12-19",
+    sessionId: "abc123-session",
+    decisions: ["Use Preact signals for state", "Threads stored in comments.json"],
+    traps: ["edit_version old_text must be byte-exact"],
+    filesTouched: ["bin/tm.ts", "bin/tm-core/store.ts"],
+    nextStepPrompt: "Start from the thread compose box component.",
+  }
+  const raw = serialiseHandoff(h)
+  assertStringIncludes(raw, "sessionId: abc123-session")
+  assertStringIncludes(raw, "Use Preact signals for state")
+
+  const parsed = parseHandoff(raw)
+  assertEquals(parsed?.sessionId, "abc123-session")
+  assertEquals(parsed?.decisions.length, 2)
+  assertEquals(parsed?.traps[0], "edit_version old_text must be byte-exact")
+  assertEquals(parsed?.filesTouched, ["bin/tm.ts", "bin/tm-core/store.ts"])
+})
+
+Deno.test("[handoff] backwards compat — parses handoff without sessionId", () => {
+  const raw = `---
+task: TM-001
+step: 1
+updated: 2026-12-17
+---
+
+## Decisions made
+- Built core types in types.ts
+
+## Traps to avoid
+- None yet
+
+## Files touched
+- bin/tm-core/types.ts
+
+## Next step — paste to resume
+\`\`\`
+Continue with store.ts implementation.
+\`\`\`
+`
+  const h = parseHandoff(raw)
+  assertEquals(h?.task, "TM-001")
+  assertEquals(h?.sessionId, undefined)
+  assertEquals(h?.decisions[0], "Built core types in types.ts")
+})
+
+// ── [session] sessions.json append + dedup ───────────────────────────────────
+
+Deno.test("[session] appendSession deduplicates same sessionId", () => {
+  const ref1: SessionRef = {
+    sessionId: "sess-aaa",
+    startedAt: "2026-12-18T10:00:00Z",
+    projectRoot: "/tmp/proj",
+    steps: [1, 2],
+    note: "new",
+  }
+  const log1 = appendSession(null, "TM-001", ref1)
+  assertEquals(log1.sessions.length, 1)
+
+  const ref2: SessionRef = {
+    sessionId: "sess-aaa",
+    startedAt: "2026-12-18T12:00:00Z",
+    projectRoot: "/tmp/proj",
+    steps: [3],
+    note: "done",
+  }
+  const log2 = appendSession(log1, "TM-001", ref2)
+  assertEquals(log2.sessions.length, 1, "Should merge, not duplicate")
+  assertEquals(log2.sessions[0].steps, [1, 2, 3], "Steps should be union-merged")
+  assertEquals(log2.sessions[0].note, "done", "Note should be updated")
+})
+
+Deno.test("[session] appendSession keeps distinct sessions separate", () => {
+  const ref1: SessionRef = { sessionId: "sess-aaa", startedAt: "2026-12-18T10:00:00Z", projectRoot: "/p", steps: [1], note: "new" }
+  const ref2: SessionRef = { sessionId: "sess-bbb", startedAt: "2026-12-19T10:00:00Z", projectRoot: "/p", steps: [2], note: "resume" }
+  const log = appendSession(appendSession(null, "TM-001", ref1), "TM-001", ref2)
+  assertEquals(log.sessions.length, 2)
+  assertEquals(log.sessions[0].sessionId, "sess-aaa")
+  assertEquals(log.sessions[1].sessionId, "sess-bbb")
+})
+
+Deno.test("[session] serialise → parse round-trip", () => {
+  const ref: SessionRef = {
+    sessionId: "test-xyz",
+    startedAt: "2026-12-19T09:00:00Z",
+    projectRoot: "/Users/denis/projects/dotfiles",
+    steps: [1, 2, 3],
+    note: "new",
+  }
+  const log = appendSession(null, "TM-005", ref)
+  const raw = serialiseSessionLog(log)
+  const parsed = parseSessionLog(raw)
+  assertEquals(parsed?.task, "TM-005")
+  assertEquals(parsed?.sessions[0].sessionId, "test-xyz")
+  assertEquals(parsed?.sessions[0].steps, [1, 2, 3])
+})
+
+// ── [analyse] JSONL waste detection ──────────────────────────────────────────
+
+function makeCall(name: string, input: Record<string, unknown>, tsOffsetMs = 0): string {
+  return JSON.stringify({
+    type: "call-started",
+    sessionId: "test-session-analyse",
+    timestamp: new Date(1_700_000_000_000 + tsOffsetMs).toISOString(),
+    toolUseId: `tu-${Math.random().toString(36).slice(2)}`,
+    name,
+    input,
+  })
+}
+
+function makeTurn(durationMs: number, ts: string): string {
+  return JSON.stringify({
+    type: "system",
+    subtype: "turn_duration",
+    sessionId: "test-session-analyse",
+    durationMs,
+    messageCount: 3,
+    timestamp: ts,
+    cwd: "/tmp/test-proj",
+  })
+}
+
+Deno.test("[analyse] detects poll-loop on repeated identical Bash calls", () => {
+  const lines = [
+    JSON.stringify({ type: "mode", mode: "normal", sessionId: "test-session-analyse" }),
+    makeCall("Bash", { command: "claude plugin validate ./mod", description: "validate" }, 0),
+    makeCall("Bash", { command: "claude plugin validate ./mod", description: "validate" }, 1000),
+    makeCall("Bash", { command: "claude plugin validate ./mod", description: "validate" }, 2000),
+    makeTurn(5000, new Date(1_700_000_010_000).toISOString()),
+  ]
+  const events = parseJsonl(lines.join("\n"))
+  const summary = extractSessionSummary(events)
+  const poll = summary.wastePatterns.find(w => w.kind === "poll-loop")
+  assertEquals(poll !== undefined, true, "Should detect poll-loop")
+  assertEquals(poll!.count >= 3, true)
+})
+
+Deno.test("[analyse] detects re-read-after-edit", () => {
+  const path = "/tmp/test/file.ts"
+  const lines = [
+    JSON.stringify({ type: "mode", mode: "normal", sessionId: "test-session-analyse" }),
+    makeCall("Read",  { file_path: path }, 0),
+    makeCall("Edit",  { file_path: path, old_string: "old", new_string: "new" }, 1000),
+    makeCall("Read",  { file_path: path }, 2000),   // ← this is the waste
+    makeTurn(5000, new Date(1_700_000_010_000).toISOString()),
+  ]
+  const events = parseJsonl(lines.join("\n"))
+  const summary = extractSessionSummary(events)
+  const waste = summary.wastePatterns.find(w => w.kind === "re-read-after-edit")
+  assertEquals(waste !== undefined, true, "Should detect re-read-after-edit")
+  assertEquals(waste!.count, 1)
+})
+
+Deno.test("[analyse] detects re-read without intervening write", () => {
+  const path = "/tmp/test/store.ts"
+  const lines = [
+    JSON.stringify({ type: "mode", mode: "normal", sessionId: "s1" }),
+    makeCall("Read", { file_path: path }, 0),
+    makeCall("Bash", { command: "deno check" }, 1000),
+    makeCall("Read", { file_path: path }, 2000),   // ← re-read without edit
+    makeTurn(5000, new Date(1_700_000_010_000).toISOString()),
+  ]
+  const events = parseJsonl(lines.join("\n"))
+  const summary = extractSessionSummary(events)
+  const waste = summary.wastePatterns.find(w => w.kind === "re-read")
+  assertEquals(waste !== undefined, true, "Should detect re-read")
+})
+
+Deno.test("[analyse] does NOT flag re-read after edit on same file", () => {
+  // Read → Edit → Read is re-read-after-edit, but Read → Edit → Read → Edit → Read
+  // the second Read (after first edit) is re-read-after-edit, the third is fine (new read after second edit)
+  const path = "/tmp/file.ts"
+  const lines = [
+    JSON.stringify({ type: "mode", mode: "normal", sessionId: "s1" }),
+    makeCall("Read", { file_path: path }, 0),
+    makeCall("Edit", { file_path: path, old_string: "a", new_string: "b" }, 1000),
+    makeCall("Edit", { file_path: path, old_string: "b", new_string: "c" }, 2000),  // second edit, no re-read
+    makeTurn(5000, new Date(1_700_000_010_000).toISOString()),
+  ]
+  const events = parseJsonl(lines.join("\n"))
+  const summary = extractSessionSummary(events)
+  const afterEdit = summary.wastePatterns.find(w => w.kind === "re-read-after-edit")
+  assertEquals(afterEdit, undefined, "No re-read-after-edit when no Read after Edit")
+})
+
+Deno.test("[analyse] aggregateSessions merges waste counts across sessions", () => {
+  const makeSession = (id: string, pollCount: number) => {
+    const lines = [
+      JSON.stringify({ type: "mode", mode: "normal", sessionId: id }),
+      ...Array.from({ length: pollCount }, (_, i) =>
+        makeCall("Bash", { command: "deno check ./bin/tm.ts" }, i * 1000)),
+      makeTurn(5000, new Date(1_700_000_010_000).toISOString()),
+    ]
+    return extractSessionSummary(parseJsonl(lines.join("\n")))
+  }
+
+  const s1 = makeSession("sess-1", 4)  // poll × 4
+  const s2 = makeSession("sess-2", 5)  // poll × 5
+
+  const analysis = aggregateSessions("TM-TEST", [s1, s2])
+  assertEquals(analysis.sessions.length, 2)
+  const poll = analysis.allWastePatterns.find(w => w.kind === "poll-loop")
+  assertEquals(poll !== undefined, true)
+  assertEquals(poll!.count >= 9, true, "Combined poll count should be ≥ 9")
+})
+
+Deno.test("[analyse] clean session produces no waste patterns", () => {
+  const lines = [
+    JSON.stringify({ type: "mode", mode: "normal", sessionId: "clean-session" }),
+    makeCall("Read",  { file_path: "/a/types.ts" }, 0),
+    makeCall("Edit",  { file_path: "/a/types.ts", old_string: "old", new_string: "new" }, 1000),
+    makeCall("Bash",  { command: "deno check /a/types.ts" }, 2000),
+    makeCall("Read",  { file_path: "/a/store.ts" }, 3000),    // different file — not a re-read
+    makeCall("Edit",  { file_path: "/a/store.ts", old_string: "x", new_string: "y" }, 4000),
+    makeTurn(6000, new Date(1_700_000_010_000).toISOString()),
+  ]
+  const events = parseJsonl(lines.join("\n"))
+  const summary = extractSessionSummary(events)
+  assertEquals(summary.wastePatterns.length, 0, `Expected no waste, got: ${JSON.stringify(summary.wastePatterns)}`)
+})
+
+// ── [analyse] recommendations ─────────────────────────────────────────────────
+
+Deno.test("[analyse] recommendation for compacted session", () => {
+  const lines = [
+    JSON.stringify({ type: "mode", mode: "normal", sessionId: "s-compact" }),
+    JSON.stringify({ type: "derived-from", v: 1, sessionId: "s-compact", sessions: [{ type: "claude_code_session", id: "s-compact", via: "compact" }] }),
+    makeTurn(5000, new Date(1_700_000_010_000).toISOString()),
+  ]
+  const summary = extractSessionSummary(parseJsonl(lines.join("\n")))
+  assertEquals(summary.compacted, true)
+
+  const analysis = aggregateSessions("TM-X", [summary])
+  const hasCompactRec = analysis.recommendations.some(r => r.includes("compacted") || r.includes("step boundaries"))
+  assertEquals(hasCompactRec, true, "Should recommend splitting at step boundaries")
+})
+
+// ── [create] step-size enforcement ───────────────────────────────────────────
+// These tests assert the CLI accepts the payload (step-size is a skill-level
+// constraint enforced by the LLM, not the CLI), but document what the skill
+// must produce: steps that individually fit in one session.
+
+Deno.test("[create] step-size: more than 10 steps should still create (CLI has no hard limit)", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+
+  // The step-planner/tm-create skills enforce ≤10 steps via LLM guidance.
+  // The CLI itself allows any count — this test documents that boundary.
+  const payload = JSON.stringify({
+    title: "Overly chunky task",
+    steps: Array.from({ length: 11 }, (_, i) => `Step ${i + 1}`),
+  })
+  const cmd = new Deno.Command("deno", {
+    args: ["run", "--allow-read", "--allow-write", "--allow-env",
+      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      new URL("../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
+    stdin: "piped", stdout: "piped", stderr: "piped",
+    env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: "test-step-size" },
+    cwd: root,
+  })
+  const p = cmd.spawn()
+  const w = p.stdin.getWriter()
+  await w.write(new TextEncoder().encode(payload))
+  await w.close()
+  const { code } = await p.output()
+  assertEquals(code, 0, "CLI accepts >10 steps — size enforcement is in the skill")
+
+  const idx = parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))!
+  assertEquals(idx.tasks[0].totalSteps, 11)
+  await Deno.remove(root, { recursive: true })
+})
+
+Deno.test("[analyse] recommendation for multi-session task", () => {
+  const makeSimple = (id: string) => extractSessionSummary(parseJsonl([
+    JSON.stringify({ type: "mode", mode: "normal", sessionId: id }),
+    makeTurn(1000, new Date(1_700_000_010_000).toISOString()),
+  ].join("\n")))
+
+  const analysis = aggregateSessions("TM-Y", [makeSimple("s1"), makeSimple("s2")])
+  const hasMultiRec = analysis.recommendations.some(r => r.includes("2 session") || r.includes("handoff"))
+  assertEquals(hasMultiRec, true, "Should recommend richer handoff for multi-session tasks")
+})

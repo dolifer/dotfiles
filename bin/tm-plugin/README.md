@@ -1,0 +1,50 @@
+# tm — Task Manager for Claude Code
+
+Step-by-step task tracking with handoffs, session health monitoring, and ADHD-optimized responses.
+
+## Install
+
+```
+/plugin install tm --marketplace just011f/dotfiles
+```
+
+Or with the CLI:
+
+```
+claude plugin install tm --marketplace just011f/dotfiles
+```
+
+## What it does
+
+- `/tm new "task name"` — Claude drafts steps, you approve, task starts
+- `/tm done` — marks step complete, writes a handoff doc, advances to next step
+- `/tm list` — shows open tasks with step progress bar
+- `/tm status` — current task + step + context usage %
+- `/tm handoff` — write handoff doc manually (decisions, traps, files touched, next-step prompt)
+- `/tm cost` — token usage breakdown
+
+## Session health
+
+Shows context usage % in the pane. At configurable thresholds:
+- 70% — amber badge in pane
+- 85% — toast + offer to write handoff
+- 95% — blocks next prompt until handoff is written
+
+## ADHD mode
+
+All agent responses use compact, action-first style. Configurable via `/config`.
+
+## Configuration
+
+Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.options`:
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `adhdMode` | `on` | Compact responses |
+| `warnAt` | `70` | Context % for amber badge |
+| `proposeAt` | `85` | Context % to propose handoff |
+| `blockAt` | `95` | Context % to block prompts |
+| `autoAdvance` | `false` | Auto-mark step done |
+| `stepModel` | `sonnet` | Model for step planner |
+| `auditMode` | `badge` | Audit verbosity |
+| `ghIssues` | `false` | Link to GitHub Issues |

@@ -1,0 +1,11 @@
+# Test coverage
+.coverage/
+
+# Runtime task state (created by tm CLI — machine-local)
+.claude/tasks/
+
+# Generated plugin type stubs (regenerated on plugin load)
+bin/tm-plugin/.claude-plugin/types/claude-code/
+bin/tm-plugin/.claude-plugin/types/claude-code-tools/
+bin/tm-plugin/.claude-plugin/types/claude-code-mcp/
+bin/tm-plugin/.claude-plugin/types/tsconfig.json
