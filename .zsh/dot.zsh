@@ -23,13 +23,10 @@ dot() {
       git -C "$DOTFILES" diff "$@"
       ;;
     update|up)
-      if [[ -n "$(git -C "$DOTFILES" status --porcelain)" ]]; then
-        echo "⚠️  $DOTFILES has uncommitted changes:" >&2
-        git -C "$DOTFILES" status -s >&2
-        echo "Commit or stash them first (dot cd), then run dot update again." >&2
-        return 1
-      fi
-      git -C "$DOTFILES" pull --ff-only || return 1
+      # Run the newest sync script from origin, so even an old or diverged
+      # clone (say, after a history rewrite) updates cleanly.
+      git -C "$DOTFILES" fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main" || return 1
+      git -C "$DOTFILES" show origin/main:scripts/sync.sh | bash -s -- "$DOTFILES" || return 1
       "$DOTFILES/install.sh" && exec zsh
       ;;
     reload|rl)
@@ -49,7 +46,7 @@ Usage: dot <command>
   edit [path]     open the repo (or a file in it) in \$EDITOR, else Zed
   status          git status of the repo
   diff [args]     git diff of the repo
-  update          pull latest (refuses if the repo has local changes), re-run install, restart zsh
+  update          sync with origin (keeps local edits, survives rewritten history), re-run install, restart zsh
   reload          restart zsh to pick up config changes
   install         re-run install.sh
   doctor          check that tools, links and git signing are set up
@@ -116,8 +113,14 @@ _dot_doctor() {
 
   echo "Repo"
   git -C "$DOTFILES" fetch --quiet origin 2>/dev/null
-  local behind=$(git -C "$DOTFILES" rev-list --count HEAD..@{u} 2>/dev/null)
-  [[ "${behind:-0}" -gt 0 ]] && _dot_info "$behind commit(s) behind origin (dot update)" || _dot_ok "up to date"
+  local behind=$(git -C "$DOTFILES" rev-list --count HEAD..origin/main 2>/dev/null)
+  if ! git -C "$DOTFILES" merge-base HEAD origin/main >/dev/null 2>&1; then
+    _dot_info "history differs from origin (rewritten upstream?) — dot update fixes it"
+  elif [[ "${behind:-0}" -gt 0 ]]; then
+    _dot_info "$behind commit(s) behind origin (dot update)"
+  else
+    _dot_ok "up to date"
+  fi
   [[ -n "$(git -C "$DOTFILES" status --porcelain)" ]] && _dot_info "uncommitted changes (dot status)"
   [[ -f "${HOME}/.zshrc.local" ]] && _dot_ok "~/.zshrc.local present" || _dot_info "no ~/.zshrc.local (optional, for machine-only settings)"
 
@@ -133,7 +136,7 @@ _dot_complete() {
     'edit:open the repo in an editor'
     'status:git status of the repo'
     'diff:git diff of the repo'
-    'update:pull latest and re-run install'
+    'update:sync with origin and re-run install'
     'reload:restart zsh to pick up config changes'
     'install:re-run install.sh'
     'doctor:check the setup'

@@ -23,10 +23,14 @@ if ! xcode-select -p &>/dev/null; then
   exit 0
 fi
 
-# Clone or update
+# Clone or update. An existing clone is synced with the newest scripts/sync.sh
+# from origin, which copes with local changes and rewritten history.
 if [[ -d "$DOTFILES_DIR/.git" ]]; then
-  info "Dotfiles already cloned — pulling latest..."
-  git -C "$DOTFILES_DIR" pull --ff-only || error "Could not fast-forward $DOTFILES_DIR (local changes?). Resolve it, then re-run."
+  info "Dotfiles already cloned — updating..."
+  git -C "$DOTFILES_DIR" fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main" \
+    || error "Could not fetch $DOTFILES_REPO (offline?)."
+  git -C "$DOTFILES_DIR" show origin/main:scripts/sync.sh | bash -s -- "$DOTFILES_DIR" \
+    || error "Could not update $DOTFILES_DIR."
 else
   info "Cloning dotfiles..."
   git clone "$DOTFILES_REPO" "$DOTFILES_DIR"
