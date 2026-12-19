@@ -115,21 +115,30 @@ _pj_ensure_index() {
 }
 
 # Print "name<TAB>path" for stdin entries (name<TAB>path[<TAB>...]) matching $1,
-# case-insensitive. Only the best tier is printed: exact, else prefix, else substring.
+# case-insensitive. Only the best tier is printed: exact, else prefix, else substring,
+# else fuzzy (the letters in order, gaps allowed: dtf -> dotfiles).
 # Repos and folders are equal here, so a tie between them opens the picker.
 _pj_candidates() {
   awk -F'\t' -v q="$1" '
+    function fuzzy(n,   i, j) {
+      j = 1
+      for (i = 1; i <= length(n) && j <= length(q); i++)
+        if (substr(n, i, 1) == substr(q, j, 1)) j++
+      return j > length(q)
+    }
     BEGIN { q = tolower(q) }
     {
       n = tolower($1); line = $1 "\t" $2
-      if (n == q)              exact[++e] = line
+      if (n == q)                exact[++e] = line
       else if (index(n, q) == 1) prefix[++p] = line
       else if (index(n, q))      mid[++m] = line
+      else if (fuzzy(n))         fz[++f] = line
     }
     END {
       if (e)      for (i = 1; i <= e; i++) print exact[i]
       else if (p) for (i = 1; i <= p; i++) print prefix[i]
-      else        for (i = 1; i <= m; i++) print mid[i]
+      else if (m) for (i = 1; i <= m; i++) print mid[i]
+      else        for (i = 1; i <= f; i++) print fz[i]
     }'
 }
 
@@ -257,9 +266,9 @@ _pj_help() {
   _pj_help_row() { printf "  ${C}%-28s${R} %s\n" "$1" "$2" }
 
   print -r -- "${B}Projects${R} ${D}${root}${R}"
-  _pj_help_row "pj <name> [flags]"       "jump to a project or folder (exact, prefix or substring)"
+  _pj_help_row "pj <name> [flags]"       "jump to a project or folder (exact, prefix, substring, fuzzy)"
   _pj_help_row "pj pick"                 "choose a project with fzf"
-  _pj_help_row "pj ls"                   "list indexed projects and folders"
+  _pj_help_row "pj ls [query]"           "list indexed projects and folders (fuzzy filter)"
   _pj_help_row "pj add <git-url> [-g]"   "clone into ${root} (-g: cd into it, --in <folder>)"
   _pj_help_row "pj index"                "rebuild the index (runs by itself daily)"
   _pj_help_row "pj clean"                "delete local branches whose remote is gone"
@@ -815,13 +824,28 @@ _pj_cmd_unlink() {
   return 1
 }
 
-# Pretty-print all indexed projects
+# Pretty-print indexed projects; with a query, only the best matches
+# (same tiers as pj <name>: exact, prefix, substring, fuzzy)
+# Usage: pj ls [query]
 _pj_cmd_list() {
   _pj_ensure_index || return 1
 
+  local rows
+  if [[ -n "$1" ]]; then
+    local paths
+    paths=$(_pj_candidates "$1" < "$PJ_INDEX_FILE" | cut -f2)
+    if [[ -z "$paths" ]]; then
+      echo "pj: no project matches '$1'" >&2
+      return 1
+    fi
+    rows=$(awk -F'\t' 'NR == FNR { want[$0] = 1; next } $2 in want' <(print -r -- "$paths") "$PJ_INDEX_FILE")
+  else
+    rows=$(<"$PJ_INDEX_FILE")
+  fi
+
   printf '%-35s %-50s %s\n' "PROJECT" "PATH" "REMOTE"
   printf '%-35s %-50s %s\n' "-------" "----" "------"
-  awk -F'\t' -v home="$HOME" '{ if (index($2, home) == 1) $2 = "~" substr($2, length(home) + 1); gsub(/^git@[^:]+:/, "", $3); printf "%-35s %-50s %s\n", $1, $2, ($3 ? $3 : "(folder)") }' "$PJ_INDEX_FILE"
+  print -r -- "$rows" | awk -F'\t' -v home="$HOME" '{ if (index($2, home) == 1) $2 = "~" substr($2, length(home) + 1); gsub(/^git@[^:]+:/, "", $3); printf "%-35s %-50s %s\n", $1, $2, ($3 ? $3 : "(folder)") }'
 }
 
 # --- Cleanup stale branches across all projects ---
@@ -859,10 +883,18 @@ _pj_cmd_clean() {
 }
 
 # --- Completions ---
+# Complete names from "name<TAB>..." lines on stdin, matching the way pj does
+# (exact, prefix, substring, then fuzzy: dtf<Tab> -> dotfiles): _pj_complete_names <tag> <description>
+_pj_complete_names() {
+  local -a names
+  names=(${(f)"$(_pj_candidates "$PREFIX" | cut -f1)"})
+  (( ${#names} )) || return 1
+  # -U: the candidates are already matched, so zsh mustn't re-filter them by prefix
+  _wanted "$1" expl "$2" compadd -U -a names
+}
+
 _pj_projects_complete() {
-  local -a projects
-  [[ -f "$PJ_INDEX_FILE" ]] && projects=(${(f)"$(cut -f1 "$PJ_INDEX_FILE")"})
-  _wanted projects expl 'project' compadd -a projects
+  [[ -f "$PJ_INDEX_FILE" ]] && _pj_complete_names projects 'project' < "$PJ_INDEX_FILE"
 }
 
 _pj_flags_complete() {
@@ -897,9 +929,7 @@ _pj_group_complete() {
 }
 
 _pj_sandbox_complete() {
-  local -a names
-  names=(${(f)"$(_pj_sandbox_list | cut -f1)"})
-  _wanted sandbox expl 'sandbox project' compadd -a names
+  _pj_sandbox_list | _pj_complete_names sandbox 'sandbox project'
 }
 
 _pj_unlink_complete() {
@@ -937,7 +967,8 @@ _pj() {
   fi
 
   case "${words[2]}" in
-    ls|list|clean|help|prune) ;;
+    ls|list) (( CURRENT == 3 )) && _pj_projects_complete ;;
+    clean|help|prune) ;;
     add)
       if [[ "${words[CURRENT-1]}" == (-i|--in) ]]; then _pj_group_complete
       else compadd -- -g --in; fi ;;
