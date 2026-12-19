@@ -487,16 +487,46 @@ _pj_group_dirs() {
     -o -type d -print 2>/dev/null | sort
 }
 
+# The current folder when it is a plain folder below the first root (not the root itself,
+# not inside a repo or the sandbox); fails otherwise
+_pj_cwd_group() {
+  local root="${PJ_ROOTS[1]}" dir="$PWD"
+  [[ "$dir" == "$root"/?* ]] || return 1
+  [[ "$dir" == "$PJ_SANDBOX" || "$dir" == "$PJ_SANDBOX"/* ]] && return 1
+  while [[ "$dir" != "$root" ]]; do
+    [[ -e "$dir/.git" ]] && return 1
+    dir="${dir:h}"
+  done
+  print -r -- "$PWD"
+}
+
+# Warn when a repo in folder $1 would sit deeper than PJ_DEPTH, where the index can't see it
+_pj_depth_warn() {
+  local rel="${1#${PJ_ROOTS[1]}}" levels
+  levels=$(( ${#${rel//[^\/]/}} + 1 ))
+  (( levels > PJ_DEPTH )) || return 0
+  echo "pj: repos in ${1/#$HOME/~} are $levels levels deep but PJ_DEPTH is $PJ_DEPTH, so pj won't find them by name" >&2
+  _pj_hint "PJ_DEPTH=$levels in ~/.config/dotfiles/pj.zsh" "then: pj index" >&2
+}
+
 # Folder a new repo goes into, for remote $1 (may be empty); $2 is an explicit --in folder.
 #   --in <folder>                    that folder under the first root
+#   run from a folder under the root the current folder (any depth), e.g. ~/projects/crm
 #   PJ_DEPTH=1                       the first root itself
 #   a group folder named after the   github.com -> github, gitlab.acme.io -> gitlab
 #   remote's host exists
 #   otherwise                        fzf asks which group folder (or the top level)
 _pj_target_dir() {
-  local root="${PJ_ROOTS[1]}" url="$1" in="$2"
+  local root="${PJ_ROOTS[1]}" url="$1" in="$2" dir
   if [[ -n "$in" ]]; then
-    print -r -- "$root/${${in#/}%/}"
+    dir="$root/${${in#/}%/}"
+    _pj_depth_warn "$dir"
+    print -r -- "$dir"
+    return
+  fi
+  if dir=$(_pj_cwd_group); then
+    _pj_depth_warn "$dir"
+    print -r -- "$dir"
     return
   fi
   (( PJ_DEPTH > 1 )) || { print -r -- "$root"; return }

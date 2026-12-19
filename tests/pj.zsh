@@ -138,6 +138,16 @@ expect_target "--in wins"                            "$P/work"   git@github.com:
 expect_target "unknown host without fzf: top level"  "$P"        git@gitlab.com:work/new.git
 PJ_DEPTH=1 expect_target "PJ_DEPTH=1: top level"     "$P"        git@github.com:dolifer/new.git
 
+# The current folder directs placement, at any depth
+mkdir -p "$P/crm/clients"
+builtin cd "$P/crm";          expect_target "cwd crm/ wins over the host"   "$P/crm"   git@github.com:dolifer/new.git
+builtin cd "$P/github/ngql";  expect_target "cwd inside a repo is ignored"  "$P/github" git@github.com:dolifer/new.git
+builtin cd "$P";              expect_target "cwd at the root is ignored"    "$P/github" git@github.com:dolifer/new.git
+builtin cd "$P/crm/clients"
+warn=$(_pj_target_dir git@github.com:o/r.git 2>&1 >/dev/null)
+[[ "$warn" == *"3 levels deep but PJ_DEPTH is 2"* ]] && ok "deeper than PJ_DEPTH warns" || fail "deeper than PJ_DEPTH warns" "$warn"
+builtin cd "$TMP"
+
 # pj keep moves a sandbox project with a github origin into github/
 mkrepo "$P/sandbox/keeper" git@github.com:dolifer/keeper.git
 builtin cd "$TMP"
@@ -153,6 +163,9 @@ mkrepo "$TMP/src/clonee"; git -C "$TMP/src/clonee" -c user.name=t -c user.email=
 git -C "$TMP/src/clonee" remote add origin "$TMP/src/clonee"
 pj add "$TMP/src/clonee" --in github >/dev/null 2>&1
 [[ -d "$P/github/clonee/.git" ]] && ok "pj add --in github clones there" || fail "pj add --in github clones there"
+builtin cd "$P/crm"; rm -rf "$P/github/clonee"
+pj add "$TMP/src/clonee" >/dev/null 2>&1
+[[ -d "$P/crm/clonee/.git" ]] && ok "pj add from crm/ clones into crm/" || fail "pj add from crm/ clones into crm/"
 
 print
 print "$passes passed, $fails failed"
