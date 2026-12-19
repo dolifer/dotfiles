@@ -354,7 +354,7 @@ export const register: Register = (on, options) => {
 
     if (updated.status === "done") {
       let extra = ""
-      if (task.ghIssue && options.ghIssues === "on") {
+      if (task.ghIssue && cfg.ghIssues === true) {
         try {
           const { exitCode } = await $.process.run(["gh", "issue", "close", String(task.ghIssue)], { cwd: root })
           extra = exitCode === 0 ? `\nGH issue #${task.ghIssue} closed.` : ""

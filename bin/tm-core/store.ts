@@ -359,9 +359,8 @@ export function emptyComments(taskId: string): ReviewComments {
   return { version: 1, task: taskId, threads: [] }
 }
 
-let _threadSeq = 0
 export function makeThreadId(): string {
-  return `t-${Date.now()}-${++_threadSeq}`
+  return `t-${crypto.randomUUID()}`
 }
 
 export function makeAnchor(quote: string, section: string): ThreadAnchor {

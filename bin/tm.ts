@@ -2085,7 +2085,7 @@ async function cmdAnalyse(id?: string): Promise<void> {
   let taskRoot  = root
   if (!taskEntry) {
     // try global
-    const globalIdx = await loadIndex(HOME)
+    const globalIdx = await loadIndex(HOME + "/.claude")
     const ge = id
       ? globalIdx.tasks.find(t => t.id === id || t.slug === id)
       : globalIdx.tasks.find(t => t.status === "active")

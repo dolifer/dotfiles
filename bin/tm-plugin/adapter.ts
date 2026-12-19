@@ -115,7 +115,7 @@ export async function resolveActiveTask(
   // 2. global .current (cross-repo)
   const globalId = await readGlobalCurrent(read, home)
   if (globalId) {
-    const globalIdx = await loadIndex(read, home + "/.claude")
+    const globalIdx = await loadIndex(read, home)
     const entry = globalIdx.tasks.find(t => t.id === globalId || t.slug === globalId)
     if (entry) {
       const task = await loadTask(read, resolveRoot(entry.projectRoot), entry.slug)

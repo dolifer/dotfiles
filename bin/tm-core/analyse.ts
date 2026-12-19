@@ -260,7 +260,7 @@ function detectWastePatterns(calls: ToolCall[]): WastePattern[] {
 
 function callSignature(c: ToolCall): string {
   // Only flag truly identical calls — include enough input detail to disambiguate
-  if (c.name === "Bash") return `Bash:${(c.input.command as string ?? "").trim().slice(0, 80)}`
+  if (c.name === "Bash") return `Bash:${(c.input.command as string ?? "").trim().slice(0, 200)}`
   if (c.name === "Read") return `Read:${c.input.file_path ?? c.input.path ?? ""}:${c.input.offset ?? ""}:${c.input.limit ?? ""}`
   if (c.name === "Edit") return `Edit:${c.input.file_path ?? ""}:${(c.input.old_string as string ?? "").slice(0, 40)}`
   if (c.name === "Write") return `Write:${c.input.file_path ?? ""}:${(c.input.content as string ?? "").slice(0, 40)}`
