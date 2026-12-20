@@ -12,7 +12,7 @@
 //   [handoff] handoff.md       → written, parsed back losslessly
 //   [session] sessions.json    → recordSession appends without duplicate
 
-import { assertEquals, assertMatch, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
+import { assert, assertEquals, assertMatch, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
 import { join } from "https://deno.land/std@0.224.0/path/mod.ts"
 import { exists } from "https://deno.land/std@0.224.0/fs/mod.ts"
 
@@ -50,7 +50,7 @@ async function runTm(root: string, sessionId = "test-session-abc", ...args: stri
     args: [
       "run",
       "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
       "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname,
       ...args,
@@ -87,7 +87,7 @@ Deno.test("[create] creates task from JSON stdin", async () => {
   const cmd = new Deno.Command("deno", {
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
@@ -139,7 +139,7 @@ Deno.test("[create] rejects empty steps", async () => {
   const cmd = new Deno.Command("deno", {
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
@@ -167,7 +167,7 @@ Deno.test("[create] skill: batch edits — tm new then tm done in one session", 
   const create = new Deno.Command("deno", {
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
@@ -458,7 +458,7 @@ Deno.test("[create] step-size: more than 10 steps should still create (CLI has n
   })
   const cmd = new Deno.Command("deno", {
     args: ["run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
     stdin: "piped", stdout: "piped", stderr: "piped",
     env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: "test-step-size" },
@@ -500,7 +500,7 @@ Deno.test("[spec] tm new writes spec.md; answering renumbers; approve waits for 
   })
   const cmd = new Deno.Command("deno", {
     args: ["run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
     stdin: "piped", stdout: "piped", stderr: "piped", cwd: root,
   })
@@ -526,5 +526,59 @@ Deno.test("[spec] tm new writes spec.md; answering renumbers; approve waits for 
   const step = await runTm(root, "s", "step", "1")
   assertStringIncludes(step.out, "Gate: review")
   assertStringIncludes(step.out, "$ deno test")
+  await Deno.remove(root, { recursive: true })
+})
+
+// ── [auto-step] tm done --evidence runs checks, needs proofs, parks gated steps ─
+
+Deno.test("[auto-step] evidence, failing checks, acceptance proofs and review gates via the CLI", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+  const payload = JSON.stringify({
+    title: "Auto step", body: "Close steps on evidence",
+    steps: [
+      { title: "Make file", checks: ["test -f made.txt"], acceptance: ["file exists"] },
+      { title: "Wire", gate: "review", checks: ["true"] },
+    ],
+  })
+  const p = new Deno.Command("deno", {
+    args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
+      "--allow-net=localhost", new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
+    stdin: "piped", stdout: "piped", stderr: "piped", cwd: root,
+  }).spawn()
+  const w = p.stdin.getWriter()
+  await w.write(new TextEncoder().encode(payload))
+  await w.close()
+  assertEquals((await p.output()).code, 0)
+  const tm = (...a: string[]) => runTm(root, "s", ...a)
+  assertEquals((await tm("spec", "autonomy", "auto-step")).code, 0)
+  assertEquals((await tm("spec", "approve")).code, 0)
+
+  const next = JSON.parse((await tm("next", "--json")).out)
+  assertEquals([next.autonomy, next.ready.map((r: { n: number }) => r.n)], ["auto-step", [1]])
+
+  assertEquals((await tm("done")).code, 1, "auto-step refuses done without evidence")
+  const ev = `${root}/ev.json`
+  await Deno.writeTextFile(ev, JSON.stringify({ acceptance: [{ item: "file exists", proof: "test -f made.txt" }] }))
+  const failing = await tm("done", "--evidence", ev)
+  assertEquals(failing.code, 1, "a failing check keeps the step open")
+  assertStringIncludes(failing.err, "1 check(s) failed")
+
+  await Deno.writeTextFile(`${root}/made.txt`, "")
+  await Deno.writeTextFile(`${root}/none.json`, "{}")
+  assertEquals((await tm("done", "--evidence", `${root}/none.json`)).code, 1, "unproven acceptance item")
+  assertEquals((await tm("done", "--evidence", ev)).code, 0)
+
+  const gated = await tm("done", "--evidence", `${root}/none.json`)
+  assertStringIncludes(gated.out, "waits for review")
+  assertEquals((await tm("accept")).code, 0)
+
+  const dir = `${root}/.claude/tasks/TM-001-auto-step`
+  const t = parseTask(await Deno.readTextFile(`${dir}/task.md`))!
+  assertEquals([t.status, t.steps.map(s => s.status)], ["done", ["done", "done"]])
+  assertStringIncludes(await Deno.readTextFile(`${dir}/step-1.evidence.md`), "passed: true")
+  const events = (await Deno.readTextFile(`${dir}/events.jsonl`)).trim().split("\n").map(l => JSON.parse(l).type)
+  assertEquals(events[0], "task.created")
+  assert(events.includes("spec.approved") && events.includes("evidence") && events.includes("step.status"))
   await Deno.remove(root, { recursive: true })
 })

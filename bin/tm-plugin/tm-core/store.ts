@@ -15,6 +15,8 @@ export function taskPaths(projectRoot: string, slug: string): TaskPaths {
     indexJson:     `${projectRoot}/.claude/tasks/index.json`,
     commentsJson:  `${dir}/comments.json`,
     specMd:        `${dir}/spec.md`,
+    eventsJsonl:   `${dir}/events.jsonl`,
+    evidenceMd:    (n: number) => `${dir}/step-${n}.evidence.md`,
     stepDetailMd:  (n: number) => `${dir}/step-${n}.md`,
   }
 }
@@ -177,15 +179,19 @@ export function upsertIndexEntry(idx: Index, entry: IndexEntry): Index {
 // ── step mutations (pure — return new Task) ──────────────────────────────────
 
 export function markStepDone(task: Task, stepN: number, now: string): Task {
-  const steps = task.steps.map(s =>
+  const marked = task.steps.map(s =>
     s.n === stepN ? { ...s, status: "done" as StepStatus, doneAt: now } : s
   )
-  const next = steps.find(s => s.status === "pending")
+  // keep an existing active step (steps can finish out of order); otherwise promote the next pending
+  const current = marked.find(s => s.status === "active")
+  const next = current ? undefined : marked.find(s => s.status === "pending")
+  const steps = next ? marked.map(s => s.n === next.n ? { ...s, status: "active" as StepStatus } : s) : marked
+  const finished = steps.every(s => s.status === "done" || s.status === "skipped")
   return {
     ...task,
-    steps: next ? steps.map(s => s.n === next.n ? { ...s, status: "active" as StepStatus } : s) : steps,
-    activeStep: next?.n ?? task.activeStep,
-    status: next ? "active" : "done",
+    steps,
+    activeStep: current?.n ?? next?.n ?? task.activeStep,
+    status: finished ? "done" : "active",
   }
 }
 

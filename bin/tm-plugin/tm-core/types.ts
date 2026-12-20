@@ -7,6 +7,11 @@ export type StepStatus = "pending" | "active" | "done" | "skipped" | "running" |
 export type StopLine = "plan" | "local" | "pr" | "merged"
 export const STOP_LINES: readonly StopLine[] = ["plan", "local", "pr", "merged"]
 
+// guided: you run tm done; auto-step: a step closes itself on passing evidence;
+// auto-task: a coordinator runs the whole graph up to the stop line
+export type Autonomy = "guided" | "auto-step" | "auto-task"
+export const AUTONOMY_LEVELS: readonly Autonomy[] = ["guided", "auto-step", "auto-task"]
+
 // Who must accept a step before its dependents start
 export type Gate = "none" | "review" | "human"
 
@@ -51,6 +56,7 @@ export type Spec = {
   readonly title: string
   readonly status: SpecStatus
   readonly stopLine: StopLine
+  readonly autonomy?: Autonomy   // overrides the /tm-config autonomy setting for this task
   readonly approvedHash?: string
   readonly approvedAt?: string
   readonly goal: string
@@ -59,6 +65,37 @@ export type Spec = {
   readonly decisions: readonly Decision[]
   readonly acceptance: readonly string[]
   readonly openQuestions: readonly string[]
+}
+
+// ── Evidence and events ──────────────────────────────────────────────────────
+
+export type CheckResult = {
+  readonly cmd: string
+  readonly code: number
+  readonly tail: string        // last lines of combined output
+}
+
+// Stored at <task-dir>/step-N.evidence.md: what proves a step is done
+export type Evidence = {
+  readonly task: string
+  readonly step: number
+  readonly date: string        // ISO timestamp
+  readonly passed: boolean     // every check exited 0
+  readonly checks: readonly CheckResult[]
+  readonly acceptance: readonly { readonly item: string; readonly proof: string }[]
+  readonly unverified: readonly string[]
+  readonly notes: string
+}
+
+// One line of <task-dir>/events.jsonl. Append-only; task state can be rebuilt from it.
+export type TmEvent = {
+  readonly ts: string
+  readonly task: string
+  readonly type: "task.created" | "step.status" | "spec.approved" | "spec.answered" | "spec.changed" | "evidence"
+  readonly step?: number
+  readonly from?: StepStatus
+  readonly to?: StepStatus
+  readonly note?: string
 }
 
 // draft: never approved, or answered/edited since; stale: approved, then edited by hand
@@ -168,5 +205,7 @@ export type TaskPaths = {
   readonly indexJson: string   // <root>/.claude/tasks/index.json
   readonly commentsJson: string // .../comments.json
   readonly specMd: string      // .../spec.md
+  readonly eventsJsonl: string // .../events.jsonl
+  evidenceMd: (n: number) => string    // .../step-N.evidence.md
   stepDetailMd: (n: number) => string  // .../step-N.md
 }

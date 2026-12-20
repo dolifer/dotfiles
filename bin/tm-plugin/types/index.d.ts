@@ -23,6 +23,7 @@ declare module 'claude-code' {
         stepModel:          string
         auditMode:          string
         ghIssues:           boolean
+        autonomy:           "guided" | "auto-step" | "auto-task"
       }
     }
   }

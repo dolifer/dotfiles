@@ -2,8 +2,9 @@
 // Plugin rules: cannot import Node APIs; cannot pass $.fs as an object value.
 // Solution: each function takes (read, write, stat) as individual callbacks.
 
-import type { Task, Index, IndexEntry, TaskPaths, StepDetail, Spec } from "../tm-core/types"
+import type { Task, Index, IndexEntry, TaskPaths, StepDetail, Spec, TmEvent } from "../tm-core/types"
 import { parseSpec, serialiseSpec } from "../tm-core/spec"
+import { eventLine } from "../tm-core/events"
 import {
   parseTask, parseIndex, serialiseTask, serialiseIndex,
   taskPaths, indexEntryFrom, upsertIndexEntry,
@@ -145,6 +146,30 @@ export async function appendStepNote(
   const existing = await safeRead(read, path) ?? ""
   const separator = existing.includes("## Notes") ? "" : "\n\n## Notes"
   await write(path, existing.trimEnd() + `${separator}\n- ${ts}: ${note}\n`)
+}
+
+// All step details of a task, keyed by step number (missing files are left out).
+export async function loadStepDetails(
+  read: ReadFn, root: string, task: Task,
+): Promise<Map<number, StepDetail>> {
+  const out = new Map<number, StepDetail>()
+  for (const s of task.steps) {
+    const d = await loadStepDetail(read, root, task.slug, s.n)
+    if (d) out.set(s.n, d)
+  }
+  return out
+}
+
+// ── Events ────────────────────────────────────────────────────────────────────
+
+// $.fs has no append, so read and rewrite; events.jsonl stays small (one line per change).
+export async function appendEvents(
+  read: ReadFn, write: WriteFn, root: string, slug: string, events: readonly TmEvent[],
+): Promise<void> {
+  if (!events.length) return
+  const path = taskPaths(root, slug).eventsJsonl
+  const existing = await safeRead(read, path) ?? ""
+  await write(path, existing + events.map(eventLine).join(""))
 }
 
 // ── Spec ──────────────────────────────────────────────────────────────────────
