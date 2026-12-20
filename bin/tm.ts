@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh --allow-net=localhost
+#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca --allow-net=localhost
 // tm — task manager CLI
 // Usage: tm [command] [args]
 // Compile to ~/.local/bin/tm: see bin/tm-plugin/README.md
@@ -24,6 +24,12 @@ import { nextSteps, statusAfterEvidence, formatNext } from "./tm-plugin/tm-core/
 import {
   eventLine, statusEvents, parseEvidenceInput, unprovenItems, serialiseEvidence, tailLines, parseEvents,
 } from "./tm-plugin/tm-core/events.ts"
+import type { RunPlan } from "./tm-plugin/tm-core/coordinator.ts"
+import {
+  EMPTY_ORCA_STATE, OrcaError, clearGate, dispatchStep, ensureRepo, ensureRun, ensureTerminal, openGate, parseOrcaState,
+  resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers,
+} from "./tm-plugin/tm-core/executors/orca.ts"
+import type { OrcaExec, OrcaState } from "./tm-plugin/tm-core/executors/orca.ts"
 import {
   decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL,
 } from "./tm-plugin/tm-core/coordinator.ts"
@@ -667,7 +673,7 @@ async function cmdRun(args: string[]): Promise<void> {
   if (IS_WORKER) { console.error("tm run is for the coordinator; a worker (TM_ROLE=worker) cannot start a nested run"); Deno.exit(1) }
   const json = args.includes("--json")
   const opt = (name: string) => { const i = args.indexOf(name); return i === -1 ? undefined : args[i + 1] }
-  const id = args.find((a, i) => !a.startsWith("--") && !/^\d+$/.test(a) && !["--max", "--retry", "--redispatch"].includes(args[i - 1]))
+  const id = args.find((a, i) => !a.startsWith("--") && !/^\d+$/.test(a) && !["--max", "--retry", "--redispatch", "--via", "--timeout"].includes(args[i - 1]))
   let { task, root } = await activeOrExit(id)
   const ts = new Date().toISOString()
 
@@ -694,15 +700,33 @@ async function cmdRun(args: string[]): Promise<void> {
   }
 
   const cfg = await readTmConfig()
-  const spec = await loadSpecFor(root, task)
   const max = opt("--max") ? parseInt(opt("--max")!) : Number(cfg.maxParallel ?? DEFAULT_MAX_PARALLEL)
+  const maxParallel = isNaN(max) || max < 1 ? DEFAULT_MAX_PARALLEL : max
+
+  const via = opt("--via")
+  if (via === "orca") return runViaOrca(task, root, cfg, maxParallel, args)
+  if (via) { console.error(`Unknown executor: ${via} (use --via orca, or leave it out for subagents)`); Deno.exit(1) }
+
+  const pass = await runPass(task, root, cfg, maxParallel)
+  const plan = pass.plan
+
+  const reviewAgent = cfg.reviewAgent === "codex" ? "codex" : "claude"
+  if (json) { console.log(JSON.stringify({ ...plan, reviewAgent }, null, 2)); return }
+  console.log(formatRun(plan))
+  if (plan.stop?.kind === "review") console.log(`  reviewer: ${reviewAgent} (tm reviewer brief, then tm reviewer verdict)`)
+  if (plan.stop?.kind === "autonomy") Deno.exit(1)
+}
+
+// One coordinator decision, with its dispatches recorded before anyone starts:
+// a restart sees the steps running and starts nothing twice
+async function runPass(task: Task, root: string, cfg: Record<string, unknown>, maxParallel: number): Promise<{ task: Task; plan: RunPlan }> {
+  const ts = new Date().toISOString()
+  const spec = await loadSpecFor(root, task)
   const plan = decideRun(task, await loadDetails(root, task), spec, await readEvents(root, task.slug), {
     autonomy: effectiveAutonomy(spec, cfg.autonomy as string | undefined),
-    maxParallel: isNaN(max) || max < 1 ? DEFAULT_MAX_PARALLEL : max,
+    maxParallel,
     head: await gitHead(root),
   })
-
-  // record dispatches before anyone starts: a restart sees the steps running and starts nothing twice
   for (const d of plan.dispatch) {
     const before = task
     task = setStatus(task, d.n, "running")
@@ -712,18 +736,122 @@ async function cmdRun(args: string[]): Promise<void> {
       ...statusEvents(before, task, ts, d.id),
     ])
   }
+  return { task, plan }
+}
 
-  const reviewAgent = cfg.reviewAgent === "codex" ? "codex" : "claude"
-  if (json) { console.log(JSON.stringify({ ...plan, reviewAgent }, null, 2)); return }
-  console.log(formatRun(plan))
-  if (plan.stop?.kind === "review") console.log(`  reviewer: ${reviewAgent} (tm reviewer brief, then tm reviewer verdict)`)
-  if (plan.stop?.kind === "autonomy") Deno.exit(1)
+// ── tm run --via orca — the same coordinator, with Orca workers ──────────────
+
+async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>, maxParallel: number, args: string[]): Promise<void> {
+  const once = args.includes("--once")
+  const ti = args.indexOf("--timeout")
+  const timeoutMs = (ti === -1 ? 60 : Math.max(1, parseInt(args[ti + 1]) || 60)) * 60_000
+  const started = Date.now()
+  const exec: OrcaExec = async (a) => {
+    try {
+      const { code, stdout, stderr } = await new Deno.Command("orca", { args: [...a], cwd: root, stdout: "piped", stderr: "piped" }).output()
+      const dec = new TextDecoder()
+      return { code, stdout: dec.decode(stdout), stderr: dec.decode(stderr) }
+    } catch (e) {
+      return { code: 127, stdout: "", stderr: `orca not found: ${e} (brew install --cask stablyai/orca/orca)` }
+    }
+  }
+  const dir = taskPaths(root, task.slug).dir
+  let state: OrcaState = parseOrcaState(await readFile(`${dir}/orca.json`)) ?? EMPTY_ORCA_STATE
+  const save = () => writeFile(`${dir}/orca.json`, serialiseOrcaState(state))
+  const reload = async () => (await loadTask(root, task.slug)) ?? task
+  let lastShown = ""
+
+  try {
+    state = await ensureRepo(exec, state, root)
+    state = await ensureTerminal(exec, state, root, Deno.env.get("ORCA_TERMINAL_HANDLE"))
+    state = await ensureRun(exec, state, `${task.id}: ${task.title}`)
+    await save()
+    console.log(`Orca run ${state.runId} · caller ${state.terminal}`)
+
+    for (;;) {
+      // answers given in Orca (on the Mac or the phone) go back into tm
+      for (const [n, answer] of await resolvedGates(exec, state)) {
+        task = await reload()
+        if (task.steps.find(s => s.n === n)?.status === "blocked") {
+          const ts = new Date().toISOString()
+          await appendNote(taskPaths(root, task.slug).stepDetailMd(n), `A: ${answer}`, ts)
+          await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.answer", step: n, note: answer }])
+          task = await changeStatus(root, task, n, "pending", ts, "answered in Orca")
+          console.log(`✓ step ${n} answered in Orca: ${answer}`)
+        }
+        state = clearGate(state, n)
+        await save()
+      }
+
+      const pass = await runPass(await reload(), root, cfg, maxParallel)
+      task = pass.task
+      const plan = pass.plan
+      for (const d of plan.dispatch) {
+        state = await dispatchStep(exec, state, {
+          step: d.n, title: d.title, brief: await briefFor(task, root, d.n), tmDispatch: d.id,
+          ...(d.agent ? { agent: d.agent } : {}), ...(d.model ? { model: d.model } : {}),
+        }, async (text) => { const p = `${dir}/orca-step-${d.n}.md`; await writeFile(p, text); return p })
+        await save()
+        console.log(`▶ step ${d.n} → Orca worker ${state.steps[String(d.n)].dispatchId} [${d.id}]`)
+      }
+      for (const q of plan.questions) {
+        if (!state.steps[String(q.n)] || state.steps[String(q.n)].gateId) continue
+        state = await openGate(exec, state, q.n, q.question || `Step ${q.n} needs a decision`)
+        await save()
+        console.log(`? step ${q.n} asks (Orca gate ${state.steps[String(q.n)].gateId}, answer in Orca or with tm ask ${q.n} --answer): ${q.question}`)
+      }
+
+      const shown = formatRun(plan)
+      if (shown !== lastShown) { console.log(shown); lastShown = shown }
+      if (once) return
+
+      const gatesOpen = Object.values(state.steps).some(s => s.gateId)
+      if (!plan.dispatch.length && !plan.inFlight.length && !gatesOpen) {
+        if (plan.stop?.kind === "autonomy") Deno.exit(1)
+        return
+      }
+      if (Date.now() - started > timeoutMs) {
+        console.log("Still running after the timeout. Run tm run --via orca again to reconnect; nothing starts twice.")
+        return
+      }
+      if (!plan.inFlight.length && !plan.dispatch.length) {
+        await new Promise(r => setTimeout(r, 15_000))     // only gates open: wait for the user's answer
+        continue
+      }
+      const messages = await waitForWorkers(exec, state, Math.min(10 * 60_000, timeoutMs))
+      for (const m of messages) {
+        const n = stepOfMessage(state, m)
+        if (n === undefined) continue
+        task = await reload()
+        const status = task.steps.find(s => s.n === n)?.status
+        // a worker that gave up without telling tm: record it so the run does not wait forever
+        if (m.payload?.outcome === "failed" && status === "running") {
+          const ts = new Date().toISOString()
+          const reason = (m.body || m.subject || "worker reported failure").trim()
+          await appendNote(taskPaths(root, task.slug).stepDetailMd(n), `Failed: ${reason}`, ts)
+          await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: reason }])
+          await changeStatus(root, task, n, "failed", ts, "orca worker failed")
+        }
+        console.log(`· step ${n}: ${m.type}${m.payload?.outcome ? ` ${m.payload.outcome}` : ""}`)
+      }
+    }
+  } catch (e) {
+    await save()
+    if (!(e instanceof OrcaError)) throw e
+    console.error(e.message)
+    console.error("Is Orca running? Try: orca open && orca status")
+    Deno.exit(1)
+  }
 }
 
 // tm brief <n> — self-contained brief for the worker on step n
 async function cmdBrief(args: string[]): Promise<void> {
   const { task, root } = await activeOrExit()
   const n = stepArg(task, args[0] ?? String(task.activeStep), "Usage: tm brief <n>")
+  console.log(await briefFor(task, root, n))
+}
+
+async function briefFor(task: Task, root: string, n: number): Promise<string> {
   const paths = taskPaths(root, task.slug)
   const details = await loadDetails(root, task)
   const detail = details.get(n) ?? null
@@ -734,10 +862,10 @@ async function cmdBrief(args: string[]): Promise<void> {
       .filter(Boolean).join(" ")
     deps.push({ n: d, title: task.steps.find(s => s.n === d)?.title ?? "", evidence })
   }
-  console.log(buildBrief({
+  return buildBrief({
     task, step: n, detail, spec: await loadSpecFor(root, task),
     stepNotes: section((await readFile(paths.stepDetailMd(n))) ?? "", "Notes"), deps,
-  }))
+  })
 }
 
 // tm ask <n> <question>           (worker) park the step until the user answers

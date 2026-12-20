@@ -26,6 +26,10 @@ If `TM_ROLE=worker` is set in your environment, stop: workers never coordinate.
 - `review`: every step is done and the stop line allows a push, so the change gets a read-only review first. Get the prompt with `tm reviewer brief`. If `reviewAgent` is `claude`, start one `step-reviewer` subagent with it; if `codex` and the `codex` CLI is installed, run Codex read-only with it. Pipe the reviewer's JSON to `tm reviewer verdict -`. Blocking findings reopen the steps that own the files: continue the loop. Findings tm prints as not owned by any step are yours to fix or to put to the user. Never push while tm run says `review`.
 - `done`: follow the stop line in `permits`. `local`: commit if needed, never push. `pr`: open the PR following the repository's conventions, then stop; never merge. `merged`: merge only after the review gate passes. Then tell the user the task is finished.
 
+## With Orca
+
+If the user wants Orca workers (or `tm run --via orca` was used before: an `orca.json` sits in the task folder), don't start subagents. Run `tm run --via orca` instead: it starts Orca workers, turns questions into Orca gates for the phone, and waits for them. When it returns, act on its last stop line as above, then run it again.
+
 ## Resuming
 
 If a step shows in `inFlight` but no worker of yours is working on it (you restarted, the session ended), run `tm run --redispatch <n>` and start a worker with a fresh `tm brief <n>`.
