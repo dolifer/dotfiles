@@ -52,10 +52,12 @@ curl -fsSL https://raw.githubusercontent.com/dolifer/dotfiles/main/bootstrap.sh 
 
 This will install Xcode CLT (if needed), clone the repo, install Homebrew + packages, set up zinit, and sync all configs.
 
+The same one-liner is safe on a machine that already has `~/.dotfiles`, in any state: it brings the clone up to date and re-runs install. That works even after `main` was force-pushed (a history rewrite), with uncommitted edits, or with another branch checked out. Edits are stashed and put back, commits only that machine has are replayed on top of the new history, and the old HEAD is kept as a `backup/main-<date>` branch whenever history was replaced. A local commit that conflicts with origin is skipped with a warning (it stays on the backup branch), and edits that conflict stay in `git stash list`. `dot update` does the same. Both run the newest `scripts/sync.sh` straight from origin, so a fix there reaches even a clone too old to pull. Run `bash tests/sync.sh` after changing it.
+
 ## Everyday use: `dot`
 
 ```sh
-dot update     # pull latest, re-run install, restart zsh (refuses if the repo has local changes)
+dot update     # sync with origin (keeps local edits, survives rewritten history), re-run install, restart zsh
 dot reload     # restart zsh to pick up config changes
 dot edit       # open the repo in $EDITOR (Zed by default); dot edit .zshrc for one file
 dot status     # what you've changed; dot diff to see it
