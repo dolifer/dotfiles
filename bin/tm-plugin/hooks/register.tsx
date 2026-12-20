@@ -40,6 +40,16 @@ Break these when: asked to explain (go long, use headers); a destructive action 
 Pre-send: if the reader reads only the first and last line, do they know what to do next and what just happened?
 If the reader says "stop adhd mode" or "normal mode", confirm in one line and drop these rules for the rest of the session.`
 
+// ── Work rules ────────────────────────────────────────────────────────────────
+// Habits /tm-audit kept finding in real sessions. Every turn re-reads the whole context,
+// so anything that grows it (a file read twice, a dump of bytes, a review done inline) is paid for again and again.
+
+const WORK_RULES = `## Work rules (token budget)
+1. Reviews and audits that span many files: run them as an agent with subagents. Split the files between subagents, have each return findings only, and keep just the conclusions in this session.
+2. Read each file once. Read the whole file, or the parts you need, a single time and work from that. Read again only after the file changed (your own Edit already confirms the change; don't re-read to check it).
+3. Never move a file by printing it: no base64, \`cat\` of a binary, or \`head -c\` chunks to copy bytes between machines. Use a copy tool (scp, gh, git push/fetch, a staging or upload tool) or write it to disk.
+4. Keep command output small: filter with grep/head/--jq before it reaches the transcript.`
+
 // ── Task context for prompt injection ────────────────────────────────────────
 
 function taskContext(task: Task, detail?: StepDetail | null): string {
@@ -93,6 +103,7 @@ async function doWriteHandoff(
 
 const CONFIG_DEFAULTS = {
   adhdMode:           "on"     as "on" | "off",
+  workRules:          "on"     as "on" | "off",
   warnAt:             70,
   proposeAt:          85,
   blockAt:            95,
@@ -127,6 +138,7 @@ export const register: Register = (on, options) => {
   // plugin.json userConfig seeds defaults; ~/.claude/tasks/.tm-config.json (written by /tm-config) overrides them
   const seed: TmConfig = {
     adhdMode:           (options.adhdMode as TmConfig["adhdMode"]) ?? CONFIG_DEFAULTS.adhdMode,
+    workRules:          (options.workRules as TmConfig["workRules"]) ?? CONFIG_DEFAULTS.workRules,
     warnAt:             Number(options.warnAt    ?? CONFIG_DEFAULTS.warnAt),
     proposeAt:          Number(options.proposeAt ?? CONFIG_DEFAULTS.proposeAt),
     blockAt:            Number(options.blockAt   ?? CONFIG_DEFAULTS.blockAt),
@@ -184,7 +196,7 @@ export const register: Register = (on, options) => {
       : result
   })
 
-  // ── prompt.compose: inject task context + ADHD rules ─────────────────────
+  // ── prompt.compose: inject task context, ADHD and work rules ─────────────
 
   on("prompt.compose", async ($, e, next) => {
     const result = await next(e)
@@ -203,8 +215,9 @@ export const register: Register = (on, options) => {
       }
     }
 
-    const { adhdMode } = await read($, configAtom)
+    const { adhdMode, workRules } = await read($, configAtom)
     if (adhdMode !== "off") sections.push({ id: "tm:adhd-rules", text: ADHD_RULES, scope: "session" })
+    if (workRules !== "off") sections.push({ id: "tm:work-rules", text: WORK_RULES, scope: "session" })
 
     return { ...result, sections }
   })
@@ -581,6 +594,7 @@ Propose the full step list (replace or refine existing steps as needed).`
         "tm config  (edit: /tm-config <key> <value>)",
         "",
         `  adhdMode           ${cfg.adhdMode}`,
+        `  workRules          ${cfg.workRules}`,
         `  warnAt             ${cfg.warnAt}%`,
         `  proposeAt          ${cfg.proposeAt}%`,
         `  blockAt            ${cfg.blockAt}%`,

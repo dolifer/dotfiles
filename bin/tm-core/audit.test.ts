@@ -1,7 +1,7 @@
 // tm-core/audit.test.ts — /tm-audit waste detection and the transcript formats tm analyse reads
 
 import { assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
-import { auditCalls, formatAudit, isBlobDump, isSleepWait } from "../tm-plugin/tm-core/audit.ts"
+import { auditCalls, formatAudit, isBlobDump, isSleepWait, shellReads } from "../tm-plugin/tm-core/audit.ts"
 import { extractSessionSummary, parseJsonl } from "./analyse.ts"
 
 const call = (name: string, input: Record<string, unknown>, isError = false) => ({ name, input, isError })
@@ -70,6 +70,23 @@ Deno.test("[audit] blobs printed into the transcript", () => {
   const r = auditCalls([bash("base64 -w0 tm.bundle")])
   assertEquals(r.blobDumps, 1)
   assertStringIncludes(formatAudit(r, 1), "Blobs in output:      1")
+})
+
+Deno.test("[audit] shell reads", () => {
+  assertEquals(shellReads("cd /r && cat a.zsh b.md | grep x"), [{ path: "a.zsh", part: "all" }, { path: "b.md", part: "all" }])
+  assertEquals(shellReads("sed -n 1,60p .zsh/dot.zsh && head -40 tests/pj.zsh"),
+    [{ path: ".zsh/dot.zsh", part: "sed -n 1,60p" }, { path: "tests/pj.zsh", part: "head -40" }])
+  assertEquals(shellReads("cat > x.sh <<'EOF'\ncat inner.txt\nEOF"), [])
+})
+
+Deno.test("[audit] repeat reads: same file or same part again with no write in between", () => {
+  assertEquals(auditCalls([bash("cat a.zsh"), bash("grep -n x a.zsh"), bash("sed -n 1,9p a.zsh")]).repeatReads, 1)
+  assertEquals(auditCalls([bash("sed -n 1,60p a.zsh"), bash("sed -n 100,120p a.zsh")]).repeatReads, 0)
+  assertEquals(auditCalls([bash("sed -n 1,60p a.zsh"), bash("sed -n 1,60p a.zsh && ls")]).repeatReads, 1)
+  assertEquals(auditCalls([read("/a"), read("/a")]).repeatReads, 1)
+  assertEquals(auditCalls([read("/a"), edit("/a"), read("/a")]).repeatReads, 0)
+  assertEquals(auditCalls([bash("cat a.zsh"), bash("sed -i s/x/y/ a.zsh"), bash("cat a.zsh")]).repeatReads, 0)
+  assertEquals(auditCalls([bash("cat a.zsh"), bash("git checkout -q other"), bash("cat a.zsh")]).repeatReads, 0)
 })
 
 Deno.test("[audit] ToolSearch repeats are counted per tool", () => {

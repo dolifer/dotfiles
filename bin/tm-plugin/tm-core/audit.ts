@@ -13,6 +13,7 @@ export type AuditReport = {
   pollingCalls: number       // identical non-Bash calls 3+ in a row, and sleep-wait shell commands
   toolSearchRepeats: number  // ToolSearch select: of a tool already loaded
   blobDumps: number          // shell commands that print base64 or a large byte range into the transcript
+  repeatReads: number        // the same file (or the same part of it) read again with no write in between
   examples: string[]
 }
 
@@ -76,11 +77,39 @@ export function isBlobDump(command: string): boolean {
   })
 }
 
+/**
+ * Files a shell command prints: `cat f`, `head [-n] N f`, `tail [-n] N f`, `sed -n A,Bp f`,
+ * `less f`, `bat f`. `part` is "all" for a whole file, else the range asked for.
+ */
+export function shellReads(command: string): { path: string, part: string }[] {
+  const out: { path: string, part: string }[] = []
+  const op = /(?:^|[;&|\n(]\s*)(cat|less|bat|head|tail|sed\s+-n)\s+((?:-n\s*)?-?\d+\s+|['"]?[\d,$]+p['"]?\s+)?((?:[\w.~\/-]+\s*)+)/g
+  for (const m of runnablePart(command).matchAll(op)) {
+    const verb = m[1]!.replace(/\s+/g, " ")
+    const part = verb === "cat" || verb === "less" || verb === "bat" ? "all" : `${verb} ${(m[2] ?? "").trim()}`
+    for (const path of m[3]!.trim().split(/\s+/)) if (/[./]/.test(path) && !path.startsWith("-")) out.push({ path, part })
+  }
+  return out
+}
+
+const GIT_REWRITES = /\bgit\s+(?:checkout|switch|reset|pull|merge|rebase|stash|cherry-pick|apply|am)\b/
+const SHELL_WRITE = /(?:^|[^0-9&])>|\bsed\s+-i\b|\btee\b|\bopen\(|\bmv\b|\bcp\b|\bpatch\b|\bperl\s+-[a-z]*i/
+
 export function auditCalls(calls: readonly AuditCall[]): AuditReport {
-  const r: AuditReport = { reReads: 0, redundantCmds: 0, pollingCalls: 0, toolSearchRepeats: 0, blobDumps: 0, examples: [] }
+  const r: AuditReport = { reReads: 0, redundantCmds: 0, pollingCalls: 0, toolSearchRepeats: 0, blobDumps: 0, repeatReads: 0, examples: [] }
   const editedLast = new Set<string>()  // paths whose last touch was a successful Edit/Write
   const loaded = new Set<string>()      // tools fetched with ToolSearch select:
   let lastCommand: string | undefined   // last Bash command, while nothing has changed state since
+  const readParts = new Map<string, Set<string>>()  // per file, parts read since its last write
+  const noteRead = (path: string, part: string) => {
+    const parts = readParts.get(path) ?? new Set<string>()
+    if (parts.has("all") || parts.has(part)) {
+      r.repeatReads++
+      r.examples.push(`read again, unchanged: ${short(path)}`)
+    }
+    parts.add(part)
+    readParts.set(path, parts)
+  }
   let runSig = ""
   let runLength = 0
 
@@ -93,8 +122,18 @@ export function auditCalls(calls: readonly AuditCall[]): AuditReport {
       r.examples.push(`re-read after edit: ${short(path)}`)
     }
 
+    if ((c.name === "Edit" || c.name === "Write") && path) readParts.delete(path)
+    if (c.name === "Read" && path && !c.isError) {
+      const { offset, limit } = c.input as { offset?: number, limit?: number }
+      noteRead(path, offset || limit ? `lines ${offset ?? 1}+${limit ?? ""}` : "all")
+    }
+
     if (c.name === "Bash") {
       const command = commandOf(c)
+      const run = runnablePart(command)
+      if (GIT_REWRITES.test(run)) readParts.clear()
+      else if (SHELL_WRITE.test(run)) for (const p of [...readParts.keys()]) if (command.includes(p)) readParts.delete(p)
+      for (const { path: p, part } of shellReads(command)) noteRead(p, part)
       if (command && command === lastCommand) {
         r.redundantCmds++
         r.examples.push(`same command again: ${short(command)}`)
@@ -137,7 +176,7 @@ export function auditCalls(calls: readonly AuditCall[]): AuditReport {
 }
 
 export function formatAudit(r: AuditReport, totalCalls: number): string {
-  const total = r.reReads + r.redundantCmds + r.pollingCalls + r.toolSearchRepeats + r.blobDumps
+  const total = r.reReads + r.redundantCmds + r.pollingCalls + r.toolSearchRepeats + r.blobDumps + r.repeatReads
   if (!total) return `No audit findings this session (${totalCalls} tool calls checked).`
   return [
     `Session audit (${totalCalls} tool calls checked):`,
@@ -146,6 +185,7 @@ export function formatAudit(r: AuditReport, totalCalls: number): string {
     `  Polling calls:        ${r.pollingCalls}`,
     `  ToolSearch repeats:   ${r.toolSearchRepeats}`,
     `  Blobs in output:      ${r.blobDumps}`,
+    `  Repeat reads:         ${r.repeatReads}`,
     "",
     ...r.examples.slice(0, 5).map(e => `  · ${e}`),
     ...(r.examples.length > 5 ? [`  · …and ${r.examples.length - 5} more`] : []),
