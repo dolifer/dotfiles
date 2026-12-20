@@ -36,11 +36,11 @@ Shows context usage % in the pane. At configurable thresholds:
 
 ## ADHD mode
 
-On by default: every session gets compact, action-first response rules (from `ADHD_RULES` in `hooks/register.tsx`), including skills and agents. Turn off with `/config tm.adhdMode off`. There is no separate skill to invoke.
+On by default: every session gets compact, action-first response rules (from `ADHD_RULES` in `hooks/register.tsx`), including skills and agents. Turn off with `/tm-config adhdMode off`; it is saved to `~/.claude/tasks/.tm-config.json` and sticks across sessions. There is no separate skill to invoke. The rules reach the main session, not subagents.
 
 ## Configuration
 
-Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.options`:
+Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.options`. `/tm-config <key> <value>` overrides those and persists across sessions:
 
 | Key | Default | Description |
 |-----|---------|-------------|

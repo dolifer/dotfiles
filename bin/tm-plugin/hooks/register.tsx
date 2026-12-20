@@ -37,7 +37,8 @@ The reader has ADHD: small working memory, starting is the hardest step, vague e
 7. Show what now works, concretely. Errors: cause then fix, matter-of-fact.
 8. No preamble, no recap, no closers. No idioms; say the literal action. Keep a hedge only when it carries real uncertainty.
 Break these when: asked to explain (go long, use headers); a destructive action is ahead (confirm first); three "still broken" turns (name the shaky assumption, ask one question); the request is ambiguous (one short question); a rule would delete the answer itself or fights the harness's own rules (the constraint wins, the shape stays).
-Pre-send: if the reader reads only the first and last line, do they know what to do next and what just happened?`
+Pre-send: if the reader reads only the first and last line, do they know what to do next and what just happened?
+If the reader says "stop adhd mode" or "normal mode", confirm in one line and drop these rules for the rest of the session.`
 
 // ── Task context for prompt injection ────────────────────────────────────────
 
@@ -105,11 +106,16 @@ type TmConfig = typeof CONFIG_DEFAULTS
 
 const configAtom = atom({ plugin: "tm", key: "config" } as const, CONFIG_DEFAULTS)
 
-async function loadConfig(read: (p: string) => Promise<string>, home: string): Promise<TmConfig> {
+// Only the keys saved by /tm-config, so they can override the plugin options.
+async function loadConfig(read: (p: string) => Promise<string>, home: string): Promise<Partial<TmConfig>> {
   try {
     const raw = await read(`${home}/.claude/tasks/.tm-config.json`)
-    return { ...CONFIG_DEFAULTS, ...JSON.parse(raw) }
-  } catch { return CONFIG_DEFAULTS }
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object") return {}
+    return Object.fromEntries(
+      Object.entries(parsed).filter(([k]) => k in CONFIG_DEFAULTS),
+    ) as Partial<TmConfig>
+  } catch { return {} }
 }
 
 async function saveConfig($: EngineInterface, home: string, cfg: TmConfig): Promise<void> {
@@ -118,7 +124,7 @@ async function saveConfig($: EngineInterface, home: string, cfg: TmConfig): Prom
 
 export const register: Register = (on, options) => {
 
-  // plugin.json userConfig seeds defaults; ~/.claude/tasks/.tm-config.json overrides at runtime
+  // plugin.json userConfig seeds defaults; ~/.claude/tasks/.tm-config.json (written by /tm-config) overrides them
   const seed: TmConfig = {
     adhdMode:           (options.adhdMode as TmConfig["adhdMode"]) ?? CONFIG_DEFAULTS.adhdMode,
     warnAt:             Number(options.warnAt    ?? CONFIG_DEFAULTS.warnAt),
@@ -139,9 +145,9 @@ export const register: Register = (on, options) => {
     const root = await findProjectRoot((p) => $.fs.stat(p), cwd)
     update($, projectRootAtom, () => root)
 
-    // userConfig (seed) wins; file is a local override for things not in /config
+    // /tm-config choices survive restarts: the saved file wins over the plugin options
     const fileCfg = await loadConfig((p) => $.fs.read(p), home)
-    update($, configAtom, () => ({ ...fileCfg, ...seed }))
+    update($, configAtom, () => ({ ...seed, ...fileCfg }))
 
     const task = await resolveActiveTask((p) => $.fs.read(p), root, home)
     if (task) {
