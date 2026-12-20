@@ -148,6 +148,7 @@ Deno.test("[evidence] file lists checks with output tails, proofs and gaps", () 
   assert(md.includes("FAILED | 1"))
   assert(md.includes("## Unverified\n(none)"))
   assertEquals(tailLines(Array.from({ length: 30 }, (_, i) => `l${i}`).join("\n"), 3), "l27\nl28\nl29")
+  assertEquals(tailLines("\x1b[32mok\x1b[0m | 3 passed"), "ok | 3 passed")
 })
 
 Deno.test("[graph] formatNext shows ready checks, gates and why steps wait", () => {

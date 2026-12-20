@@ -30,6 +30,18 @@ import { parseSpec, specState } from "./spec.ts"
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+// The CLI reads ~/.claude/tasks (config, global index). Point HOME at a scratch folder so a
+// developer's own settings (e.g. autonomy auto-step) never change test results, and keep
+// DENO_DIR on the real cache so dependencies are not downloaded again.
+const REAL_HOME = Deno.env.get("HOME") ?? "/tmp"
+const DENO_DIR = Deno.env.get("DENO_DIR") ?? (Deno.build.os === "darwin"
+  ? `${REAL_HOME}/Library/Caches/deno`
+  : `${Deno.env.get("XDG_CACHE_HOME") ?? `${REAL_HOME}/.cache`}/deno`)
+const TEST_HOME = Deno.makeTempDirSync({ prefix: "tm-home-" })
+function tmEnv(extra: Record<string, string> = {}): Record<string, string> {
+  return { ...Deno.env.toObject(), HOME: TEST_HOME, DENO_DIR, ...extra }
+}
+
 async function tmpDir(): Promise<string> {
   return await Deno.makeTempDir({ prefix: "tm-skill-test-" })
 }
@@ -55,7 +67,7 @@ async function runTm(root: string, sessionId = "test-session-abc", ...args: stri
       new URL("../../tm.ts", import.meta.url).pathname,
       ...args,
     ],
-    env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: sessionId },
+    env: tmEnv({ CLAUDE_SESSION_ID: sessionId }),
     cwd: root,
     stdout: "piped",
     stderr: "piped",
@@ -94,7 +106,7 @@ Deno.test("[create] creates task from JSON stdin", async () => {
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
-    env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: "test-session-create" },
+    env: tmEnv({ CLAUDE_SESSION_ID: "test-session-create" }),
     cwd: root,
   })
   const proc = cmd.spawn()
@@ -146,7 +158,7 @@ Deno.test("[create] rejects empty steps", async () => {
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
-    env: { HOME: Deno.env.get("HOME") ?? "/tmp" },
+    env: tmEnv(),
     cwd: root,
   })
   const proc = cmd.spawn()
@@ -172,7 +184,7 @@ Deno.test("[create] skill: batch edits — tm new then tm done in one session", 
       "new", "--from-stdin",
     ],
     stdin: "piped", stdout: "piped", stderr: "piped",
-    env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: "test-session-batch" },
+    env: tmEnv({ CLAUDE_SESSION_ID: "test-session-batch" }),
     cwd: root,
   })
   const p = create.spawn()
@@ -461,7 +473,7 @@ Deno.test("[create] step-size: more than 10 steps should still create (CLI has n
       "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
     stdin: "piped", stdout: "piped", stderr: "piped",
-    env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: "test-step-size" },
+    env: tmEnv({ CLAUDE_SESSION_ID: "test-step-size" }),
     cwd: root,
   })
   const p = cmd.spawn()
@@ -502,7 +514,7 @@ Deno.test("[spec] tm new writes spec.md; answering renumbers; approve waits for 
     args: ["run", "--allow-read", "--allow-write", "--allow-env",
       "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
-    stdin: "piped", stdout: "piped", stderr: "piped", cwd: root,
+    stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(),
   })
   const p = cmd.spawn()
   const w = p.stdin.getWriter()
@@ -544,7 +556,7 @@ Deno.test("[auto-step] evidence, failing checks, acceptance proofs and review ga
   const p = new Deno.Command("deno", {
     args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
       "--allow-net=localhost", new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
-    stdin: "piped", stdout: "piped", stderr: "piped", cwd: root,
+    stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(),
   }).spawn()
   const w = p.stdin.getWriter()
   await w.write(new TextEncoder().encode(payload))

@@ -103,8 +103,10 @@ export function serialiseEvidence(e: Evidence): string {
   return lines.join("\n")
 }
 
-// Last n lines, so a long test run does not flood the evidence file or the transcript
+// Last n lines, so a long test run does not flood the evidence file or the transcript.
+// Colour codes are dropped: the evidence is read as plain markdown.
 export function tailLines(text: string, n = 20): string {
-  const lines = text.trimEnd().split("\n")
+  // deno-lint-ignore no-control-regex
+  const lines = text.replace(/\x1b\[[0-9;]*m/g, "").trimEnd().split("\n")
   return lines.slice(-n).join("\n")
 }
