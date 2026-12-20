@@ -38,6 +38,12 @@ Shows context usage % in the pane. At configurable thresholds:
 
 On by default: every session gets compact, action-first response rules (from `ADHD_RULES` in `hooks/register.tsx`), including skills and agents. Turn off with `/tm-config adhdMode off`; it is saved to `~/.claude/tasks/.tm-config.json` and sticks across sessions. There is no separate skill to invoke. The rules reach the main session, not subagents.
 
+## Work rules
+
+On by default: every session also gets a few token-budget rules (`WORK_RULES` in `hooks/register.tsx`): run multi-file reviews as an agent with subagents, read each file once, never move files by printing base64, keep command output small. They come from what `/tm-audit` kept finding. Turn off with `/tm-config workRules off`.
+
+`/tm-audit` checks the current session for: re-reads after edit, repeat reads of an unchanged file (Read or `cat`/`sed -n`/`head`), the same command run twice, sleep-wait loops, ToolSearch repeats, and base64 or large byte ranges printed into the transcript. Sleeps in code being written, sampling loops and retries with backoff don't count.
+
 ## Configuration
 
 Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.options`. `/tm-config <key> <value>` overrides those and persists across sessions:
@@ -45,6 +51,7 @@ Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.opt
 | Key | Default | Description |
 |-----|---------|-------------|
 | `adhdMode` | `on` | Compact responses |
+| `workRules` | `on` | Token-budget rules (subagents for reviews, read once, no base64 transfers) |
 | `warnAt` | `70` | Context % for amber badge |
 | `proposeAt` | `85` | Context % to propose handoff |
 | `blockAt` | `95` | Context % to block prompts |

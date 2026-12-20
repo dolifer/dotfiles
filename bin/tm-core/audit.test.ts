@@ -1,7 +1,7 @@
 // tm-core/audit.test.ts — /tm-audit waste detection and the transcript formats tm analyse reads
 
 import { assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
-import { auditCalls, formatAudit, isSleepWait } from "../tm-plugin/tm-core/audit.ts"
+import { auditCalls, formatAudit, isBlobDump, isSleepWait, shellReads } from "../tm-plugin/tm-core/audit.ts"
 import { extractSessionSummary, parseJsonl } from "./analyse.ts"
 
 const call = (name: string, input: Record<string, unknown>, isError = false) => ({ name, input, isError })
@@ -38,6 +38,55 @@ Deno.test("[audit] sleep-waits", () => {
   assertEquals(isSleepWait("for f in a b; do cat $f; done"), false)
   assertEquals(isSleepWait("for p in 1 2; do kill $p; done; sleep 2; pgrep x"), false)
   assertEquals(auditCalls([bash("while true; do sleep 5; done")]).pollingCalls, 1)
+  assertEquals(isSleepWait("until test -f x\ndo\n  sleep 1\ndone"), true)
+})
+
+Deno.test("[audit] sleep-wait needs loop syntax and a real wait", () => {
+  // words in a commit message are not a loop
+  assertEquals(isSleepWait(`git commit -m "wait for the cache to do its job, sleep 2 is not enough"`), false)
+  assertEquals(isSleepWait(`git commit -qm "for slow hosts\ndo a sleep 60 before retrying"`), false)
+  // code being written, not run
+  assertEquals(isSleepWait("cat > poll.sh <<'EOF'\nwhile true; do sleep 5; done\nEOF\nchmod +x poll.sh"), false)
+  assertEquals(isSleepWait("python3 - <<EOF\nimport time\nfor x in y:\n    sleep 60\nEOF"), false)
+  assertEquals(isSleepWait("cat > a <<EOF\nx\nEOF\nsleep 60"), true)
+  // sampling a few times on purpose
+  assertEquals(isSleepWait("for i in 1 2; do zsh -i -c true; sleep 2; done"), false)
+  assertEquals(isSleepWait("for i in 1 2 3; do ps aux | grep x; sleep 10; done"), false)
+  // retry with backoff only sleeps after a failure
+  assertEquals(isSleepWait("for i in 1 2 3 4; do git push -u origin b && break || sleep $((2**i)); done"), false)
+  // waiting until something is ready
+  assertEquals(isSleepWait("for i in 1 2 3; do gh run view --json status | grep -q done && break; sleep 10; done"), true)
+})
+
+Deno.test("[audit] blobs printed into the transcript", () => {
+  assertEquals(isBlobDump("base64 -w0 tm.bundle"), true)
+  assertEquals(isBlobDump("base64 -w0 x > x.b64; md5sum x; head -c 60000 x.b64"), true)
+  assertEquals(isBlobDump("tail -c +60001 x.b64"), true)
+  assertEquals(isBlobDump("git bundle create - a..b 2>/dev/null | base64 | wc -c"), false)
+  assertEquals(isBlobDump("base64 -w0 x > x.b64"), false)
+  assertEquals(isBlobDump("echo $B | base64 -d > x.bundle"), false)
+  assertEquals(isBlobDump("head -c 200 README.md"), false)
+  assertEquals(isBlobDump("cat > t.sh <<'EOF'\nbase64 -w0 \"$1\"\nEOF"), false)
+  const r = auditCalls([bash("base64 -w0 tm.bundle")])
+  assertEquals(r.blobDumps, 1)
+  assertStringIncludes(formatAudit(r, 1), "Blobs in output:      1")
+})
+
+Deno.test("[audit] shell reads", () => {
+  assertEquals(shellReads("cd /r && cat a.zsh b.md | grep x"), [{ path: "a.zsh", part: "all" }, { path: "b.md", part: "all" }])
+  assertEquals(shellReads("sed -n 1,60p .zsh/dot.zsh && head -40 tests/pj.zsh"),
+    [{ path: ".zsh/dot.zsh", part: "sed -n 1,60p" }, { path: "tests/pj.zsh", part: "head -40" }])
+  assertEquals(shellReads("cat > x.sh <<'EOF'\ncat inner.txt\nEOF"), [])
+})
+
+Deno.test("[audit] repeat reads: same file or same part again with no write in between", () => {
+  assertEquals(auditCalls([bash("cat a.zsh"), bash("grep -n x a.zsh"), bash("sed -n 1,9p a.zsh")]).repeatReads, 1)
+  assertEquals(auditCalls([bash("sed -n 1,60p a.zsh"), bash("sed -n 100,120p a.zsh")]).repeatReads, 0)
+  assertEquals(auditCalls([bash("sed -n 1,60p a.zsh"), bash("sed -n 1,60p a.zsh && ls")]).repeatReads, 1)
+  assertEquals(auditCalls([read("/a"), read("/a")]).repeatReads, 1)
+  assertEquals(auditCalls([read("/a"), edit("/a"), read("/a")]).repeatReads, 0)
+  assertEquals(auditCalls([bash("cat a.zsh"), bash("sed -i s/x/y/ a.zsh"), bash("cat a.zsh")]).repeatReads, 0)
+  assertEquals(auditCalls([bash("cat a.zsh"), bash("git checkout -q other"), bash("cat a.zsh")]).repeatReads, 0)
 })
 
 Deno.test("[audit] ToolSearch repeats are counted per tool", () => {
