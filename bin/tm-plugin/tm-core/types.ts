@@ -1,6 +1,14 @@
 // tm-core/types.ts — shared types for CLI (Deno) and plugin adapter (Node)
 
-export type StepStatus = "pending" | "active" | "done" | "skipped"
+// running/review/blocked/failed are set by the coordinator; guided tasks only use the first four
+export type StepStatus = "pending" | "active" | "done" | "skipped" | "running" | "review" | "blocked" | "failed"
+
+// How far autonomy may take a task. Nothing ever goes past it.
+export type StopLine = "plan" | "local" | "pr" | "merged"
+export const STOP_LINES: readonly StopLine[] = ["plan", "local", "pr", "merged"]
+
+// Who must accept a step before its dependents start
+export type Gate = "none" | "review" | "human"
 
 export type Step = {
   readonly n: number          // 1-based
@@ -19,7 +27,42 @@ export type StepDetail = {
   readonly body?: string      // what this step involves / implementation notes
   readonly acceptance: readonly string[]  // [ ] checklist items
   readonly refs: readonly string[]        // URLs, RFC numbers, file paths
+  readonly deps?: readonly number[]       // steps that must be done first; absent = the previous step
+  readonly owns?: readonly string[]       // paths this step may edit (globs)
+  readonly checks?: readonly string[]     // commands that must pass before the step closes
+  readonly gate?: Gate
+  readonly model?: string
+  readonly agent?: string
 }
+
+// ── Spec ─────────────────────────────────────────────────────────────────────
+// Stored at <task-dir>/spec.md. Open questions hold only unanswered items: an answer moves
+// into decisions and the remaining questions renumber.
+
+export type SpecStatus = "draft" | "approved"
+
+export type Decision = {
+  readonly date: string        // YYYY-MM-DD
+  readonly text: string
+}
+
+export type Spec = {
+  readonly task: string        // task id
+  readonly title: string
+  readonly status: SpecStatus
+  readonly stopLine: StopLine
+  readonly approvedHash?: string
+  readonly approvedAt?: string
+  readonly goal: string
+  readonly nonGoals: readonly string[]
+  readonly constraints: readonly string[]
+  readonly decisions: readonly Decision[]
+  readonly acceptance: readonly string[]
+  readonly openQuestions: readonly string[]
+}
+
+// draft: never approved, or answered/edited since; stale: approved, then edited by hand
+export type SpecState = "draft" | "approved" | "stale"
 
 export type TaskStatus = "active" | "done" | "paused" | "abandoned"
 
@@ -124,5 +167,6 @@ export type TaskPaths = {
   readonly contextDir: string  // .../context/
   readonly indexJson: string   // <root>/.claude/tasks/index.json
   readonly commentsJson: string // .../comments.json
+  readonly specMd: string      // .../spec.md
   stepDetailMd: (n: number) => string  // .../step-N.md
 }

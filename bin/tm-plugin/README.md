@@ -37,6 +37,16 @@ deno test --allow-all bin/tm-plugin/tm-core/ bin/tm-rich/
 - `/tm handoff` — write handoff doc manually (decisions, traps, files touched, next-step prompt)
 - `/tm cost` — token usage breakdown
 
+## Spec and step graph
+
+Every task has a `spec.md` next to `task.md`: Goal, Non-goals, Constraints, Decisions, Acceptance, Open questions, and a stop line (`plan`, `local`, `pr` by default, `merged`) that autonomy never passes.
+
+- `tm spec` shows it; `tm spec answer <n> <text>` answers a question: the answer moves to Decisions with today's date and the remaining questions renumber, so the list only holds what is still open.
+- `tm spec approve` is refused while questions are open. Any later change (an answer, a new question, a stop line, a hand edit) puts the spec back to draft.
+- `tm spec ask <text>` and `tm spec stop <line>` add a question and set the stop line. In a session: `/tm-spec` with the same subcommands.
+
+Steps can carry `deps` (default: the previous step), `owns` (paths it may edit), `checks` (commands that must pass), `gate` (`none`, `review`, `human`), `model` and `agent`. Set them in `tm new --from-stdin` JSON or `tm step <n> --from-stdin`; `tm step <n>` shows them. `/tm-plan` proposes them along with open questions.
+
 ## Session health
 
 Shows context usage % in the pane. At configurable thresholds:

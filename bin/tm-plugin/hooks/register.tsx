@@ -3,12 +3,16 @@ import { atom, read, update } from "claude-code"
 import {
   loadIndex, loadTask, saveTask, activeTask, findProjectRoot,
   writeHandoff, resolveActiveTask, writeCurrent, writeGlobalCurrent,
-  loadStepDetail, appendStepNote,
+  loadStepDetail, appendStepNote, loadSpec, saveSpec,
 } from "../tm-plugin/adapter"
+import {
+  emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine, isStopLine,
+  formatSpecStatus, effectiveDeps,
+} from "../tm-core/spec"
 import { markStepDone, serialiseHandoff, nextTaskId, makeSlug } from "../tm-core/store"
 import { auditCalls, formatAudit } from "../tm-core/audit"
 import type { AuditCall } from "../tm-core/audit"
-import type { Task, StepDetail } from "../tm-core/types"
+import type { Task, StepDetail, Spec, StopLine } from "../tm-core/types"
 
 // ── State atoms ───────────────────────────────────────────────────────────────
 
@@ -52,7 +56,7 @@ const WORK_RULES = `## Work rules (token budget)
 
 // ── Task context for prompt injection ────────────────────────────────────────
 
-function taskContext(task: Task, detail?: StepDetail | null): string {
+function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null): string {
   const stepList = task.steps.map(s => {
     const mark = s.status === "done" ? "✓" : s.status === "active" ? "▶" : "○"
     return `  ${mark} ${s.n}. ${s.title}`
@@ -76,6 +80,20 @@ function taskContext(task: Task, detail?: StepDetail | null): string {
     if (detail.refs.length) {
       lines.push("", "References:")
       detail.refs.forEach(r => lines.push(`  - ${r}`))
+    }
+    if (detail.owns?.length)   lines.push("", `Edit only: ${detail.owns.join(", ")}`)
+    if (detail.checks?.length) lines.push("", `Checks that must pass: ${detail.checks.map(c => "`" + c + "`").join(", ")}`)
+    if (detail.gate && detail.gate !== "none") lines.push("", `Gate: ${detail.gate} review before dependents start`)
+  }
+  const deps = effectiveDeps(task.activeStep, detail)
+  if (detail?.deps) lines.push("", `Depends on step(s): ${deps.length ? deps.join(", ") : "none"}`)
+
+  if (spec) {
+    lines.push("", `Spec: ${formatSpecStatus(spec)}. Never go past the stop line (${spec.stopLine}).`)
+    if (spec.goal) lines.push(`Goal: ${spec.goal.split("\n")[0]}`)
+    if (spec.openQuestions.length) {
+      lines.push("Open questions (ask the user; record answers with /tm-spec answer <n> <text>):")
+      spec.openQuestions.forEach((q, i) => lines.push(`  ${i + 1}. ${q}`))
     }
   }
 
@@ -188,6 +206,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "tm-cost",    description: "Show token/cost breakdown" })
     await $.command.register({ name: "tm-config",  description: "Show or set tm config — /tm-config [key] [value]" })
     await $.command.register({ name: "tm-note",    description: "Append a note to the active step — /tm-note <text>" })
+    await $.command.register({ name: "tm-spec",    description: "Spec: show, approve, answer <n> <text>, ask <text>, stop <line>" })
 
     const result = await next(e)
     // auto-title session from active task
@@ -211,7 +230,8 @@ export const register: Register = (on, options) => {
         const read_ = (p: string) => $.fs.read(p)
         const task   = await loadTask(read_, root, slug)
         const detail = task ? await loadStepDetail(read_, root, slug, stepN) : null
-        if (task) sections.push({ id: "tm:task-context", text: taskContext(task, detail), scope: "session" })
+        const spec   = task ? await loadSpec(read_, root, slug) : null
+        if (task) sections.push({ id: "tm:task-context", text: taskContext(task, detail, spec), scope: "session" })
       }
     }
 
@@ -289,7 +309,7 @@ export const register: Register = (on, options) => {
   // ── /tm dispatcher ────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm" }, async (_$, _e) => {
-    return { text: "tm commands:\n  /tm-list        — list all tasks\n  /tm-status      — active task + step\n  /tm-done        — mark step done\n  /tm-handoff     — write handoff doc\n  /tm-switch <id> — switch active task\n  /tm-audit       — session efficiency report\n  /tm-cost        — context usage" }
+    return { text: "tm commands:\n  /tm-list        — list all tasks\n  /tm-status      — active task + step\n  /tm-done        — mark step done\n  /tm-handoff     — write handoff doc\n  /tm-switch <id> — switch active task\n  /tm-spec        — show, approve, answer <n> <text>, ask <text>, stop <line>\n  /tm-audit       — session efficiency report\n  /tm-cost        — context usage" }
   })
 
   // ── /tm list ──────────────────────────────────────────────────────────────
@@ -329,6 +349,7 @@ export const register: Register = (on, options) => {
       notes: "",
     }
     await saveTask((p) => $.fs.read(p), (p, d) => $.fs.write(p, d), root, task)
+    await saveSpec((p, d) => $.fs.write(p, d), root, slug, emptySpec(id, title))
 
     update($, activeTaskId,    () => id)
     update($, activeTaskSlug,  () => slug)
@@ -337,7 +358,7 @@ export const register: Register = (on, options) => {
     update($, totalStepsN,     () => 0)
     update($, stepTitle,       () => "")
 
-    return { text: `Created ${id}: ${title}\n\nUse the step-planner agent to add steps, or add them manually to .claude/tasks/${slug}/task.md` }
+    return { text: `Created ${id}: ${title} (draft spec, stop line pr)\n\nNext: /tm-plan to propose steps and open questions, then fill the goal in .claude/tasks/${slug}/spec.md and /tm-spec approve` }
   })
 
   // ── /tm status ────────────────────────────────────────────────────────────
@@ -350,7 +371,11 @@ export const register: Register = (on, options) => {
     const stitle = await read($, stepTitle)
     const pct    = await read($, contextPct)
     if (!id) return { text: "No active task. Use /tm new <name>." }
-    return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}\nContext: ${pct}%` }
+    const root = await read($, projectRootAtom)
+    const slug = await read($, activeTaskSlug)
+    const spec = slug ? await loadSpec((p) => $.fs.read(p), root, slug) : null
+    const specLine = spec ? `\n${formatSpecStatus(spec)}` : ""
+    return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}${specLine}\nContext: ${pct}%` }
   })
 
   // ── /tm done ──────────────────────────────────────────────────────────────
@@ -537,13 +562,20 @@ export const register: Register = (on, options) => {
 Steps for: <task title>
 
 1. <step title> — <1-line description of what done looks like>
+   deps: <step numbers this needs first, or "none">
+   owns: <paths or globs this step edits>
+   checks: <commands that prove it works, in backticks>
+   gate: <none | review | human>
 2. ...
+
+Open questions:
+1. <decision only the user can make, or "none">
 
 Then:
 Estimated complexity: <X steps, ~Y hours>
 Highest-risk step: <N> — <reason>
 
-Rules: 3–10 steps. Imperative titles (3–8 words). "Done looks like" is concrete and testable. Order by dependency. Flag the highest-risk step.`
+Rules: 3–10 steps. Imperative titles (3–8 words). "Done looks like" is concrete and testable. Order by dependency. Steps whose owns overlap must depend on each other. Use gate human only for irreversible or taste decisions. Open questions list only what the user must decide (secrets, spending, irreversible steps, product choices); never questions you can answer from the repo. Choose the smallest plan that meets the goal. Flag the highest-risk step.`
 
     const USER = `Task: ${targetId}${title ? ` — ${title}` : ""}
 Existing steps:
@@ -558,7 +590,7 @@ Propose the full step list (replace or refine existing steps as needed).`
 
     if (!r.isAnswered) return { text: `step-planner failed: ${r.reason}` }
 
-    return { text: `${r.text}\n\n---\nApprove? Reply with the steps you want and I'll write them to ${slug ?? "task.md"}.` }
+    return { text: `${r.text}\n\n---\nApprove? Reply with the steps you want and I'll write them to ${slug ?? "task.md"} (step fields via \`tm step <n> --from-stdin\`, open questions via \`/tm-spec ask\`).` }
   })
 
   // ── /tm audit ─────────────────────────────────────────────────────────────
@@ -627,6 +659,48 @@ Propose the full step list (replace or refine existing steps as needed).`
     update($, configAtom, () => updated)
     await saveConfig($, home, updated)
     return { text: `✓ ${key} = ${newVal}  (saved to ~/.claude/tasks/.tm-config.json)` }
+  })
+
+  // ── /tm-spec ──────────────────────────────────────────────────────────────
+  // Open questions hold only unanswered items: an answer moves into Decisions and the rest renumber.
+
+  on("command.run", { command: "tm-spec" }, async ($, e) => {
+    const id    = await read($, activeTaskId)
+    const title = await read($, activeTaskTitle)
+    const root  = await read($, projectRootAtom)
+    const slug  = await read($, activeTaskSlug)
+    if (!id || !slug) return { text: "No active task — use /tm-attach <id> first" }
+
+    const spec  = await loadSpec((p) => $.fs.read(p), root, slug) ?? emptySpec(id, title)
+    const today = new Date().toISOString().slice(0, 10)
+    const [sub, ...rest] = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
+    const save  = async (next: Spec, msg: string) => {
+      await saveSpec((p, d) => $.fs.write(p, d), root, slug, next)
+      return { text: `✓ ${msg}\n${formatSpecStatus(next)}` }
+    }
+
+    if (!sub) {
+      const qs = spec.openQuestions.map((q, i) => `  ${i + 1}. ${q}`).join("\n")
+      return { text: `${id}: ${formatSpecStatus(spec)}\nGoal: ${spec.goal || "(not written yet)"}${qs ? `\nOpen questions:\n${qs}` : ""}` }
+    }
+    if (sub === "approve") {
+      const r = approveSpec(spec, today)
+      return r.ok ? save(r.spec, `${id} spec approved`) : { text: `Not approved: ${r.error}` }
+    }
+    if (sub === "answer") {
+      const n = parseInt(rest[0] ?? "")
+      const r = answerQuestion(spec, n, rest.slice(1).join(" "), today)
+      return r.ok ? save(r.spec, `Question ${n} answered and moved to Decisions`) : { text: `Not answered: ${r.error}` }
+    }
+    if (sub === "ask") {
+      const q = rest.join(" ")
+      return q ? save(addQuestion(spec, q), `Question ${spec.openQuestions.length + 1} added`) : { text: "Usage: /tm-spec ask <question>" }
+    }
+    if (sub === "stop") {
+      const line = rest[0] ?? ""
+      return isStopLine(line) ? save(setStopLine(spec, line as StopLine), `Stop line set to ${line}`) : { text: "Usage: /tm-spec stop plan|local|pr|merged" }
+    }
+    return { text: "Usage: /tm-spec [approve | answer <n> <text> | ask <text> | stop <line>]" }
   })
 
   // ── /tm-note ──────────────────────────────────────────────────────────────

@@ -26,6 +26,7 @@ import {
   parseJsonl, extractSessionSummary, aggregateSessions,
 } from "./analyse.ts"
 import type { Task, Index, Handoff, SessionRef } from "./types.ts"
+import { parseSpec, specState } from "./spec.ts"
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -484,4 +485,46 @@ Deno.test("[analyse] recommendation for multi-session task", () => {
   const analysis = aggregateSessions("TM-Y", [makeSimple("s1"), makeSimple("s2")])
   const hasMultiRec = analysis.recommendations.some(r => r.includes("2 session") || r.includes("handoff"))
   assertEquals(hasMultiRec, true, "Should recommend richer handoff for multi-session tasks")
+})
+
+// ── [spec] tm new writes a draft spec; tm spec answers, approves, guards ────────
+
+Deno.test("[spec] tm new writes spec.md; answering renumbers; approve waits for answers", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+  const payload = JSON.stringify({
+    title: "Spec via CLI",
+    body: "Goal from the body",
+    spec: { constraints: ["macOS only"], openQuestions: ["Stop line?", "Reviewer?"] },
+    steps: [{ title: "Build", checks: ["deno test"], gate: "review" }, { title: "Ship", deps: [1] }],
+  })
+  const cmd = new Deno.Command("deno", {
+    args: ["run", "--allow-read", "--allow-write", "--allow-env",
+      "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
+      new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
+    stdin: "piped", stdout: "piped", stderr: "piped", cwd: root,
+  })
+  const p = cmd.spawn()
+  const w = p.stdin.getWriter()
+  await w.write(new TextEncoder().encode(payload))
+  await w.close()
+  assertEquals((await p.output()).code, 0)
+
+  const specPath = `${root}/.claude/tasks/TM-001-spec-via-cli/spec.md`
+  let spec = parseSpec(await Deno.readTextFile(specPath))!
+  assertEquals([spec.goal, spec.stopLine, spec.openQuestions.length], ["Goal from the body", "pr", 2])
+
+  assertEquals((await runTm(root, "s", "spec", "approve")).code, 1, "approve refused with open questions")
+  assertEquals((await runTm(root, "s", "spec", "answer", "1", "pr")).code, 0)
+  spec = parseSpec(await Deno.readTextFile(specPath))!
+  assertEquals(spec.openQuestions, ["Reviewer?"])
+  assertEquals(spec.decisions.map(d => d.text), ["Stop line: pr"])
+  assertEquals((await runTm(root, "s", "spec", "answer", "1", "Claude")).code, 0)
+  assertEquals((await runTm(root, "s", "spec", "approve")).code, 0)
+  assertEquals(specState(parseSpec(await Deno.readTextFile(specPath))!), "approved")
+
+  const step = await runTm(root, "s", "step", "1")
+  assertStringIncludes(step.out, "Gate: review")
+  assertStringIncludes(step.out, "$ deno test")
+  await Deno.remove(root, { recursive: true })
 })
