@@ -36,7 +36,7 @@ Shows context usage % in the pane. At configurable thresholds:
 
 ## ADHD mode
 
-All agent responses use compact, action-first style. Configurable via `/config`.
+On by default: every session gets compact, action-first response rules (from `ADHD_RULES` in `hooks/register.tsx`), including skills and agents. Turn off with `/config tm.adhdMode off`. There is no separate skill to invoke.
 
 ## Configuration
 
