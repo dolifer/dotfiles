@@ -73,6 +73,13 @@
       "type": "number",
       "default": 3,
       "description": "How many steps tm run starts at once in auto-task mode"
+    },
+    "reviewAgent": {
+      "title": "Reviewer",
+      "type": "string",
+      "options": ["claude", "codex"],
+      "default": "claude",
+      "description": "Who reviews the change before the first push: the step-reviewer agent, or Codex if installed"
     }
   }
 }

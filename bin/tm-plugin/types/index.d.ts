@@ -25,6 +25,7 @@ declare module 'claude-code' {
         ghIssues:           boolean
         autonomy:           "guided" | "auto-step" | "auto-task"
         maxParallel:        number
+        reviewAgent:        "claude" | "codex"
       }
     }
   }

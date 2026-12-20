@@ -93,9 +93,9 @@ export type TmEvent = {
   readonly task: string
   readonly type:
     | "task.created" | "step.status" | "spec.approved" | "spec.answered" | "spec.changed" | "evidence"
-    | "run.dispatch" | "step.ask" | "step.answer" | "step.fail"
+    | "run.dispatch" | "step.ask" | "step.answer" | "step.fail" | "review.verdict"
   readonly step?: number
-  readonly id?: string          // run.dispatch: worker dispatch id
+  readonly id?: string          // run.dispatch: worker dispatch id; review.verdict: the head it reviewed
   readonly attempt?: number     // run.dispatch: 1 for the first worker on a step
   readonly from?: StepStatus
   readonly to?: StepStatus

@@ -86,7 +86,12 @@ Deno.test("[run] done: the stop line says what may happen next", () => {
   const local = decideRun(task(["done", "done"]), details({}, {}), spec("local"), [], auto)
   assertEquals(local.stop?.kind, "done")
   assert(local.stop!.reason.includes("never push"))
-  const pr = decideRun(task(["done", "skipped"]), details({}, {}), spec("pr"), [], auto)
+  const unreviewed = decideRun(task(["done", "skipped"]), details({}, {}), spec("pr"), [], { ...auto, head: "abc" })
+  assertEquals(unreviewed.stop?.kind, "review", "no push before the review gate")
+  const verdict = (id: string, note: string): TmEvent => ({ ts: "t", task: "TM-1", type: "review.verdict", id, note })
+  const stale = decideRun(task(["done", "done"]), details({}, {}), spec("pr"), [verdict("old", "passed")], { ...auto, head: "abc" })
+  assertEquals(stale.stop?.kind, "review", "a verdict for an older head does not count")
+  const pr = decideRun(task(["done", "skipped"]), details({}, {}), spec("pr"), [verdict("abc", "passed")], { ...auto, head: "abc" })
   assert(pr.stop!.reason.includes("merging is the user's"))
 })
 

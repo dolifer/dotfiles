@@ -664,3 +664,71 @@ Deno.test("[run] a two-step task runs to stop line local; restarts start nothing
   assertEquals(events.filter(e => e.type === "run.dispatch").length, 3)
   await Deno.remove(root, { recursive: true })
 })
+
+// ── [review] gate before the first push: brief, blocking findings reopen steps, verdict per head ─
+
+Deno.test("[review] stop line pr waits for a read-only review; blocking findings reopen the owning step", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+  const g = (...a: string[]) => new Deno.Command("git", {
+    args: ["-c", "user.name=t", "-c", "user.email=t@example.com", ...a], cwd: root, stdout: "null", stderr: "null",
+  }).output()
+  await Deno.writeTextFile(`${root}/.gitignore`, ".claude/\n")
+  await g("init", "-q", "-b", "main")
+  await g("add", ".")
+  await g("commit", "-q", "-m", "init")
+  await g("checkout", "-q", "-b", "work")
+
+  const tm = (...a: string[]) => runTm(root, "s", ...a)
+  const tmIn = async (input: string, ...a: string[]) => {
+    const p = new Deno.Command("deno", {
+      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
+        "--allow-net=localhost", new URL("../../tm.ts", import.meta.url).pathname, ...a],
+      stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(),
+    }).spawn()
+    const w = p.stdin.getWriter()
+    await w.write(new TextEncoder().encode(input))
+    await w.close()
+    const { code, stdout, stderr } = await p.output()
+    return { code, out: new TextDecoder().decode(stdout), err: new TextDecoder().decode(stderr) }
+  }
+  assertEquals((await tmIn(JSON.stringify({
+    title: "Reviewed", body: "One file", steps: [{ title: "Write add.sh", owns: ["add.sh"], deps: [] }],
+  }), "new", "--from-stdin")).code, 0)
+  await tm("spec", "autonomy", "auto-task")
+  await tm("spec", "approve")
+  await tm("run", "--json")
+  await Deno.writeTextFile(`${root}/add.sh`, "echo $(( $1 - $2 ))\n")
+  await g("add", "add.sh")
+  await g("commit", "-q", "-m", "add")
+  assertEquals((await tmIn("{}", "done", "1", "--evidence", "-")).code, 0)
+
+  const gated = JSON.parse((await tm("run", "TM-001", "--json")).out)
+  assertEquals(gated.stop.kind, "review", "no push before review")
+  const briefRun = await tm("reviewer", "brief", "TM-001")
+  assertEquals(briefRun.code, 0, briefRun.err)
+  const brief = briefRun.out
+  assertStringIncludes(brief, "+echo $(( $1 - $2 ))")
+  assertStringIncludes(brief, "Base: ")
+
+  const blocked = await tmIn(JSON.stringify({ findings: [
+    { severity: "blocking", issue: "subtracts instead of adding", file: "add.sh", line: 1 },
+    { severity: "blocking", issue: "feels off" },
+  ] }), "reviewer", "verdict", "TM-001", "-")
+  assertEquals(blocked.code, 1)
+  assertStringIncludes(blocked.out, "step 1 reopened")
+  assertStringIncludes(blocked.err, "discarded")
+  const again = JSON.parse((await tm("run", "--json")).out)
+  assertEquals(again.dispatch.map((d: { id: string }) => d.id), ["TM-001-s1-a2"])
+  assertStringIncludes((await tm("brief", "1")).out, "subtracts instead of adding")
+
+  await Deno.writeTextFile(`${root}/add.sh`, "echo $(( $1 + $2 ))\n")
+  await g("commit", "-qam", "fix")
+  assertEquals((await tmIn("{}", "done", "1", "--evidence", "-")).code, 0)
+  assertEquals(JSON.parse((await tm("run", "TM-001", "--json")).out).stop.kind, "review", "new head needs a new review")
+  assertEquals((await tmIn("{\"findings\":[]}", "reviewer", "verdict", "TM-001", "-")).code, 0)
+  const done = JSON.parse((await tm("run", "TM-001", "--json")).out)
+  assertEquals(done.stop.kind, "done")
+  assertStringIncludes(done.stop.reason, "merging is the user's")
+  await Deno.remove(root, { recursive: true })
+})

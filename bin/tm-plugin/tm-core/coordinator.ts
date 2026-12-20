@@ -6,6 +6,7 @@
 
 import type { Autonomy, Spec, StepDetail, StopLine, Task, TmEvent } from "./types.ts"
 import { nextSteps } from "./graph.ts"
+import { reviewPassed } from "./review.ts"
 
 export const DEFAULT_MAX_PARALLEL = 3
 // ~2,000 tokens at ~4 characters a token
@@ -79,7 +80,7 @@ export type Dispatch = {
 
 export type InFlight = { readonly n: number; readonly title: string; readonly id?: string; readonly since?: string }
 
-export type StopKind = "autonomy" | "plan" | "done" | "gate" | "blocked"
+export type StopKind = "autonomy" | "plan" | "review" | "done" | "gate" | "blocked"
 
 export type RunPlan = {
   readonly task: string
@@ -95,7 +96,11 @@ export type RunPlan = {
   readonly stop?: { readonly kind: StopKind; readonly reason: string }
 }
 
-export type RunOptions = { readonly autonomy: Autonomy; readonly maxParallel?: number }
+export type RunOptions = {
+  readonly autonomy: Autonomy
+  readonly maxParallel?: number
+  readonly head?: string        // current commit; a review verdict counts only for the head it saw
+}
 
 export function decideRun(
   task: Task,
@@ -125,6 +130,9 @@ export function decideRun(
 
   if (opts.autonomy !== "auto-task") {
     return stopped("autonomy", `autonomy is ${opts.autonomy}: tm run needs auto-task (tm spec autonomy auto-task)`)
+  }
+  if (next.done && permits.push && !reviewPassed(events, opts.head)) {
+    return stopped("review", "all steps done; before the first push a read-only reviewer checks the change: tm reviewer brief")
   }
   if (next.done) {
     const tail = stopLine === "local" ? "stop line local: commit, never push"
