@@ -83,7 +83,9 @@ export function formatFinding(f: Finding): string {
 
 export type ReviewerBriefInput = {
   readonly task: Task
+  readonly goal?: string                          // the spec's goal: what the change is for
   readonly acceptance: readonly string[]          // the spec's acceptance criteria
+  readonly stepAcceptance?: readonly { readonly step: number; readonly title: string; readonly items: readonly string[] }[]
   readonly base: string
   readonly head: string
   readonly diffStat: string
@@ -104,7 +106,12 @@ export function buildReviewerBrief(input: ReviewerBriefInput): string {
     `Base: ${base}`,
     `Head: ${head}`,
     "",
+    // requirements, not reasoning: without them a reviewer cannot tell a bug from intent
+    ...(input.goal?.trim() ? ["## Goal", input.goal.trim().slice(0, 800), ""] : []),
     ...(input.acceptance.length ? ["## The task must deliver", ...input.acceptance.map(a => `- ${a}`), ""] : []),
+    ...((input.stepAcceptance ?? []).some(s => s.items.length)
+      ? ["## Step acceptance", ...(input.stepAcceptance ?? []).flatMap(s => s.items.map(i => `- step ${s.step} (${s.title}): ${i}`)), ""]
+      : []),
     "## Checks",
     ...(input.checks.length
       ? input.checks.map(c => `- step ${c.step}: ${c.passed === null ? "no evidence" : c.passed ? "passed" : "FAILED"}`)

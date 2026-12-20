@@ -51,11 +51,12 @@ Deno.test("[review] the gate opens only on a passed verdict for the current head
 
 Deno.test("[review] reviewer brief: change and checks, capped diff, no author brief", () => {
   const b = buildReviewerBrief({
-    task, acceptance: ["flag works"], base: "main", head: "abc123",
+    task, goal: "Add a flag", acceptance: ["flag works"], base: "main", head: "abc123",
+    stepAcceptance: [{ step: 1, title: "core", items: ["--x parses"] }, { step: 2, title: "docs", items: [] }],
     diffStat: " src/a.ts | 2 +-", diff: "+x\n".repeat(REVIEW_DIFF_MAX_CHARS),
     checks: [{ step: 1, passed: true }, { step: 2, passed: null }],
   })
-  for (const part of ["read-only reviewer", "Base: main", "Head: abc123", "- flag works", "step 1: passed", "step 2: no evidence", "diff cut at", "\"findings\""]) {
+  for (const part of ["## Goal\nAdd a flag", "- step 1 (core): --x parses", "read-only reviewer", "Base: main", "Head: abc123", "- flag works", "step 1: passed", "step 2: no evidence", "diff cut at", "\"findings\""]) {
     assert(b.includes(part), `missing: ${part}`)
   }
   assert(b.length < REVIEW_DIFF_MAX_CHARS + 3000)

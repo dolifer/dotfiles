@@ -832,8 +832,10 @@ async function cmdReviewer(args: string[]): Promise<void> {
       const ev = await readFile(taskPaths(root, task.slug).evidenceMd(s.n))
       checks.push({ step: s.n, passed: ev === null ? null : /\npassed: true\n/.test(ev) })
     }
+    const details = await loadDetails(root, task)
+    const stepAcceptance = task.steps.map(s => ({ step: s.n, title: s.title, items: details.get(s.n)?.acceptance ?? [] }))
     console.log(buildReviewerBrief({
-      task, acceptance: spec?.acceptance ?? [], base, head,
+      task, goal: spec?.goal, acceptance: spec?.acceptance ?? [], stepAcceptance, base, head,
       diffStat: (await git(root, "diff", "--stat", range)).out,
       diff: (await git(root, "diff", range)).out,
       checks,
@@ -846,7 +848,12 @@ async function cmdReviewer(args: string[]): Promise<void> {
     const src = positional.find(a => a !== id) ?? "-"
     const raw = src === "-" ? new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer()) : await readFile(src)
     if (raw === null) { console.error(`Verdict file not found: ${src}`); Deno.exit(1) }
-    const verdict = parseVerdict(raw)
+    // reviewers sometimes answer with absolute paths; owns globs are relative to the project root
+    const parsed = parseVerdict(raw)
+    const verdict = {
+      ...parsed,
+      findings: parsed.findings.map(f => f.file?.startsWith(`${root}/`) ? { ...f, file: f.file.slice(root.length + 1) } : f),
+    }
     for (const r of verdict.rejected) console.error(`  discarded (${r.why}): ${JSON.stringify(r.finding).slice(0, 120)}`)
     const blocking = verdict.findings.filter(f => f.severity === "blocking")
     const paths = taskPaths(root, task.slug)
