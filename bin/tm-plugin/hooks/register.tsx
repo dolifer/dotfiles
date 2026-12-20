@@ -1,0 +1,729 @@
+import type { Register, EngineInterface } from "claude-code"
+import { atom, read, update } from "claude-code"
+import {
+  loadIndex, loadTask, saveTask, activeTask, findProjectRoot,
+  writeHandoff, resolveActiveTask, writeCurrent, writeGlobalCurrent,
+  loadStepDetail, appendStepNote,
+} from "../tm-plugin/adapter"
+import { markStepDone, serialiseHandoff, nextTaskId, makeSlug } from "../tm-core/store"
+import { auditCalls, formatAudit } from "../tm-core/audit"
+import type { AuditCall } from "../tm-core/audit"
+import type { Task, StepDetail } from "../tm-core/types"
+
+// ── State atoms ───────────────────────────────────────────────────────────────
+
+const activeTaskId    = atom({ plugin: "tm", key: "activeTaskId" } as const,    "")
+const activeTaskSlug  = atom({ plugin: "tm", key: "activeTaskSlug" } as const,  "")
+const activeTaskTitle = atom({ plugin: "tm", key: "activeTaskTitle" } as const, "")
+const activeStepN     = atom({ plugin: "tm", key: "activeStep" } as const,      0)
+const totalStepsN     = atom({ plugin: "tm", key: "totalSteps" } as const,      0)
+const stepTitle       = atom({ plugin: "tm", key: "stepTitle" } as const,       "")
+const projectRootAtom = atom({ plugin: "tm", key: "projectRoot" } as const,     "")
+const contextPct      = atom({ plugin: "tm", key: "contextPct" } as const,      0)
+const healthBlocked   = atom({ plugin: "tm", key: "healthBlocked" } as const,   false)
+const healthDeferred  = atom({ plugin: "tm", key: "healthDeferredOnce" } as const, false)
+const paneOpen        = atom({ plugin: "tm", key: "paneOpen" } as const,        false)
+
+// ── ADHD rules ────────────────────────────────────────────────────────────────
+
+const ADHD_RULES = `## Response style (ADHD mode)
+1. Lead with the next action. First line is a command, a path, or the answer. Not context.
+2. Number multi-step work and restate where you are: "Step 3/5 done: X. Next: Y."
+3. Cap lists at five. Past five: split into do-now and later.
+4. Estimates in concrete units: "~15 min if tests cover this, an afternoon if not."
+5. No preamble, no recap, no closers. Errors: cause then fix, matter-of-fact.
+6. Finish one thing before raising the next.
+7. Show what now works, concretely.
+8. Pre-send: cut any opener that announces, closer that recaps, hedge with no info.`
+
+// ── Task context for prompt injection ────────────────────────────────────────
+
+function taskContext(task: Task, detail?: StepDetail | null): string {
+  const stepList = task.steps.map(s => {
+    const mark = s.status === "done" ? "✓" : s.status === "active" ? "▶" : "○"
+    return `  ${mark} ${s.n}. ${s.title}`
+  }).join("\n")
+  const activeStep = task.steps.find(s => s.n === task.activeStep)
+
+  const lines: string[] = [
+    `## Active task: ${task.id} — ${task.title}`,
+    "",
+    `Steps:\n${stepList}`,
+    "",
+    `Current step (${task.activeStep}/${task.steps.length}): ${activeStep?.title ?? "?"}`,
+  ]
+
+  if (detail) {
+    if (detail.body)             lines.push("", detail.body)
+    if (detail.acceptance.length) {
+      lines.push("", "Acceptance criteria:")
+      detail.acceptance.forEach(a => lines.push(`  - [ ] ${a}`))
+    }
+    if (detail.refs.length) {
+      lines.push("", "References:")
+      detail.refs.forEach(r => lines.push(`  - ${r}`))
+    }
+  }
+
+  if (task.notes) lines.push("", `Task description: ${task.notes}`)
+
+  lines.push("", "When this step is complete, tell the user to run `/tm done`.")
+  return lines.join("\n")
+}
+
+// ── Register ──────────────────────────────────────────────────────────────────
+
+// ── Shared helpers (call these instead of $.command.run from inside hooks) ────
+
+async function doWriteHandoff(
+  $: EngineInterface,
+  root: string, slug: string, id: string, stepN: number,
+): Promise<void> {
+  const handoff = {
+    task: id, step: stepN, updated: new Date().toISOString().slice(0, 10),
+    decisions: [], traps: [], filesTouched: [],
+    nextStepPrompt: `Resume ${id} step ${stepN + 1}.\nRead: .claude/tasks/${slug}/task.md\nRead: .claude/tasks/${slug}/handoff.md`,
+  }
+  await writeHandoff((p, d) => $.fs.write(p, d), root, slug, serialiseHandoff(handoff))
+}
+
+const CONFIG_DEFAULTS = {
+  adhdMode:           "on"     as "on" | "off",
+  warnAt:             70,
+  proposeAt:          85,
+  blockAt:            95,
+  autoAdvance:        false,
+  stopOnStepComplete: true,
+  stepModel:          "sonnet" as "haiku" | "sonnet" | "opus",
+  auditMode:          "badge"  as "silent" | "badge" | "full",
+  ghIssues:           false,
+}
+type TmConfig = typeof CONFIG_DEFAULTS
+
+const configAtom = atom({ plugin: "tm", key: "config" } as const, CONFIG_DEFAULTS)
+
+async function loadConfig(read: (p: string) => Promise<string>, home: string): Promise<TmConfig> {
+  try {
+    const raw = await read(`${home}/.claude/tasks/.tm-config.json`)
+    return { ...CONFIG_DEFAULTS, ...JSON.parse(raw) }
+  } catch { return CONFIG_DEFAULTS }
+}
+
+async function saveConfig($: EngineInterface, home: string, cfg: TmConfig): Promise<void> {
+  await $.fs.write(`${home}/.claude/tasks/.tm-config.json`, JSON.stringify(cfg, null, 2))
+}
+
+export const register: Register = (on, options) => {
+
+  // plugin.json userConfig seeds defaults; ~/.claude/tasks/.tm-config.json overrides at runtime
+  const seed: TmConfig = {
+    adhdMode:           (options.adhdMode as TmConfig["adhdMode"]) ?? CONFIG_DEFAULTS.adhdMode,
+    warnAt:             Number(options.warnAt    ?? CONFIG_DEFAULTS.warnAt),
+    proposeAt:          Number(options.proposeAt ?? CONFIG_DEFAULTS.proposeAt),
+    blockAt:            Number(options.blockAt   ?? CONFIG_DEFAULTS.blockAt),
+    autoAdvance:        Boolean(options.autoAdvance        ?? CONFIG_DEFAULTS.autoAdvance),
+    stopOnStepComplete: Boolean(options.stopOnStepComplete ?? CONFIG_DEFAULTS.stopOnStepComplete),
+    stepModel:          (options.stepModel as TmConfig["stepModel"]) ?? CONFIG_DEFAULTS.stepModel,
+    auditMode:          (options.auditMode as TmConfig["auditMode"]) ?? CONFIG_DEFAULTS.auditMode,
+    ghIssues:           Boolean(options.ghIssues ?? CONFIG_DEFAULTS.ghIssues),
+  }
+
+  // ── session.start ─────────────────────────────────────────────────────────
+
+  on("session.start", async ($, e, next) => {
+    const cwd  = await $.session.cwd()
+    const home = (await $.env.get("HOME")) ?? ""
+    const root = await findProjectRoot((p) => $.fs.stat(p), cwd)
+    update($, projectRootAtom, () => root)
+
+    // userConfig (seed) wins; file is a local override for things not in /config
+    const fileCfg = await loadConfig((p) => $.fs.read(p), home)
+    update($, configAtom, () => ({ ...fileCfg, ...seed }))
+
+    const task = await resolveActiveTask((p) => $.fs.read(p), root, home)
+    if (task) {
+      update($, activeTaskId,    () => task.id)
+      update($, activeTaskSlug,  () => task.slug)
+      update($, activeTaskTitle, () => task.title)
+      update($, activeStepN,     () => task.activeStep)
+      update($, totalStepsN,     () => task.steps.length)
+      const sTitle = task.steps.find(s => s.n === task.activeStep)?.title ?? ""
+      update($, stepTitle, () => sTitle)
+      await $.ui.open({ id: "tm-pane", title: `tm: ${task.id}` })
+      update($, paneOpen, () => true)
+      await $.ui.toast(`${task.id} · ${task.activeStep}/${task.steps.length} · ${sTitle}`, { place: "bar", key: "tm-active" })
+    }
+
+    await $.command.register({ name: "tm",          description: "Task manager help" })
+    await $.command.register({ name: "tm-list",    description: "List open tasks" })
+    await $.command.register({ name: "tm-new",     description: "Create a new task — /tm-new <title>" })
+    await $.command.register({ name: "tm-done",    description: "Mark active step done and write handoff" })
+    await $.command.register({ name: "tm-status",  description: "Show active task status" })
+    await $.command.register({ name: "tm-handoff", description: "Write handoff doc for current step" })
+    await $.command.register({ name: "tm-attach",  description: "Attach this session to a task — /tm-attach <id>" })
+    await $.command.register({ name: "tm-switch",  description: "Switch active task (writes handoff, compacts session)" })
+    await $.command.register({ name: "tm-plan",    description: "Propose or update steps for the active task (Sonnet)" })
+    await $.command.register({ name: "tm-audit",   description: "Show session audit findings" })
+    await $.command.register({ name: "tm-cost",    description: "Show token/cost breakdown" })
+    await $.command.register({ name: "tm-config",  description: "Show or set tm config — /tm-config [key] [value]" })
+    await $.command.register({ name: "tm-note",    description: "Append a note to the active step — /tm-note <text>" })
+
+    const result = await next(e)
+    // auto-title session from active task
+    return task
+      ? { ...result, sessionTitle: `${task.id}: ${task.title}` }
+      : result
+  })
+
+  // ── prompt.compose: inject task context + ADHD rules ─────────────────────
+
+  on("prompt.compose", async ($, e, next) => {
+    const result = await next(e)
+    const sections = [...result.sections]
+
+    const taskId = await read($, activeTaskId)
+    const root   = await read($, projectRootAtom)
+    if (taskId && root) {
+      const slug   = await read($, activeTaskSlug)
+      const stepN  = await read($, activeStepN)
+      if (slug) {
+        const read_ = (p: string) => $.fs.read(p)
+        const task   = await loadTask(read_, root, slug)
+        const detail = task ? await loadStepDetail(read_, root, slug, stepN) : null
+        if (task) sections.push({ id: "tm:task-context", text: taskContext(task, detail), scope: "session" })
+      }
+    }
+
+    const { adhdMode } = await read($, configAtom)
+    if (adhdMode !== "off") sections.push({ id: "tm:adhd-rules", text: ADHD_RULES, scope: "session" })
+
+    return { ...result, sections }
+  })
+
+  // ── prompt.submit: block at blockAt% ─────────────────────────────────────
+
+  on("prompt.submit", async ($, e, next) => {
+    const blocked  = await read($, healthBlocked)
+    const deferred = await read($, healthDeferred)
+
+    if (blocked && !deferred) {
+      const pct = await read($, contextPct)
+      const { blockAt } = await read($, configAtom)
+      if (pct >= blockAt) {
+        const answer = await $.ui.ask(
+          `Context at ${pct}% — write handoff and compact before continuing?`,
+          ["Write handoff now", "Later (one turn only)"]
+        )
+        if (answer === "Write handoff now") {
+          update($, healthBlocked,  () => false)
+          update($, healthDeferred, () => false)
+          const _root  = await read($, projectRootAtom)
+          const _slug  = await read($, activeTaskSlug)
+          const _id    = await read($, activeTaskId)
+          const _stepN = await read($, activeStepN)
+          if (_slug && _id) await doWriteHandoff($, _root, _slug, _id, _stepN)
+          await $.session.compact({ instructions: "task handoff written — resume active task" })
+          return { drop: "Handoff written. Session compacted. Start fresh with /tm status." }
+        }
+        update($, healthDeferred, () => true)
+        return next(e)
+      }
+    }
+
+    if (deferred) update($, healthDeferred, () => false)
+    return next(e)
+  }).catch(($, _err, next) => next.called ? next(_err) : { drop: "tm: health guard failed; prompt let through" })
+
+  // ── turn.complete: check context usage ───────────────────────────────────
+
+  on("turn.complete", async ($, e, next) => {
+    const result = await next(e)
+    const usage = await $.session.usage()
+    const pct   = Math.round(usage.context.percent ?? 0)
+    update($, contextPct, () => pct)
+
+    const isBlocked = await read($, healthBlocked)
+    const { blockAt, proposeAt, warnAt } = await read($, configAtom)
+
+    if (pct >= blockAt) {
+      update($, healthBlocked, () => true)
+      $.ui.toast(`Context at ${pct}% — next prompt blocked. Run /tm handoff first.`, { key: "tm-health", place: "bar" })
+    } else if (pct >= proposeAt && !isBlocked) {
+      const answer = await $.ui.ask(`Context at ${pct}% — write handoff now?`, ["Write handoff", "Later"])
+      if (answer === "Write handoff") {
+        const _root  = await read($, projectRootAtom)
+        const _slug  = await read($, activeTaskSlug)
+        const _id    = await read($, activeTaskId)
+        const _stepN = await read($, activeStepN)
+        if (_slug && _id) await doWriteHandoff($, _root, _slug, _id, _stepN)
+      }
+    } else if (pct >= warnAt) {
+      $.ui.toast(`Context at ${pct}%`, { key: "tm-health", place: "bar" })
+    }
+
+    return result
+  })
+
+  // ── /tm dispatcher ────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm" }, async (_$, _e) => {
+    return { text: "tm commands:\n  /tm-list        — list all tasks\n  /tm-status      — active task + step\n  /tm-done        — mark step done\n  /tm-handoff     — write handoff doc\n  /tm-switch <id> — switch active task\n  /tm-audit       — session efficiency report\n  /tm-cost        — context usage" }
+  })
+
+  // ── /tm list ──────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-list" }, async ($, _e) => {
+    const root = await read($, projectRootAtom)
+    const idx  = await loadIndex((p) => $.fs.read(p), root)
+    if (!idx.tasks.length) return { text: "No tasks. Use /tm new <name> to create one." }
+    const lines = idx.tasks.map(t => {
+      const marker = t.status === "active" ? "▶" : t.status === "done" ? "✓" : "○"
+      const bar = "█".repeat(Math.round((t.activeStep / t.totalSteps) * 5)) +
+                  "░".repeat(5 - Math.round((t.activeStep / t.totalSteps) * 5))
+      return `${marker} ${t.id}  ${bar} ${t.activeStep}/${t.totalSteps}  ${t.title}`
+    })
+    return { text: lines.join("\n") }
+  })
+
+  // ── /tm new ───────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-new" }, async ($, e) => {
+    const title = e.args?.trim()
+    if (!title) return { text: "Usage: /tm-new <task title>" }
+
+    const root = await read($, projectRootAtom)
+    const idx  = await loadIndex((p) => $.fs.read(p), root)
+    const id   = nextTaskId(idx)
+    const slug = makeSlug(id, title)
+
+    const task: Task = {
+      id, slug, title,
+      status: "active",
+      project: idx.project,
+      projectRoot: root,
+      created: new Date().toISOString().slice(0, 10),
+      activeStep: 0,
+      steps: [],
+      notes: "",
+    }
+    await saveTask((p) => $.fs.read(p), (p, d) => $.fs.write(p, d), root, task)
+
+    update($, activeTaskId,    () => id)
+    update($, activeTaskSlug,  () => slug)
+    update($, activeTaskTitle, () => title)
+    update($, activeStepN,     () => 0)
+    update($, totalStepsN,     () => 0)
+    update($, stepTitle,       () => "")
+
+    return { text: `Created ${id}: ${title}\n\nUse the step-planner agent to add steps, or add them manually to .claude/tasks/${slug}/task.md` }
+  })
+
+  // ── /tm status ────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-status" }, async ($, _e) => {
+    const id     = await read($, activeTaskId)
+    const title  = await read($, activeTaskTitle)
+    const step   = await read($, activeStepN)
+    const total  = await read($, totalStepsN)
+    const stitle = await read($, stepTitle)
+    const pct    = await read($, contextPct)
+    if (!id) return { text: "No active task. Use /tm new <name>." }
+    return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}\nContext: ${pct}%` }
+  })
+
+  // ── /tm done ──────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-done" }, async ($, _e) => {
+    const root = await read($, projectRootAtom)
+    const slug = await read($, activeTaskSlug)
+    if (!slug) return { text: "No active task." }
+
+    const task = await loadTask((p) => $.fs.read(p), root, slug)
+    if (!task) return { text: "Task file not found." }
+
+    const id    = await read($, activeTaskId)
+    const stepN = await read($, activeStepN)
+    if (id) await doWriteHandoff($, root, slug, id, stepN)
+
+    const now     = new Date().toISOString().slice(0, 10)
+    const updated = markStepDone(task, task.activeStep, now)
+    await saveTask((p) => $.fs.read(p), (p, d) => $.fs.write(p, d), root, updated)
+
+    const nextStep = updated.steps.find(s => s.status === "active")
+    update($, activeStepN, () => updated.activeStep)
+    update($, stepTitle,   () => nextStep?.title ?? "")
+
+    if (updated.status === "done") {
+      let extra = ""
+      const cfg = await read($, configAtom)
+      if (task.ghIssue && cfg.ghIssues === true) {
+        try {
+          const { exitCode } = await $.process.run(["gh", "issue", "close", String(task.ghIssue)], { cwd: root })
+          extra = exitCode === 0 ? `\nGH issue #${task.ghIssue} closed.` : ""
+        } catch { /* gh not available */ }
+      }
+      return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}` }
+    }
+    return { text: `✓ Step ${task.activeStep} done.\nNext: step ${updated.activeStep}/${updated.steps.length} — ${nextStep?.title}` }
+  })
+
+  // ── /tm handoff ───────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-handoff" }, async ($, _e) => {
+    const root  = await read($, projectRootAtom)
+    const slug  = await read($, activeTaskSlug)
+    const id    = await read($, activeTaskId)
+    const stepN = await read($, activeStepN)
+    if (!slug || !id) return { text: "No active task." }
+    await doWriteHandoff($, root, slug, id, stepN)
+    return { text: `Handoff written to .claude/tasks/${slug}/handoff.md` }
+  })
+
+  // ── /tm switch ───────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-switch" }, async ($, e) => {
+    const targetId = e.args?.trim()
+    if (!targetId) return { text: "Usage: /tm switch <task-id>" }
+
+    const root = await read($, projectRootAtom)
+    const idx  = await loadIndex((p) => $.fs.read(p), root)
+    const entry = idx.tasks.find(t => t.id === targetId || t.slug === targetId)
+    if (!entry) return { text: `Task not found: ${targetId}. Run /tm list to see tasks.` }
+
+    const currentId = await read($, activeTaskId)
+    if (currentId === entry.id) return { text: `${entry.id} is already active.` }
+
+    // Write handoff for current task
+    if (currentId) {
+      const curSlug  = await read($, activeTaskSlug)
+      const curStepN = await read($, activeStepN)
+      if (curSlug) await doWriteHandoff($, root, curSlug, currentId, curStepN)
+    }
+
+    // Compact session with task context as instruction
+    await $.session.compact({
+      instructions: `Switching to task ${entry.id}: ${entry.title}. Step ${entry.activeStep}/${entry.totalSteps} is active. Read .claude/tasks/${entry.slug}/task.md and handoff.md to resume.`,
+    })
+
+    // Update state to new task (session.start will re-load on next session,
+    // but we update state now so the pane reflects the switch immediately)
+    const newTask = await loadTask((p) => $.fs.read(p), root, entry.slug)
+    if (newTask) {
+      update($, activeTaskId,    () => newTask.id)
+      update($, activeTaskSlug,  () => newTask.slug)
+      update($, activeTaskTitle, () => newTask.title)
+      update($, activeStepN,     () => newTask.activeStep)
+      update($, totalStepsN,     () => newTask.steps.length)
+      update($, stepTitle,       () => newTask.steps.find(s => s.n === newTask.activeStep)?.title ?? "")
+    }
+
+    return { text: `Switched to ${entry.id}: ${entry.title}\nHandoff written. Session compacted.\nStep ${entry.activeStep}/${entry.totalSteps} active.` }
+  })
+
+  // ── /tm attach ───────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-attach" }, async ($, e) => {
+    const targetId = e.args?.trim()
+    if (!targetId) return { text: "Usage: /tm-attach <task-id>" }
+
+    const home = (await $.env.get("HOME")) ?? ""
+    const root = (await read($, projectRootAtom)) || ""
+
+    // Search all known index locations — $.fs.read works across the filesystem
+    const indexPaths: string[] = []
+    if (root) indexPaths.push(`${root}/.claude/tasks/index.json`)
+    indexPaths.push(`${home}/.claude/tasks/index.json`)
+
+    // scan ~/projects/* for task indexes via $.fs.list
+    const projectsDir = `${home}/projects`
+    try {
+      const entries = await $.fs.list(projectsDir)
+      for (const entry of entries) {
+        if (entry.kind === "dir") {
+          indexPaths.push(`${projectsDir}/${entry.name}/.claude/tasks/index.json`)
+        }
+      }
+    } catch { /* ~/projects doesn't exist or isn't listable */ }
+
+    let entry: import("../tm-core/types").IndexEntry | undefined
+    let entryRoot = root || home
+
+    for (const idxPath of indexPaths) {
+      try {
+        const raw = await $.fs.read(idxPath)
+        const idx = JSON.parse(raw)
+        const found = idx.tasks?.find((t: {id:string,slug:string}) =>
+          t.id === targetId || t.slug === targetId)
+        if (found) {
+          entry = found
+          // derive root from index path
+          entryRoot = idxPath.replace("/.claude/tasks/index.json", "")
+          break
+        }
+      } catch { /* index doesn't exist at this path */ }
+    }
+
+    if (!entry) return { text: `Task not found: ${targetId}\nSearched: ${indexPaths.join(", ")}` }
+
+    // write .current in the task's project root + global
+    await writeCurrent((p, d) => $.fs.write(p, d), entryRoot, entry.id)
+    await writeGlobalCurrent((p, d) => $.fs.write(p, d), home, entry.id)
+    // also update projectRootAtom so subsequent commands work
+    update($, projectRootAtom, () => entryRoot)
+
+    const task = await loadTask((p) => $.fs.read(p), entryRoot, entry.slug)
+    if (task) {
+      update($, activeTaskId,    () => task.id)
+      update($, activeTaskSlug,  () => task.slug)
+      update($, activeTaskTitle, () => task.title)
+      update($, activeStepN,     () => task.activeStep)
+      update($, totalStepsN,     () => task.steps.length)
+      update($, stepTitle,       () => task.steps.find(s => s.n === task.activeStep)?.title ?? "")
+      if (!(await read($, paneOpen))) {
+        await $.ui.open({ id: "tm-pane", title: `tm: ${task.id}` })
+        update($, paneOpen, () => true)
+      }
+      const step = task.steps.find(s => s.n === task.activeStep)
+      // persistent bar toast — visible on mobile where AbovePrompt band isn't shown
+      await $.ui.toast(`${task.id} · ${task.activeStep}/${task.steps.length} · ${step?.title ?? ""}`, { place: "bar", key: "tm-active" })
+      return { text: `Attached to ${task.id}: ${task.title}\nStep ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}` }
+    }
+
+    return { text: `Attached to ${entry.id} (task.md not found at ${entryRoot})` }
+  })
+
+  // ── /tm plan ──────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-plan" }, async ($, e) => {
+    const root  = await read($, projectRootAtom)
+    const id    = await read($, activeTaskId)
+    const title = await read($, activeTaskTitle)
+    const slug  = await read($, activeTaskSlug)
+
+    // allow overriding the target task via arg
+    const targetId = e.args?.trim() || id
+    if (!targetId) return { text: "No active task. Use /tm-new <title> first." }
+
+    const task = slug ? await loadTask((p) => $.fs.read(p), root, slug) : null
+
+    const existingSteps = task?.steps.length
+      ? task.steps.map(s => `${s.n}. [${s.status}] ${s.title}`).join("\n")
+      : "(none yet)"
+
+    const SYSTEM = `You plan or refine the steps for a task. Output a numbered step list in this exact format:
+
+Steps for: <task title>
+
+1. <step title> — <1-line description of what done looks like>
+2. ...
+
+Then:
+Estimated complexity: <X steps, ~Y hours>
+Highest-risk step: <N> — <reason>
+
+Rules: 3–10 steps. Imperative titles (3–8 words). "Done looks like" is concrete and testable. Order by dependency. Flag the highest-risk step.`
+
+    const USER = `Task: ${targetId}${title ? ` — ${title}` : ""}
+Existing steps:
+${existingSteps}
+${e.args ? `\nExtra context: ${e.args}` : ""}
+
+Propose the full step list (replace or refine existing steps as needed).`
+
+    $.ui.toast("step-planner running…", { key: "tm-plan", place: "bar" })
+
+    const r = await $.model.complete({ model: "sonnet", system: SYSTEM, prompt: USER })
+
+    if (!r.isAnswered) return { text: `step-planner failed: ${r.reason}` }
+
+    return { text: `${r.text}\n\n---\nApprove? Reply with the steps you want and I'll write them to ${slug ?? "task.md"}.` }
+  })
+
+  // ── /tm audit ─────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-audit" }, async ($, _e) => {
+    const messages = await $.session.messages()
+    const calls = messages.flatMap(m => m.toolUses).map((t): AuditCall => ({
+      name: t.tool,
+      input: (t.input ?? {}) as Record<string, unknown>,
+      isError: t.isError,
+    }))
+    return { text: formatAudit(auditCalls(calls), calls.length) }
+  })
+
+  // ── /tm cost ──────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-cost" }, async ($, _e) => {
+    const usage = await $.session.usage()
+    const ctx   = usage.context
+    return { text: `Context: ${ctx.tokens?.toLocaleString() ?? "?"} / ${ctx.window.toLocaleString()} tokens (${Math.round(ctx.percent ?? 0)}%)` }
+  })
+
+  // ── /tm-config ────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-config" }, async ($, e) => {
+    const home = (await $.env.get("HOME")) ?? ""
+    const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
+    const cfg  = await read($, configAtom)
+
+    // /tm-config — show all
+    if (args.length === 0) {
+      const lines = [
+        "tm config  (edit: /tm-config <key> <value>)",
+        "",
+        `  adhdMode           ${cfg.adhdMode}`,
+        `  warnAt             ${cfg.warnAt}%`,
+        `  proposeAt          ${cfg.proposeAt}%`,
+        `  blockAt            ${cfg.blockAt}%`,
+        `  autoAdvance        ${cfg.autoAdvance}`,
+        `  stopOnStepComplete ${cfg.stopOnStepComplete}`,
+        `  stepModel          ${cfg.stepModel}`,
+        `  auditMode          ${cfg.auditMode}`,
+        `  ghIssues           ${cfg.ghIssues}`,
+        "",
+        `  stored at ~/.claude/tasks/.tm-config.json`,
+      ]
+      return { text: lines.join("\n") }
+    }
+
+    // /tm-config <key> <value>
+    const [key, ...rest] = args
+    const raw = rest.join(" ")
+    if (!raw) return { text: `Usage: /tm-config <key> <value>\nKeys: ${Object.keys(CONFIG_DEFAULTS).join(", ")}` }
+
+    const validKeys = Object.keys(CONFIG_DEFAULTS)
+    if (!validKeys.includes(key)) return { text: `Unknown key: ${key}\nValid: ${validKeys.join(", ")}` }
+
+    // coerce value to the right type
+    const defVal = CONFIG_DEFAULTS[key as keyof TmConfig]
+    let newVal: string | number | boolean = raw
+    if (typeof defVal === "number")  newVal = Number(raw)
+    if (typeof defVal === "boolean") newVal = raw === "true" || raw === "1" || raw === "on"
+
+    const updated = { ...cfg, [key as keyof TmConfig]: newVal } as TmConfig
+    update($, configAtom, () => updated)
+    await saveConfig($, home, updated)
+    return { text: `✓ ${key} = ${newVal}  (saved to ~/.claude/tasks/.tm-config.json)` }
+  })
+
+  // ── /tm-note ──────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-note" }, async ($, e) => {
+    const note = (e.args ?? "").trim()
+    if (!note) return { text: "Usage: /tm-note <text>" }
+
+    const id   = await read($, activeTaskId)
+    const root = await read($, projectRootAtom)
+    const slug = await read($, activeTaskSlug)
+    const step = await read($, activeStepN)
+    if (!id || !slug) return { text: "No active task — use /tm-attach <id> first" }
+
+    const ts = new Date().toISOString().replace("T", " ").slice(0, 16)
+    await appendStepNote(
+      (p) => $.fs.read(p),
+      (p, d) => $.fs.write(p, d),
+      root, slug, step, note, ts,
+    )
+    return { text: `✓ Note added to step ${step}` }
+  })
+
+  // ── Pane ──────────────────────────────────────────────────────────────────
+
+  on("ui.render", { component: "Pane", requestId: "tm-pane" }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const id     = await read($, activeTaskId)
+    const title  = await read($, activeTaskTitle)
+    const step   = await read($, activeStepN)
+    const total  = await read($, totalStepsN)
+    const stitle = await read($, stepTitle)
+    const pct    = await read($, contextPct)
+    const { blockAt, proposeAt, warnAt } = await read($, configAtom)
+
+    const ctxColor = pct >= blockAt ? "red" : pct >= proposeAt ? "yellow" : pct >= warnAt ? "yellow" : "green"
+    const filled = total ? Math.round((step / total) * 10) : 0
+    const bar = "█".repeat(filled) + "░".repeat(10 - filled)
+
+    return (
+      <Box flexDirection="column" padding={1} gap={1}>
+        {id ? (
+          <Box flexDirection="column" gap={1}>
+            <Box gap={1}><Text bold>{id}</Text><Text dimColor>{title}</Text></Box>
+            <Box gap={1}><Text color="cyan">{bar}</Text><Text dimColor>{step}/{total}</Text></Box>
+            <Text dimColor>{stitle}</Text>
+            <Box gap={1}>
+              <Text dimColor>ctx</Text>
+              <Text color={ctxColor}>{pct}%</Text>
+              <Text dimColor>warn@{warnAt}% block@{blockAt}%</Text>
+            </Box>
+          </Box>
+        ) : (
+          <Box flexDirection="column">
+            <Text dimColor>No active task</Text>
+            <Text dimColor>/tm-new "name" to start</Text>
+          </Box>
+        )}
+      </Box>
+    )
+  })
+
+  // ── AbovePrompt band ──────────────────────────────────────────────────────
+
+  on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
+    const id = await read($, activeTaskId)
+    if (!id) return next(e)
+
+    const { Box, Text } = $.ui.resolve(e)
+    const step  = await read($, activeStepN)
+    const total = await read($, totalStepsN)
+    const pct   = await read($, contextPct)
+
+    const { blockAt: ba, proposeAt: pa } = await read($, configAtom)
+    const ctxColor = pct >= ba ? "red" : pct >= pa ? "yellow" : undefined
+    const bar = "█".repeat(Math.round((step / (total || 1)) * 5)) +
+                "░".repeat(5 - Math.round((step / (total || 1)) * 5))
+
+    return (
+      <Box gap={2}>
+        <Text dimColor>{id}</Text>
+        <Text>{bar} {step}/{total}</Text>
+        {pct > 0 && <Text color={ctxColor}>ctx {pct}%</Text>}
+      </Box>
+    )
+  })
+
+  // ── Smart clear: auto-handoff before /clear ───────────────────────────────
+
+  on("session.load", ($, e, next) => {
+    // `{ messages: [] }` is a /clear; skip non-clear loads
+    if (!Array.isArray(e.messages) || e.messages.length > 0) return next(e)
+
+    const doHandoff = async () => {
+      const id = await read($, activeTaskId)
+      if (!id) return
+
+      const home   = (await $.env.get("HOME")) ?? ""
+      const step   = await read($, activeStepN)
+      const total  = await read($, totalStepsN)
+      const sTitle = await read($, stepTitle)
+      const cfg    = await read($, configAtom)
+
+      const handoffDir  = `${home}/.claude/tasks/handoffs`
+      const handoffFile = `${handoffDir}/${id}-step-${step}.md`
+      const now = new Date().toISOString().replace("T", " ").slice(0, 16)
+      const handoffText = [
+        `# ${id} · step ${step}/${total}: ${sTitle}`,
+        `*auto-handoff on /clear — ${now}*`,
+        "",
+        "## Status",
+        `Resume with /tm-attach ${id} in a new session.`,
+        "",
+        `stepModel: ${cfg.stepModel}  adhdMode: ${cfg.adhdMode}`,
+      ].join("\n")
+
+      await $.fs.write(handoffFile, handoffText).catch(() => {})
+      await $.ui.toast(`Handoff saved → ${id} step ${step}`, { place: "bar", key: "tm-handoff" }).catch(() => {})
+    }
+
+    return doHandoff().catch(() => {}).then(() => next(e)).catch(() => next(e))
+  })
+}

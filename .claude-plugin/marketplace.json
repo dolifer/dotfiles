@@ -1,0 +1,12 @@
+{
+  "name": "dolifer-dotfiles",
+  "owner": {
+    "name": "Denis Olifer"
+  },
+  "plugins": [
+    {
+      "name": "tm",
+      "source": "./bin/tm-plugin"
+    }
+  ]
+}

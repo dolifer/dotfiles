@@ -1,0 +1,65 @@
+{
+  "name": "tm",
+  "version": "0.2.0",
+  "description": "Task manager: step tracking, handoffs, session health, ADHD mode",
+  "license": "MIT",
+  "userConfig": {
+    "adhdMode": {
+      "title": "ADHD mode",
+      "type": "string",
+      "options": ["on", "off"],
+      "default": "on",
+      "description": "Compact, action-first responses for all agents"
+    },
+    "warnAt": {
+      "title": "Warn at %",
+      "type": "number",
+      "default": 70,
+      "description": "Context % to show amber warning in pane"
+    },
+    "proposeAt": {
+      "title": "Propose handoff at %",
+      "type": "number",
+      "default": 85,
+      "description": "Context % to propose handoff (toast + ask)"
+    },
+    "blockAt": {
+      "title": "Block at %",
+      "type": "number",
+      "default": 95,
+      "description": "Context % to block next prompt until handoff written"
+    },
+    "autoAdvance": {
+      "title": "Auto-advance steps",
+      "type": "boolean",
+      "default": false,
+      "description": "Auto-mark step done when Claude signals completion"
+    },
+    "stopOnStepComplete": {
+      "title": "Pause on step complete",
+      "type": "boolean",
+      "default": true,
+      "description": "Pause after each step completion for review"
+    },
+    "stepModel": {
+      "title": "Step planner model",
+      "type": "string",
+      "options": ["haiku", "sonnet", "opus"],
+      "default": "sonnet",
+      "description": "Model for step-planner agent"
+    },
+    "auditMode": {
+      "title": "Audit verbosity",
+      "type": "string",
+      "options": ["silent", "badge", "full"],
+      "default": "badge",
+      "description": "Session auditor verbosity in pane"
+    },
+    "ghIssues": {
+      "title": "GitHub Issues",
+      "type": "boolean",
+      "default": false,
+      "description": "Link tasks to GitHub Issues (requires gh CLI)"
+    }
+  }
+}

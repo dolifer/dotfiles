@@ -1,0 +1,2259 @@
+#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security --allow-net=localhost
+// tm — task manager CLI
+// Usage: tm [command] [args]
+// Compile to ~/.local/bin/tm: see bin/tm-plugin/README.md
+
+import {
+  parseTask, parseIndex, serialiseTask, serialiseIndex,
+  taskPaths, globalIndexPath, markStepDone, markStepActive,
+  indexEntryFrom, upsertIndexEntry, nextTaskId, makeSlug,
+  addStep, serialiseHandoff, currentFilePath, globalCurrentPath,
+  serialiseStepDetail, parseStepDetail,
+  parseComments, serialiseComments, emptyComments,
+  makeAnchor, addThread, replyToThread, setThreadStatus, reconcileThreads,
+  normaliseText,
+  sessionLogPath, parseSessionLog, serialiseSessionLog, appendSession,
+} from "./tm-core/store.ts"
+import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-core/types.ts"
+import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-core/analyse.ts"
+import type { TaskAnalysis } from "./tm-core/analyse.ts"
+
+// ── Env / paths ───────────────────────────────────────────────────────────────
+
+const HOME       = Deno.env.get("HOME") ?? "/tmp"
+const CWD        = Deno.cwd()
+const SESSION_ID = Deno.env.get("CLAUDE_SESSION_ID") ?? ""  // set by Claude Code harness
+
+function findProjectRoot(): string {
+  // Walk up from CWD looking for .claude/tasks/index.json
+  let dir = CWD
+  while (true) {
+    try {
+      Deno.statSync(`${dir}/.claude/tasks`)
+      return dir
+    } catch { /* not found */ }
+    const parent = dir.replace(/\/[^/]+$/, "")
+    if (parent === dir) return CWD
+    dir = parent
+  }
+}
+
+async function readFile(path: string): Promise<string | null> {
+  try { return await Deno.readTextFile(path) } catch { return null }
+}
+
+async function writeFile(path: string, content: string): Promise<void> {
+  await Deno.mkdir(path.replace(/\/[^/]+$/, ""), { recursive: true })
+  await Deno.writeTextFile(path, content)
+}
+
+// ── Index helpers ─────────────────────────────────────────────────────────────
+
+async function loadIndex(root: string): Promise<Index> {
+  const path = `${root}/.claude/tasks/index.json`
+  const raw = await readFile(path)
+  if (!raw) {
+    return { version: 1, project: root.split("/").pop() ?? "unknown", projectRoot: root, tasks: [] }
+  }
+  return parseIndex(raw) ?? { version: 1, project: "unknown", projectRoot: root, tasks: [] }
+}
+
+async function saveIndex(root: string, idx: Index): Promise<void> {
+  await writeFile(`${root}/.claude/tasks/index.json`, serialiseIndex(idx))
+}
+
+async function loadTask(root: string, slug: string): Promise<Task | null> {
+  const paths = taskPaths(root, slug)
+  const raw = await readFile(paths.taskMd)
+  return raw ? parseTask(raw) : null
+}
+
+async function saveTask(root: string, task: Task): Promise<void> {
+  const paths = taskPaths(root, task.slug)
+  await writeFile(paths.taskMd, serialiseTask(task))
+  const idx = await loadIndex(root)
+  await saveIndex(root, upsertIndexEntry(idx, indexEntryFrom(task)))
+}
+
+// ── Active task resolution ────────────────────────────────────────────────────
+
+async function activeTask(root: string): Promise<{ task: Task; root: string } | null> {
+  const idx = await loadIndex(root)
+  const entry = idx.tasks.find(t => t.status === "active")
+  if (!entry) return null
+  const task = await loadTask(root, entry.slug)
+  return task ? { task, root } : null
+}
+
+// ── Commands ──────────────────────────────────────────────────────────────────
+
+// Collect all tasks across the project + global index
+async function allTasks(): Promise<Array<IndexEntry & { source: string }>> {
+  const root = findProjectRoot()
+  const idx = await loadIndex(root)
+  const globalIdx = await loadIndex(HOME + "/.claude")
+
+  return [
+    ...idx.tasks.map(t => ({ ...t, source: "project" })),
+    ...globalIdx.tasks
+      .filter(t => !idx.tasks.find(e => e.id === t.id))
+      .map(t => ({ ...t, source: "global" })),
+  ]
+}
+
+async function cmdList(json: boolean, filter?: { status?: string; query?: string }): Promise<void> {
+  let all = await allTasks()
+
+  if (filter?.status)         all = all.filter(t => t.status === filter.status)
+  if (filter?.query) {
+    const q = filter.query.toLowerCase()
+    all = all.filter(t => t.id.toLowerCase().includes(q) || t.title.toLowerCase().includes(q))
+  }
+
+  if (json) { console.log(JSON.stringify(all, null, 2)); return }
+
+  if (!all.length) { console.log("No tasks."); return }
+
+  for (const t of all) {
+    const marker = t.status === "active" ? "▶" : t.status === "done" ? "✓" : "○"
+    const bar = progressBar(t.activeStep, t.totalSteps)
+    console.log(`${marker} ${t.id}  ${bar}  ${t.title}  [${t.source}]`)
+  }
+}
+
+async function cmdSearch(query: string): Promise<void> {
+  if (!query) { console.error("Usage: tm search <query>"); Deno.exit(1) }
+  const q = query.toLowerCase()
+
+  // search index entries (title, id) across project + global
+  const entries = await allTasks()
+  const matched: Array<{ entry: typeof entries[0]; detail?: string }> = []
+
+  for (const entry of entries) {
+    const root = entry.projectRoot || findProjectRoot()
+    const idx  = await loadIndex(root)
+    const e    = idx.tasks.find(t => t.id === entry.id) ??
+                 (await loadIndex(HOME + "/.claude")).tasks.find(t => t.id === entry.id)
+    if (!e) continue
+
+    // title / id match
+    if (entry.id.toLowerCase().includes(q) || entry.title.toLowerCase().includes(q)) {
+      matched.push({ entry })
+      continue
+    }
+
+    // step title + detail match — load task
+    const task = await loadTask(root, entry.slug)
+    if (!task) continue
+
+    for (const step of task.steps) {
+      if (step.title.toLowerCase().includes(q)) {
+        matched.push({ entry, detail: `  step ${step.n}: ${step.title}` })
+        break
+      }
+      const detailRaw = await readFile(taskPaths(root, entry.slug).stepDetailMd(step.n))
+      if (detailRaw?.toLowerCase().includes(q)) {
+        matched.push({ entry, detail: `  step ${step.n}: ${step.title}` })
+        break
+      }
+    }
+
+    // notes match
+    if (!matched.find(m => m.entry.id === entry.id) && task.notes.toLowerCase().includes(q)) {
+      matched.push({ entry, detail: `  (in description)` })
+    }
+  }
+
+  if (!matched.length) { console.log(`No tasks matching "${query}"`); return }
+
+  for (const { entry: t, detail } of matched) {
+    const marker = t.status === "active" ? "▶" : t.status === "done" ? "✓" : "○"
+    console.log(`${marker} ${t.id}  ${t.title}  [${t.status}]`)
+    if (detail) console.log(detail)
+  }
+}
+
+function progressBar(active: number, total: number): string {
+  if (!total) return "░░░░░"
+  const filled = Math.round((active / total) * 5)
+  return "█".repeat(filled) + "░".repeat(5 - filled) + ` ${active}/${total}`
+}
+
+// ── TTY prompt helpers ────────────────────────────────────────────────────────
+
+async function prompt(label: string, defaultVal = ""): Promise<string> {
+  const tty = await Deno.open("/dev/tty", { read: true, write: true })
+  const enc = new TextEncoder()
+  const hint = defaultVal ? ` [${defaultVal}]` : ""
+  await tty.write(enc.encode(`${label}${hint}: `))
+  const buf = new Uint8Array(4096)
+  const n = await tty.read(buf)
+  tty.close()
+  const val = new TextDecoder().decode(buf.subarray(0, n ?? 0)).trim()
+  return val || defaultVal
+}
+
+async function promptLines(label: string): Promise<string[]> {
+  const tty = await Deno.open("/dev/tty", { read: true, write: true })
+  const enc = new TextEncoder()
+  await tty.write(enc.encode(`${label} (one per line, blank to finish):\n`))
+  const lines: string[] = []
+  const buf = new Uint8Array(16384)
+  // read until we get a blank line or EOF
+  let partial = ""
+  while (true) {
+    const n = await tty.read(buf)
+    if (n === null) break
+    partial += new TextDecoder().decode(buf.subarray(0, n))
+    const parts = partial.split("\n")
+    partial = parts.pop() ?? ""
+    for (const part of parts) {
+      if (part.trim() === "") { tty.close(); return lines }
+      lines.push(part.trim())
+    }
+  }
+  tty.close()
+  return lines
+}
+
+async function pickProject(): Promise<string> {
+  // collect ~/projects/* directories
+  const dirs: string[] = [CWD]
+  try {
+    for (const e of Deno.readDirSync(`${HOME}/projects`)) {
+      if (e.isDirectory) dirs.push(`${HOME}/projects/${e.name}`)
+    }
+  } catch { /* no ~/projects */ }
+
+  const list = dirs.join("\n")
+  const fzf = new Deno.Command("fzf", {
+    args: ["--prompt=Project: ", "--height=40%", "--layout=reverse", "--border"],
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "inherit",
+  })
+  const child = fzf.spawn()
+  const w = child.stdin.getWriter()
+  await w.write(new TextEncoder().encode(list))
+  await w.close()
+  const { stdout } = await child.output()
+  return new TextDecoder().decode(stdout).trim() || CWD
+}
+
+// ── cmdNew ────────────────────────────────────────────────────────────────────
+
+// A step in NewInput can be a plain string or a rich object
+type NewStepInput = string | {
+  title: string
+  body?: string
+  acceptance?: string[]
+  refs?: string[]
+}
+
+type NewInput = {
+  title: string
+  body?: string
+  steps: NewStepInput[]
+  project?: string   // absolute path or ~/projects/name
+  ghIssue?: number
+}
+
+function stepTitle(s: NewStepInput): string {
+  return typeof s === "string" ? s : s.title
+}
+
+async function createTask(input: NewInput): Promise<void> {
+  // resolve project root
+  let root: string
+  if (input.project) {
+    root = input.project.startsWith("~/")
+      ? `${HOME}${input.project.slice(1)}`
+      : input.project
+  } else {
+    root = findProjectRoot()
+  }
+
+  const idx  = await loadIndex(root)
+  const id   = nextTaskId(idx)
+  const slug = makeSlug(id, input.title)
+
+  const steps: Step[] = input.steps.map((s, i) => ({
+    n: i + 1,
+    title: stepTitle(s),
+    status: (i === 0 ? "active" : "pending") as Step["status"],
+  }))
+
+  const task: Task = {
+    id, slug,
+    title: input.title,
+    status: "active",
+    project: idx.project,
+    projectRoot: root,
+    created: new Date().toISOString().slice(0, 10),
+    activeStep: 1,
+    steps,
+    ...(input.ghIssue ? { ghIssue: input.ghIssue } : {}),
+    notes: input.body ?? "",
+  }
+
+  await saveTask(root, task)
+  if (SESSION_ID) await recordSession(root, slug, id, [1], "new")
+
+  // write step-N.md for any rich steps
+  const paths = taskPaths(root, slug)
+  for (const [i, s] of input.steps.entries()) {
+    if (typeof s === "string") continue
+    const detail: StepDetail = {
+      step: i + 1,
+      task: id,
+      title: s.title,
+      body: s.body,
+      acceptance: s.acceptance ?? [],
+      refs: s.refs ?? [],
+    }
+    await writeFile(paths.stepDetailMd(i + 1), serialiseStepDetail(detail))
+  }
+
+  console.log(`\n✓ ${id}: ${input.title}`)
+  if (input.body) console.log(`  ${input.body.split("\n")[0]}`)
+  for (const s of steps) {
+    const mark = s.status === "active" ? "▶" : "○"
+    const hasDetail = typeof input.steps[s.n - 1] !== "string"
+    console.log(`  ${mark} ${s.n}. ${s.title}${hasDetail ? " ·" : ""}`)
+  }
+  console.log(`\nRoot: ${root}`)
+}
+
+async function cmdNew(args: string[]): Promise<void> {
+  // ── --from-stdin: read JSON, no prompts ────────────────────────────────────
+  if (args.includes("--from-stdin")) {
+    const raw = new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
+    let input: NewInput
+    try { input = JSON.parse(raw) } catch {
+      console.error("--from-stdin: expected JSON on stdin")
+      Deno.exit(1)
+    }
+    if (!input.title || !input.steps?.length) {
+      console.error("--from-stdin: JSON must have title and steps[]")
+      Deno.exit(1)
+    }
+    await createTask(input)
+    return
+  }
+
+  // ── parse flags from args ──────────────────────────────────────────────────
+  const ghIdx    = args.indexOf("--gh")
+  const ghIssue  = ghIdx !== -1 ? parseInt(args[ghIdx + 1]) : undefined
+  const bodyIdx  = args.indexOf("--body")
+  const bodyFlag = bodyIdx !== -1 ? args[bodyIdx + 1] : undefined
+  const titleArgs = args.filter((_, i) =>
+    (ghIdx   === -1 || (i !== ghIdx   && i !== ghIdx + 1)) &&
+    (bodyIdx === -1 || (i !== bodyIdx && i !== bodyIdx + 1))
+  )
+  const titleFlag = titleArgs.join(" ").trim()
+
+  // ── interactive mode: no title given, or title given as seed ──────────────
+  const isTTY = Deno.stdin.isTerminal()
+  if (isTTY) {
+    const title = await prompt("Title", titleFlag)
+    if (!title) { console.error("Title required."); Deno.exit(1) }
+
+    const body = bodyFlag ?? await prompt("Description (optional)")
+
+    const steps = await promptLines("Steps")
+    if (!steps.length) { console.error("At least one step required."); Deno.exit(1) }
+
+    const useProject = await prompt("Project [current dir / pick with fzf]", "current")
+    const project = useProject === "current" || !useProject
+      ? undefined
+      : useProject === "fzf" ? await pickProject() : useProject
+
+    await createTask({ title, body: body || undefined, steps, project, ghIssue })
+    return
+  }
+
+  // ── piped/scripted mode: title required, steps from stdin ─────────────────
+  if (!titleFlag) {
+    console.error("Usage: tm new \"task title\" [--body \"desc\"] [--gh <n>]")
+    console.error("       tm new --from-stdin   # read JSON from stdin")
+    Deno.exit(1)
+  }
+
+  // stdin: optional body (before "---" or blank line), then steps
+  let body = bodyFlag ?? ""
+  const steps: string[] = []
+  let inSteps = !!body
+  const decoder = new TextDecoder()
+  const bodyLines: string[] = []
+
+  for await (const chunk of Deno.stdin.readable) {
+    const lines = decoder.decode(chunk).split("\n")
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!inSteps) {
+        if (trimmed === "---" || trimmed === "") {
+          body = bodyLines.join("\n").trim()
+          inSteps = true
+          continue
+        }
+        bodyLines.push(line)
+        continue
+      }
+      if (!trimmed) { inSteps = false; break }
+      steps.push(trimmed)
+    }
+    if (!inSteps && steps.length) break
+  }
+
+  if (!body && bodyLines.length) body = bodyLines.join("\n").trim()
+  if (!steps.length) { console.error("No steps — task not created."); Deno.exit(1) }
+
+  await createTask({ title: titleFlag, body: body || undefined, steps, ghIssue })
+}
+
+async function cmdStatus(): Promise<void> {
+  const root = findProjectRoot()
+  const result = await resolveActiveTask(root)
+  if (!result) { console.log("No active task"); return }
+  const { task } = result
+  const step = task.steps.find(s => s.n === task.activeStep)
+  console.log(`${task.id} › step ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}`)
+}
+
+async function cmdDone(): Promise<void> {
+  const root = findProjectRoot()
+  const result = await resolveActiveTask(root)
+  if (!result) { console.error("No active task"); Deno.exit(1) }
+  const { task } = result
+
+  const now = new Date().toISOString().slice(0, 10)
+  const updated = markStepDone(task, task.activeStep, now)
+  await saveTask(root, updated)
+
+  if (SESSION_ID) await recordSession(root, task.slug, task.id, [task.activeStep], updated.status === "done" ? "done" : "step-done")
+
+  if (updated.status === "done") {
+    console.log(`✓ ${task.id} complete — all ${task.steps.length} steps done`)
+    if (task.ghIssue) await closeGhIssue(task.ghIssue, root)
+  } else {
+    const next = updated.steps.find(s => s.status === "active")
+    console.log(`✓ Step ${task.activeStep} done → step ${updated.activeStep}: ${next?.title ?? "?"}`)
+  }
+}
+
+async function closeGhIssue(issue: number, root: string): Promise<void> {
+  try {
+    const cmd = new Deno.Command("gh", {
+      args: ["issue", "close", String(issue)],
+      cwd: root,
+      stdout: "piped",
+      stderr: "piped",
+    })
+    const { success, stderr } = await cmd.output()
+    if (success) {
+      console.log(`  ↳ GH issue #${issue} closed`)
+    } else {
+      console.warn(`  ↳ gh issue close failed: ${new TextDecoder().decode(stderr).trim()}`)
+    }
+  } catch {
+    console.warn(`  ↳ gh not available — skipping issue close`)
+  }
+}
+
+async function cmdShow(id: string): Promise<void> {
+  const root = findProjectRoot()
+  const idx = await loadIndex(root)
+  const entry = id
+    ? idx.tasks.find(t => t.id === id || t.slug === id)
+    : idx.tasks.find(t => t.status === "active")
+  if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+
+  const task = await loadTask(root, entry.slug)
+  if (!task) { console.error("task.md not found"); Deno.exit(1) }
+
+  console.log(`\n${task.id} — ${task.title}  [${task.status}]`)
+  console.log(`Project: ${task.project}  |  Created: ${task.created}`)
+  if (task.notes) console.log(`\n${task.notes}`)
+
+  const paths = taskPaths(root, task.slug)
+  console.log("")
+  for (const s of task.steps) {
+    const mark = s.status === "done" ? "✓" : s.status === "active" ? "▶" : "○"
+    const detailRaw = await readFile(paths.stepDetailMd(s.n))
+    const detail = detailRaw ? parseStepDetail(detailRaw, task.id) : null
+    console.log(`  ${mark} ${s.n}. ${s.title}`)
+    if (detail) {
+      if (detail.body) {
+        for (const line of detail.body.split("\n")) console.log(`       ${line}`)
+      }
+      if (detail.acceptance.length) {
+        for (const a of detail.acceptance) console.log(`       · ${a}`)
+      }
+      if (detail.refs.length) {
+        for (const r of detail.refs) console.log(`       → ${r}`)
+      }
+    }
+  }
+
+  const handoff = await readFile(paths.handoffMd)
+  if (handoff) console.log(`\n--- handoff ---\n${handoff}`)
+}
+
+// ── tm export ─────────────────────────────────────────────────────────────────
+
+async function renderMermaid(src: string): Promise<string | null> {
+  // Try mmdc from known install path, then PATH, then npx fallback
+  const tmpIn  = `${Deno.env.get("TMPDIR") ?? "/tmp"}/tm-mmd-${Date.now()}.mmd`
+  const tmpOut = tmpIn.replace(".mmd", ".svg")
+  await Deno.writeTextFile(tmpIn, src)
+
+  const candidates = [
+    `${Deno.env.get("HOME")}/.local/share/tm/node_modules/.bin/mmdc`,
+    "mmdc",
+  ]
+
+  for (const bin of candidates) {
+    try {
+      const r = await new Deno.Command(bin, {
+        args: ["-i", tmpIn, "-o", tmpOut, "--backgroundColor", "transparent", "--theme", "neutral"],
+        stderr: "piped", stdout: "piped",
+      }).output()
+      if (r.code === 0) {
+        const svg = await Deno.readTextFile(tmpOut).catch(() => null)
+        await Deno.remove(tmpIn).catch(() => {})
+        await Deno.remove(tmpOut).catch(() => {})
+        return svg
+      }
+    } catch { /* try next */ }
+  }
+
+  // npx fallback
+  try {
+    const r = await new Deno.Command("npx", {
+      args: ["--yes", "@mermaid-js/mermaid-cli", "-i", tmpIn, "-o", tmpOut, "--backgroundColor", "transparent", "--theme", "neutral"],
+      stderr: "piped", stdout: "piped",
+    }).output()
+    if (r.code === 0) {
+      const svg = await Deno.readTextFile(tmpOut).catch(() => null)
+      await Deno.remove(tmpIn).catch(() => {})
+      await Deno.remove(tmpOut).catch(() => {})
+      return svg
+    }
+  } catch { /* fall through */ }
+
+  await Deno.remove(tmpIn).catch(() => {})
+  return null  // caller will use client-side mermaid.js
+}
+
+// Very small Markdown→HTML: headings, bold, italic, code fences, inline code, links, lists, paragraphs
+async function mdToHtml(md: string): Promise<{ html: string; hasMermaidFallback: boolean }> {
+  const lines = md.split("\n")
+  const out: string[] = []
+  let inCode = false
+  let codeLang = ""
+  let codeBuf: string[] = []
+  let inList = false
+  let hasMermaidFallback = false
+
+  const esc = (s: string) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+  const inlineFormat = (s: string) => s
+    .replace(/`([^`]+)`/g, (_,c) => `<code>${esc(c)}</code>`)
+    .replace(/\*\*([^*]+)\*\*/g, (_,c) => `<strong>${c}</strong>`)
+    .replace(/\*([^*]+)\*/g, (_,c) => `<em>${c}</em>`)
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_,text,href) => `<a href="${esc(href)}" target="_blank">${esc(text)}</a>`)
+
+  const closeList = () => { if (inList) { out.push("</ul>"); inList = false } }
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]
+
+    // code fence
+    if (!inCode && raw.match(/^```(\w*)/)) {
+      closeList()
+      codeLang = raw.match(/^```(\w*)/)?.[1] ?? ""
+      codeBuf = []
+      inCode = true
+      continue
+    }
+    if (inCode && raw.startsWith("```")) {
+      inCode = false
+      const src = codeBuf.join("\n")
+      if (codeLang === "mermaid") {
+        const svg = await renderMermaid(src)
+        if (svg) {
+          // strip XML declaration if present, keep just the <svg>
+          const clean = svg.replace(/<\?xml[^>]*\?>\s*/g, "").replace(/<!DOCTYPE[^>]*>\s*/g, "")
+          out.push(`<figure class="mermaid-fig" onclick="this.classList.toggle('enlarged')">${clean}<figcaption>Click to enlarge</figcaption></figure>`)
+        } else {
+          hasMermaidFallback = true
+          out.push(`<pre class="mermaid">${esc(src)}</pre>`)
+        }
+      } else {
+        out.push(`<pre><code class="language-${esc(codeLang)}">${esc(src)}</code></pre>`)
+      }
+      codeBuf = []
+      continue
+    }
+    if (inCode) { codeBuf.push(raw); continue }
+
+    // headings
+    const hm = raw.match(/^(#{1,6})\s+(.+)/)
+    if (hm) { closeList(); out.push(`<h${hm[1].length}>${esc(hm[2])}</h${hm[1].length}>`); continue }
+
+    // list items
+    if (raw.match(/^[-*]\s+/) || raw.match(/^\d+\.\s+/)) {
+      if (!inList) { out.push("<ul>"); inList = true }
+      out.push(`<li>${inlineFormat(raw.replace(/^[-*]\s+/, "").replace(/^\d+\.\s+/, ""))}</li>`)
+      continue
+    }
+
+    // blank line
+    if (!raw.trim()) { closeList(); out.push(""); continue }
+
+    // paragraph
+    closeList()
+    out.push(`<p>${inlineFormat(esc(raw))}</p>`)
+  }
+  closeList()
+
+  return { html: out.join("\n"), hasMermaidFallback }
+}
+
+// ── HTML export helpers ───────────────────────────────────────────────────────
+
+// Extract plain text from an HTML string (strip tags, decode entities)
+function htmlToPlainText(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&amp;/g,"&").replace(/&quot;/g,'"')
+    .replace(/\s+/g, " ").trim()
+}
+
+// Serialise threads to a JSON blob embedded in the HTML <script>
+function threadsJson(threads: Thread[]): string {
+  return JSON.stringify(threads.map(t => ({
+    id:      t.id,
+    status:  t.status,
+    section: t.anchor.section,
+    quote:   t.anchor.quote,
+    qHead:   t.anchor.quoteHead,
+    msgs:    t.messages.map(m => ({ role: m.role, ts: m.ts, text: m.text })),
+  })))
+}
+
+function exportHtml(
+  task: Task,
+  sections: Array<{ id: string; heading: string; html: string; plainText: string }>,
+  threads: Thread[],
+  hasMermaidFallback: boolean,
+): string {
+  const esc = (s: string) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+
+  // Sidebar nav
+  const navItems = sections.map(s => {
+    const threadCount = threads.filter(t => t.anchor.section === s.id && t.status === "open").length
+    const dot = threadCount ? `<span class="nav-dot"></span>` : ""
+    const cls = s.id === "desc" || s.id === "handoff" ? "" :
+      task.steps.find(st => `step-${st.n}` === s.id)?.status === "done" ? "done" :
+      task.steps.find(st => `step-${st.n}` === s.id)?.status === "active" ? "active" : ""
+    const mark = cls === "done" ? "✓" : cls === "active" ? "▶" : s.id === "desc" || s.id === "handoff" ? "◈" : "○"
+    return `<li><a href="#${s.id}" class="${cls}"><span class="mark">${mark}</span><span class="nav-label">${esc(s.heading)}</span>${dot}</a></li>`
+  }).join("\n    ")
+
+  // Main sections — each gets data-section-id for JS anchor matching
+  const sectionsHtml = sections.map(s => {
+    const cls = s.id === "desc" ? "" :
+      task.steps.find(st => `step-${st.n}` === s.id)?.status === "done" ? "done" :
+      task.steps.find(st => `step-${st.n}` === s.id)?.status === "active" ? "active" : ""
+    const mark = cls === "done" ? "✓" : cls === "active" ? "▶" : s.id === "desc" || s.id === "handoff" ? "◈" : "○"
+    return `<section id="${s.id}" data-section="${s.id}">
+<div class="section-heading ${cls}"><span class="step-mark">${mark}</span>${esc(s.heading)}</div>
+<div class="prose">${s.html}</div>
+</section>`
+  }).join("\n\n")
+
+  const totalSteps = task.steps.length
+  const doneSteps  = task.steps.filter(s => s.status === "done").length
+  const pct = totalSteps ? Math.round(doneSteps / totalSteps * 100) : 0
+  const openThreadCount = threads.filter(t => t.status === "open").length
+  const orphanCount     = threads.filter(t => t.status === "orphaned").length
+
+  const mermaidScript = hasMermaidFallback
+    ? `<script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';mermaid.initialize({startOnLoad:true,theme:'neutral'});document.querySelectorAll('pre.mermaid').forEach(el=>el.addEventListener('click',()=>el.classList.toggle('enlarged')))</script>`
+    : ""
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(task.id)} — ${esc(task.title)}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+${mermaidScript}
+<!-- tm export ${new Date().toISOString()} -->
+<style>
+:root{--bg:#0d0f17;--surface:#161923;--surface2:#1e2232;--border:#252a3a;--text:#dde3f0;--muted:#6b7694;--accent:#7c8cf8;--accent-dim:rgba(124,140,248,.12);--green:#4ade80;--green-dim:rgba(74,222,128,.12);--amber:#fbbf24;--amber-dim:rgba(251,191,36,.12)}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:14px/1.65 'Inter',system-ui,sans-serif;min-height:100vh}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.layout{display:grid;grid-template-columns:220px 1fr;min-height:100vh}
+.sidebar{background:var(--surface);border-right:1px solid var(--border);padding:1.25rem 0;position:sticky;top:0;height:100vh;overflow-y:auto}
+.main{padding:2rem 2.5rem 4rem;max-width:820px}
+.sidebar-header{padding:0 1.25rem 1rem;border-bottom:1px solid var(--border);margin-bottom:.75rem}
+.sidebar-id{font-size:1rem;font-weight:700;color:var(--text)}
+.sidebar-status{display:inline-flex;align-items:center;gap:.4rem;font-size:.75rem;font-weight:500;padding:.2rem .55rem;border-radius:20px;margin-top:.4rem;background:var(--green-dim);color:var(--green)}
+.sidebar-status.active{background:var(--accent-dim);color:var(--accent)}
+.thread-summary{display:flex;gap:.5rem;margin-top:.6rem;flex-wrap:wrap}
+.tsummary-chip{font-size:.7rem;padding:.15rem .45rem;border-radius:20px;font-weight:600}
+.tsummary-chip.open{background:var(--accent-dim);color:var(--accent)}
+.tsummary-chip.orphan{background:var(--amber-dim);color:var(--amber)}
+.step-nav{list-style:none}
+.step-nav a{display:flex;align-items:baseline;gap:.5rem;padding:.35rem 1.25rem;font-size:.8rem;color:var(--muted);transition:background .1s,color .1s;text-decoration:none}
+.step-nav a:hover{background:var(--surface2);color:var(--text)}
+.step-nav a.done .mark{color:var(--green)}
+.step-nav a.active{color:var(--text);background:var(--accent-dim)}
+.step-nav a.active .mark{color:var(--accent)}
+.mark{font-size:.8rem;flex-shrink:0;width:1rem;text-align:center}
+.nav-label{flex:1;line-height:1.3}
+.nav-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);opacity:.8;flex-shrink:0}
+.page-header{margin-bottom:2rem;padding-bottom:1.25rem;border-bottom:1px solid var(--border)}
+.page-header h1{font-size:1.4rem;font-weight:700;line-height:1.3}
+.page-meta{display:flex;gap:1rem;align-items:center;margin-top:.5rem;flex-wrap:wrap}
+.meta-chip{font-size:.75rem;color:var(--muted);display:flex;align-items:center;gap:.3rem}
+.progress-bar{display:flex;height:4px;border-radius:2px;overflow:hidden;background:var(--border);width:80px;flex-shrink:0}
+.progress-fill{background:var(--green);border-radius:2px}
+section{margin-bottom:2.5rem;scroll-margin-top:1rem}
+.section-heading{font-size:.9rem;font-weight:600;color:var(--accent);margin-bottom:.9rem;padding-bottom:.5rem;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:.6rem}
+.section-heading.done .step-mark{color:var(--green)}
+.section-heading.active .step-mark{color:var(--accent)}
+.section-heading.pending .step-mark,.section-heading .step-mark{color:var(--muted)}
+.prose p{margin:.5rem 0}
+.prose h4{font-size:.8rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:1rem 0 .4rem}
+.prose ul{margin:.4rem 0 .4rem 1.25rem}
+.prose li{margin:.2rem 0;font-size:.9rem}
+.prose code{background:var(--surface2);border:1px solid var(--border);border-radius:3px;padding:.1em .35em;font-family:'JetBrains Mono',monospace;font-size:.8em}
+.prose pre{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:1rem;overflow-x:auto;margin:.75rem 0;font-family:'JetBrains Mono',monospace;font-size:.82rem;line-height:1.5}
+.prose pre code{background:none;border:none;padding:0}
+.prose strong{font-weight:600}
+.mermaid-fig,pre.mermaid{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:1.25rem;margin:.75rem 0;cursor:zoom-in;display:flex;flex-direction:column;align-items:center;gap:.5rem;transition:border-color .15s}
+.mermaid-fig:hover,pre.mermaid:hover{border-color:var(--accent)}
+.mermaid-fig svg,pre.mermaid svg{max-width:100%;height:auto}
+figcaption{font-size:.72rem;color:var(--muted)}
+.mermaid-fig.enlarged,pre.mermaid.enlarged{position:fixed;inset:1.5rem;z-index:999;cursor:zoom-out;overflow:auto;padding:2rem;background:var(--surface);border-color:var(--accent);border-radius:12px;box-shadow:0 0 0 1px var(--accent),0 20px 60px rgba(0,0,0,.7)}
+.mermaid-fig.enlarged svg,pre.mermaid.enlarged svg{max-width:none;width:100%;height:auto}
+/* threads */
+.thread-highlight{background:rgba(124,140,248,.22);border-radius:2px;cursor:pointer}
+.thread-highlight:hover{background:rgba(124,140,248,.35)}
+.thread-highlight.orphaned{background:rgba(251,191,36,.18)}
+#sel-bubble{position:fixed;z-index:9000;display:none;align-items:center;gap:.3rem;background:var(--surface2);border:1px solid var(--accent);border-radius:20px;padding:.25rem .6rem;box-shadow:0 4px 16px rgba(0,0,0,.5);animation:fadeUp .12s ease}
+#sel-bubble.visible{display:flex}
+@keyframes fadeUp{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+#sel-bubble button{background:var(--accent);color:white;border:none;border-radius:12px;padding:.2rem .55rem;font-size:.75rem;font-weight:600;cursor:pointer}
+#sel-bubble button:hover{background:#9aaaf9}
+#sel-quote{font-size:.72rem;color:var(--muted);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.compose-thread{margin:.4rem 0 .8rem;border:1px solid var(--accent);border-radius:8px;overflow:hidden;display:none}
+.compose-thread.open{display:block}
+.compose-quote{padding:.45rem .75rem;background:var(--surface2);border-bottom:1px solid var(--border);font-size:.78rem;color:var(--muted);display:flex;gap:.5rem;align-items:baseline}
+.compose-quote-mark{color:var(--accent);font-weight:700;flex-shrink:0}
+.compose-quote-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-style:italic}
+.compose-textarea{width:100%;background:var(--surface2);border:none;padding:.6rem .75rem;color:var(--text);font:14px/1.5 'Inter',sans-serif;resize:none;outline:none;min-height:60px}
+.compose-actions{display:flex;gap:.5rem;padding:.5rem .75rem;background:var(--surface);border-top:1px solid var(--border);justify-content:flex-end}
+.btn-sm{border-radius:6px;padding:.3rem .65rem;font-size:.78rem;font-weight:600;cursor:pointer;border:1px solid var(--border);background:transparent;color:var(--muted)}
+.btn-sm:hover{color:var(--text)}
+.btn-sm.primary{background:var(--accent);color:white;border-color:var(--accent)}
+.btn-sm.primary:hover{background:#9aaaf9}
+.thread{margin:.5rem 0 1rem .75rem;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.thread-header{display:flex;align-items:center;gap:.6rem;padding:.5rem .75rem;background:var(--surface2);border-bottom:1px solid var(--border);cursor:pointer;user-select:none}
+.thread-header:hover{background:var(--surface)}
+.thread-status{font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;padding:.15rem .45rem;border-radius:20px}
+.thread-status.open{background:var(--accent-dim);color:var(--accent)}
+.thread-status.resolved{background:var(--green-dim);color:var(--green)}
+.thread-status.orphaned{background:var(--amber-dim);color:var(--amber)}
+.thread-status.wontfix{background:var(--border);color:var(--muted)}
+.thread-anchor{font-size:.75rem;color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.thread-chevron{margin-left:auto;color:var(--muted);font-size:.75rem;transition:transform .2s;display:inline-block;flex-shrink:0}
+.thread.collapsed .thread-chevron{transform:rotate(-90deg)}
+.thread.collapsed .thread-msgs,.thread.collapsed .thread-reply{display:none}
+.thread-msgs{display:flex;flex-direction:column}
+.thread-msg{display:flex;gap:.6rem;padding:.6rem .75rem;border-bottom:1px solid var(--border)}
+.thread-msg:last-child{border-bottom:none}
+.msg-avatar{width:22px;height:22px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:.65rem;font-weight:700;margin-top:.15rem}
+.msg-avatar.user{background:var(--accent-dim);color:var(--accent)}
+.msg-avatar.claude{background:var(--amber-dim);color:var(--amber)}
+.msg-body{flex:1;min-width:0}
+.msg-meta{font-size:.7rem;color:var(--muted);margin-bottom:.2rem}
+.msg-text{font-size:.85rem;line-height:1.5}
+.msg-text p{margin:.2rem 0}
+.thread-reply{display:flex;gap:.5rem;padding:.6rem .75rem;background:var(--surface);border-top:1px solid var(--border)}
+.thread-reply input{flex:1;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:.4rem .65rem;color:var(--text);font-size:.82rem;outline:none}
+.thread-reply input:focus{border-color:var(--accent)}
+.thread-reply input::placeholder{color:var(--muted)}
+.btn-reply{background:var(--accent-dim);color:var(--accent);border:1px solid var(--accent);border-radius:6px;padding:.35rem .7rem;font-size:.78rem;font-weight:600;cursor:pointer;white-space:nowrap}
+.btn-reply:hover{background:var(--accent);color:white}
+.toast-flash{position:fixed;bottom:1.5rem;right:1.5rem;z-index:9999;padding:.5rem 1rem;background:var(--green-dim);color:var(--green);border:1px solid var(--green);border-radius:8px;font-size:.82rem;font-weight:600;animation:fadeUp .15s ease}
+</style>
+</head>
+<body data-task-id="${esc(task.id)}" data-task-status="${esc(task.status)}" data-task-title="${esc(task.title)}">
+<div class="layout">
+<nav class="sidebar">
+  <div class="sidebar-header">
+    <div class="sidebar-id">${esc(task.id)}</div>
+    <div class="sidebar-status ${task.status === "active" ? "active" : ""}">${task.status === "done" ? "✓ done" : task.status === "active" ? "▶ active" : task.status}</div>
+    ${openThreadCount || orphanCount ? `<div class="thread-summary">${openThreadCount ? `<span class="tsummary-chip open">${openThreadCount} open</span>` : ""}${orphanCount ? `<span class="tsummary-chip orphan">${orphanCount} orphaned</span>` : ""}</div>` : ""}
+  </div>
+  <ul class="step-nav">
+    ${navItems}
+  </ul>
+</nav>
+<main class="main">
+  <header class="page-header">
+    <h1>${esc(task.title)}</h1>
+    <div class="page-meta">
+      <span class="meta-chip">${esc(task.project)}</span>
+      <span class="meta-chip">${esc(task.created)}</span>
+      <span class="meta-chip"><div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>${doneSteps}/${totalSteps} steps</span>
+    </div>
+  </header>
+  ${sectionsHtml}
+</main>
+</div>
+</body>
+</html>`
+}
+
+/** Returns a <script type="module"> block injected by tm serve — Preact-based rich layer */
+function richScript(threads: Thread[], taskId: string, tmOrigin: string, tmToken: string): string {
+  const threadsData = threadsJson(threads)
+  return `<script type="module">
+import { h, render, Fragment } from 'https://esm.sh/preact@10'
+import { useState, useEffect, useRef, useSignal } from 'https://esm.sh/preact@10/hooks'
+import { signal, computed, effect } from 'https://esm.sh/@preact/signals@1'
+
+// ── config ────────────────────────────────────────────────────────────────────
+const TM_ORIGIN = '${tmOrigin}'
+const TM_TOKEN  = '${tmToken}'
+const TASK_ID   = '${taskId}'
+const authH = (extra = {}) => ({ 'X-TM-Token': TM_TOKEN, ...extra })
+
+// ── state ─────────────────────────────────────────────────────────────────────
+const threads   = signal(${threadsData})
+const selection = signal(null)   // { text, range, sectionId }
+const compose   = signal(null)   // { quote, sectionId, range, rect }
+const activeThread = signal(null)
+const reloadAvail  = signal(false)
+
+// ── anchor matching ───────────────────────────────────────────────────────────
+function normText(s){return s.replace(/\\s+/g,' ').trim().toLowerCase()}
+function levenshtein(a,b,max){if(Math.abs(a.length-b.length)>max)return max+1;const dp=Array.from({length:a.length+1},(_,i)=>i);for(let j=1;j<=b.length;j++){let p=dp[0];dp[0]=j;for(let i=1;i<=a.length;i++){const t=dp[i];dp[i]=a[i-1]===b[j-1]?p:1+Math.min(p,dp[i],dp[i-1]);p=t}}return dp[a.length]}
+function findApproxSub(needle,hay){const n=normText(needle),h=normText(hay);if(h.includes(n))return{dist:0};const wMin=Math.max(1,Math.floor(n.length*.8)),wMax=Math.ceil(n.length*1.2),words=h.split(' ');let best={dist:Infinity};for(let i=0;i<words.length;i++){let w='';for(let j=i;j<words.length;j++){w=w?w+' '+words[j]:words[j];if(w.length<wMin)continue;if(w.length>wMax)break;const d=levenshtein(n,w,Math.ceil(n.length*.3));if(d<best.dist)best={dist:d}}}return best}
+function matchAnchor(t,text){const h=normText(text),qHead=normText((t.qHead||t.quote).slice(0,20));if(!h.includes(qHead.slice(0,10)))return false;return findApproxSub(t.quote,text).dist<=Math.ceil(t.quote.length*.25)}
+
+function wrapOccurrence(proseEl, quote, tid, status) {
+  const walker = document.createTreeWalker(proseEl, NodeFilter.SHOW_TEXT)
+  let node
+  while ((node = walker.nextNode())) {
+    const low = (node.nodeValue || '').toLowerCase()
+    const start = low.indexOf(quote.slice(0, 15).toLowerCase())
+    if (start < 0) continue
+    const end = Math.min(start + quote.length, low.length)
+    const mark = document.createElement('mark')
+    mark.className = 'thread-highlight' + (status === 'orphaned' ? ' orphaned' : '')
+    mark.dataset.threadId = tid
+    mark.onclick = () => activeThread.value = tid
+    const r = document.createRange(); r.setStart(node, start); r.setEnd(node, end)
+    try { r.surroundContents(mark) } catch (e) {}
+    return true
+  }
+  return false
+}
+
+// ── components ────────────────────────────────────────────────────────────────
+function Msg({ m }) {
+  return h('div', { class: 'thread-msg' },
+    h('div', { class: \`msg-avatar \${m.role}\` }, m.role === 'user' ? 'U' : 'C'),
+    h('div', { class: 'msg-body' },
+      h('div', { class: 'msg-meta' }, (m.role === 'claude' ? 'Claude' : 'You') + ' · ' + m.ts),
+      h('div', { class: 'msg-text', dangerouslySetInnerHTML: { __html: m.text.replace(/</g,'&lt;').replace(/\\n/g,'<br>') } })
+    )
+  )
+}
+
+function ThreadCard({ t }) {
+  const [collapsed, setCollapsed] = useState(t.status === 'resolved' || t.status === 'wontfix')
+  const [reply, setReply] = useState('')
+  const isActive = activeThread.value === t.id
+
+  async function sendReply() {
+    if (!reply.trim()) return
+    const ts = new Date().toLocaleString('sv').slice(0, 16)
+    const msg = { role: 'user', ts, text: reply.trim() }
+    threads.value = threads.value.map(x => x.id === t.id ? { ...x, msgs: [...x.msgs, msg] } : x)
+    setReply('')
+    if (TM_ORIGIN) {
+      try { await fetch(TM_ORIGIN+'/comments?task='+encodeURIComponent(TASK_ID), { method:'PATCH', headers: authH({'Content-Type':'application/json'}), body: JSON.stringify({ id: t.id, msg }) }) } catch(e) {}
+    }
+  }
+
+  return h('div', { id: 'thread-'+t.id, class: 'thread' + (collapsed ? ' collapsed' : '') + (isActive ? ' active-thread' : '') },
+    h('div', { class: 'thread-header', onClick: () => setCollapsed(c => !c) },
+      h('span', { class: \`thread-status \${t.status}\` }, t.status),
+      h('span', { class: 'thread-anchor' }, '\u201c' + (t.quote || '').slice(0, 60) + '\u2026\u201d'),
+      h('span', { class: 'thread-chevron' }, '▾')
+    ),
+    !collapsed && h(Fragment, null,
+      h('div', { class: 'thread-msgs' }, t.msgs.map(m => h(Msg, { key: m.ts+m.role, m }))),
+      t.status !== 'resolved' && t.status !== 'wontfix' && h('div', { class: 'thread-reply' },
+        h('input', { type: 'text', placeholder: 'Reply\u2026', value: reply, onInput: e => setReply(e.target.value),
+          onKeyDown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendReply() } } }),
+        h('button', { class: 'btn-reply', onClick: sendReply }, 'Reply')
+      )
+    )
+  )
+}
+
+function SelectionBubble() {
+  const sel = selection.value
+  if (!sel) return null
+  const { rect, text } = sel
+  return h('div', {
+    style: { position:'fixed', zIndex:9000, left: Math.min(rect.left+rect.width/2-80, window.innerWidth-200)+'px',
+      top: (rect.top-44)+'px', display:'flex', alignItems:'center', gap:'.3rem',
+      background:'var(--surface2)', border:'1px solid var(--accent)', borderRadius:'20px',
+      padding:'.25rem .6rem', boxShadow:'0 4px 16px rgba(0,0,0,.5)' }
+  },
+    h('span', { style: { fontSize:'.72rem', color:'var(--muted)', maxWidth:'180px', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' } }, text.length > 40 ? text.slice(0,40)+'\u2026' : text),
+    h('button', { style: { background:'var(--accent)', color:'white', border:'none', borderRadius:'12px', padding:'.2rem .55rem', fontSize:'.75rem', fontWeight:600, cursor:'pointer' },
+      onClick: () => { compose.value = sel; selection.value = null } }, '+ Comment')
+  )
+}
+
+function ComposeBox() {
+  const c = compose.value
+  if (!c) return null
+  const [text, setText] = useState('')
+
+  async function submit() {
+    if (!text.trim()) return
+    const ts = new Date().toLocaleString('sv').slice(0, 16)
+    const tid = 't-' + Date.now()
+    const newThread = { id: tid, status: 'open', section: c.sectionId, quote: c.text,
+      qHead: c.text.slice(0, 20), msgs: [{ role: 'user', ts, text: text.trim() }] }
+    try { const mark=document.createElement('mark'); mark.className='thread-highlight'; mark.dataset.threadId=tid; mark.onclick=()=>{ activeThread.value=tid }; c.range.surroundContents(mark) } catch(e) {}
+    threads.value = [...threads.value, newThread]
+    compose.value = null
+    if (TM_ORIGIN) {
+      try { await fetch(TM_ORIGIN+'/comments?task='+encodeURIComponent(TASK_ID), { method:'POST', headers: authH({'Content-Type':'application/json'}), body: JSON.stringify(newThread) }) } catch(e) {}
+    }
+  }
+
+  return h('div', {
+    style: { position:'fixed', zIndex:8999, width:'360px', top: (c.rect.bottom+8)+'px',
+      left: Math.min(c.rect.left, window.innerWidth-376)+'px', border:'1px solid var(--accent)',
+      borderRadius:'8px', overflow:'hidden', background:'var(--surface2)', boxShadow:'0 8px 24px rgba(0,0,0,.5)' }
+  },
+    h('div', { style: { padding:'.45rem .75rem', borderBottom:'1px solid var(--border)', fontSize:'.78rem', color:'var(--muted)' } },
+      h('strong', { style: { color:'var(--accent)' } }, '\u201c'), ' ', c.text.slice(0, 80)
+    ),
+    h('textarea', { style: { width:'100%', background:'transparent', border:'none', padding:'.6rem .75rem', color:'var(--text)', font:'14px/1.5 Inter,sans-serif', resize:'none', outline:'none', minHeight:'60px' },
+      placeholder: 'Add a comment\u2026', autoFocus: true,
+      value: text, onInput: e => setText(e.target.value),
+      onKeyDown: e => { if (e.key==='Enter' && (e.metaKey||e.ctrlKey)) submit(); if (e.key==='Escape') compose.value=null }
+    }),
+    h('div', { style: { display:'flex', gap:'.5rem', padding:'.5rem .75rem', background:'var(--surface)', borderTop:'1px solid var(--border)', justifyContent:'flex-end' } },
+      h('button', { class: 'btn-sm', onClick: () => compose.value = null }, 'Cancel'),
+      h('button', { class: 'btn-sm primary', onClick: submit }, 'Comment')
+    )
+  )
+}
+
+function ReloadBanner() {
+  if (!reloadAvail.value) return null
+  return h('div', { style: { position:'fixed', top:0, left:0, right:0, zIndex:9500, display:'flex', alignItems:'center', justifyContent:'center', gap:'.75rem', padding:'.45rem 1rem', background:'#1a2340', borderBottom:'1px solid var(--accent)', fontSize:'.8rem', color:'var(--text)' } },
+    h('strong', { style: { color:'var(--accent)' } }, 'Updated'), ' File changed on disk.',
+    h('button', { onClick: () => location.reload(), style: { background:'var(--accent)', color:'#fff', border:'none', borderRadius:'6px', padding:'.22rem .65rem', fontSize:'.75rem', fontWeight:600, cursor:'pointer' } }, 'Reload'),
+    h('button', { onClick: () => reloadAvail.value = false, style: { background:'transparent', border:'none', color:'var(--muted)', cursor:'pointer' } }, '\u2715')
+  )
+}
+
+function RichLayer() {
+  // Mount floating UI
+  useEffect(() => {
+    // Selection listener
+    const onUp = e => {
+      setTimeout(() => {
+        const sel = window.getSelection()
+        const text = sel?.toString().trim()
+        if (!text || text.length < 3) { selection.value = null; return }
+        if (sel.anchorNode?.closest?.('.thread-reply, .thread-msg')) return
+        const node = sel.anchorNode
+        const sectionEl = node?.nodeType === 1 ? node.closest('[data-section]') : node?.parentElement?.closest('[data-section]')
+        if (!sectionEl) { selection.value = null; return }
+        const range = sel.getRangeAt(0).cloneRange()
+        const rect = range.getBoundingClientRect()
+        selection.value = { text, range, rect, sectionId: sectionEl.dataset.section }
+      }, 10)
+    }
+    const onDown = e => {
+      const el = e.target
+      if (!el.closest?.('#tm-bubble') && !el.closest?.('#tm-compose')) selection.value = null
+    }
+    document.addEventListener('mouseup', onUp)
+    document.addEventListener('mousedown', onDown)
+    return () => { document.removeEventListener('mouseup', onUp); document.removeEventListener('mousedown', onDown) }
+  }, [])
+
+  // Live reload poller
+  useEffect(() => {
+    if (!TM_ORIGIN) return
+    let knownVer = null
+    const timer = setInterval(async () => {
+      try {
+        const r = await fetch(TM_ORIGIN+'/version?task='+encodeURIComponent(TASK_ID), { cache:'no-store', headers:authH(), signal: AbortSignal.timeout(1500) })
+        if (!r.ok) return
+        const { version } = await r.json()
+        if (knownVer === null) { knownVer = version; return }
+        if (version !== knownVer) reloadAvail.value = true
+      } catch(e) {}
+    }, 4000)
+    return () => clearInterval(timer)
+  }, [])
+
+  // Anchor existing threads into DOM
+  useEffect(() => {
+    for (const t of threads.value) {
+      const sectionEl = document.querySelector('[data-section="'+t.section+'"] .prose')
+      if (sectionEl && matchAnchor(t, sectionEl.innerText)) wrapOccurrence(sectionEl, t.quote, t.id, t.status)
+    }
+  }, [])
+
+  return h(Fragment, null,
+    h('div', { id: 'tm-bubble' }, h(SelectionBubble)),
+    h('div', { id: 'tm-compose' }, h(ComposeBox)),
+    h(ReloadBanner)
+  )
+}
+
+// Render floating layer into a portal div
+const portal = document.createElement('div')
+portal.id = 'tm-rich-portal'
+document.body.appendChild(portal)
+render(h(RichLayer), portal)
+
+// Render thread cards inline after each section heading
+effect(() => {
+  for (const t of threads.value) {
+    const existing = document.getElementById('thread-'+t.id)
+    if (existing) {
+      // re-render in place
+      render(h(ThreadCard, { t }), existing.parentElement, existing)
+    } else {
+      const heading = document.querySelector('[data-section="'+t.section+'"] .section-heading')
+      if (!heading) continue
+      const container = document.createElement('div')
+      container.id = 'thread-'+t.id
+      heading.after(container)
+      render(h(ThreadCard, { t }), container)
+    }
+  }
+})
+
+// Keyboard shortcuts
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    compose.value = null
+    selection.value = null
+    document.querySelectorAll('.enlarged').forEach(el => el.classList.remove('enlarged'))
+  }
+})
+</script>`
+}
+
+async function buildTaskHtml(root: string, slug: string): Promise<{ html: string; threads: Thread[]; taskId: string }> {
+  const task = await loadTask(root, slug)
+  if (!task) throw new Error("task.md not found")
+
+  const paths = taskPaths(root, task.slug)
+  const sections: Array<{ id: string; heading: string; html: string; plainText: string }> = []
+  let hasMermaidFallback = false
+
+  if (task.notes) {
+    const { html, hasMermaidFallback: f } = await mdToHtml(task.notes)
+    if (f) hasMermaidFallback = true
+    sections.push({ id: "desc", heading: "Description", html, plainText: htmlToPlainText(html) })
+  }
+
+  for (const step of task.steps) {
+    const detailRaw = await readFile(paths.stepDetailMd(step.n))
+    const detail = detailRaw ? parseStepDetail(detailRaw, task.id) : null
+    const heading = `Step ${step.n}: ${step.title}`
+    const parts: string[] = []
+
+    if (detail?.body) {
+      const { html, hasMermaidFallback: f } = await mdToHtml(detail.body)
+      if (f) hasMermaidFallback = true
+      parts.push(html)
+    }
+    if (detail?.acceptance?.length) {
+      parts.push(`<h4>Acceptance criteria</h4><ul>${detail.acceptance.map(a => `<li>${a}</li>`).join("")}</ul>`)
+    }
+    if (detail?.refs?.length) {
+      const esc = (s: string) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+      parts.push(`<h4>References</h4><ul>${detail.refs.map(r => {
+        const isUrl = r.startsWith("http")
+        return `<li>${isUrl ? `<a href="${esc(r)}" target="_blank">${esc(r)}</a>` : esc(r)}</li>`
+      }).join("")}</ul>`)
+    }
+    if (detailRaw?.includes("## Notes")) {
+      const notesSection = detailRaw.split("## Notes")[1]?.trim() ?? ""
+      if (notesSection) {
+        const { html, hasMermaidFallback: f } = await mdToHtml(notesSection)
+        if (f) hasMermaidFallback = true
+        parts.push(`<h4>Notes</h4>${html}`)
+      }
+    }
+    sections.push({ id: `step-${step.n}`, heading, html: parts.join("\n") || "<p><em>No detail yet.</em></p>", plainText: htmlToPlainText(parts.join("\n")) })
+  }
+
+  const handoff = await readFile(paths.handoffMd)
+  if (handoff) {
+    const { html, hasMermaidFallback: f } = await mdToHtml(handoff)
+    if (f) hasMermaidFallback = true
+    sections.push({ id: "handoff", heading: "Handoff", html, plainText: htmlToPlainText(html) })
+  }
+
+  const commentsRaw = await readFile(paths.commentsJson)
+  const rawComments = (commentsRaw ? parseComments(commentsRaw) : null) ?? emptyComments(task.id)
+  const sectionTexts: Record<string, string> = {}
+  for (const s of sections) sectionTexts[s.id] = s.plainText
+  const comments = reconcileThreads(rawComments, sectionTexts)
+  if (commentsRaw) await writeFile(paths.commentsJson, serialiseComments(comments))
+
+  const threads = [...comments.threads] as Thread[]
+  return { html: exportHtml(task, sections, threads, hasMermaidFallback), threads, taskId: task.id }
+}
+
+async function cmdExport(id: string): Promise<void> {
+  const root = findProjectRoot()
+  const idx  = await loadIndex(root)
+  const entry = id
+    ? idx.tasks.find(t => t.id === id || t.slug === id)
+    : idx.tasks.find(t => t.status === "active")
+  if (!entry) { console.error(`Task not found: ${id ?? "(active)"}`); Deno.exit(1) }
+
+  const { html } = await buildTaskHtml(root, entry.slug)
+  const outPath = `${taskPaths(root, entry.slug).dir}/review.html`
+  await writeFile(outPath, html)
+  console.log(`✓ Exported to ${outPath}`)
+  console.log(`  open "${outPath}"`)
+}
+
+// Show or edit a single step's detail
+// ── tm review ─────────────────────────────────────────────────────────────────
+// Print unresolved threads (open + orphaned) as a structured prompt for Claude.
+// With --write, reads Claude's JSON reply from stdin and persists replies back
+// to comments.json, then re-exports the HTML.
+async function cmdReview(id: string | undefined, write: boolean): Promise<void> {
+  const root = findProjectRoot()
+  const idx  = await loadIndex(root)
+  const entry = id
+    ? idx.tasks.find(t => t.id === id || t.slug === id)
+    : idx.tasks.find(t => t.status === "active")
+  if (!entry) { console.error(`Task not found: ${id ?? "(active)"}`); Deno.exit(1) }
+
+  const task = await loadTask(root, entry.slug)
+  if (!task) { console.error("task.md not found"); Deno.exit(1) }
+
+  const paths = taskPaths(root, task.slug)
+
+  if (write) {
+    // Read JSON array from stdin: [{id, text}]
+    const decoder = new TextDecoder()
+    const chunks: Uint8Array[] = []
+    for await (const chunk of Deno.stdin.readable) chunks.push(chunk)
+    const raw = decoder.decode(new Uint8Array(chunks.flatMap(c => [...c])))
+    let replies: Array<{ id: string; text: string }> = []
+    try { replies = JSON.parse(raw.trim()) } catch { console.error("Invalid JSON on stdin"); Deno.exit(1) }
+
+    const commentsRaw = await readFile(paths.commentsJson)
+    let comments = (commentsRaw ? parseComments(commentsRaw) : null) ?? emptyComments(task.id)
+    const ts = new Date().toLocaleString("sv").slice(0, 16)
+
+    for (const { id: tid, text } of replies) {
+      comments = replyToThread(comments, tid, { role: "claude", ts, text })
+      comments = setThreadStatus(comments, tid, "resolved")
+    }
+    await writeFile(paths.commentsJson, serialiseComments(comments))
+    console.log(`✓ Wrote ${replies.length} Claude reply(ies) to ${paths.commentsJson}`)
+    // Re-export HTML
+    await cmdExport(task.id)
+    return
+  }
+
+  // Print review prompt
+  const commentsRaw = await readFile(paths.commentsJson)
+  if (!commentsRaw) { console.log("No comments.json — nothing to review"); return }
+  const comments = parseComments(commentsRaw) ?? emptyComments(task.id)
+  const open = comments.threads.filter(t => t.status === "open" || t.status === "orphaned")
+  if (!open.length) { console.log("No open threads."); return }
+
+  console.log(`# Review: ${task.id} — ${task.title}\n`)
+  console.log(`${open.length} thread(s) need a response.\n`)
+  for (const t of open) {
+    console.log(`---\nThread ${t.id} [${t.status}] (section: ${t.anchor.section})`)
+    console.log(`Anchor: "${t.anchor.quote}"`)
+    for (const m of t.messages) console.log(`  [${m.role}] ${m.ts}: ${m.text}`)
+  }
+  console.log("\n---")
+  console.log("To reply, pipe Claude output as JSON:")
+  console.log(`  tm review ${task.id} --write << 'EOF'\n  [{\"id\":\"<thread-id>\",\"text\":\"your reply\"}]\nEOF`)
+}
+
+async function cmdStep(args: string[]): Promise<void> {
+  // usage: tm step [<task-id>] <step-n>
+  //        tm step [<task-id>] <step-n> --from-stdin   (write JSON detail)
+  const fromStdin = args.includes("--from-stdin")
+  const cleanArgs = args.filter(a => a !== "--from-stdin")
+
+  // resolve task + step number
+  let root = findProjectRoot()
+  let task: Task | null = null
+  let stepN: number
+
+  if (cleanArgs.length >= 2) {
+    // tm step TM-001 2
+    const idx = await loadIndex(root)
+    const entry = idx.tasks.find(t => t.id === cleanArgs[0] || t.slug === cleanArgs[0])
+    if (!entry) { console.error(`Task not found: ${cleanArgs[0]}`); Deno.exit(1) }
+    root = entry.projectRoot || root
+    task = await loadTask(root, entry.slug)
+    stepN = parseInt(cleanArgs[1])
+  } else {
+    // tm step 2  — active task
+    const result = await resolveActiveTask(root)
+    if (!result) { console.error("No active task"); Deno.exit(1) }
+    task = result.task
+    root = result.root
+    stepN = parseInt(cleanArgs[0])
+  }
+
+  if (!task || isNaN(stepN)) { console.error("Usage: tm step [<id>] <n> [--from-stdin]"); Deno.exit(1) }
+  const step = task.steps.find(s => s.n === stepN)
+  if (!step) { console.error(`Step ${stepN} not found`); Deno.exit(1) }
+
+  const paths = taskPaths(root, task.slug)
+  const detailPath = paths.stepDetailMd(stepN)
+
+  if (fromStdin) {
+    // read JSON { body?, acceptance?, refs? } and write/merge step file
+    const raw = new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
+    let patch: Partial<Omit<StepDetail, "step" | "task" | "title">>
+    try { patch = JSON.parse(raw) } catch {
+      console.error("--from-stdin: expected JSON { body?, acceptance?, refs? }")
+      Deno.exit(1)
+    }
+    const existing = await readFile(detailPath)
+    const base = existing ? parseStepDetail(existing, task.id) : null
+    const detail: StepDetail = {
+      step: stepN,
+      task: task.id,
+      title: step.title,
+      body: patch.body ?? base?.body,
+      acceptance: patch.acceptance ?? base?.acceptance ?? [],
+      refs: patch.refs ?? base?.refs ?? [],
+    }
+    await writeFile(detailPath, serialiseStepDetail(detail))
+    console.log(`✓ step-${stepN}.md written`)
+    return
+  }
+
+  // show step detail
+  const detailRaw = await readFile(detailPath)
+  const detail = detailRaw ? parseStepDetail(detailRaw, task.id) : null
+  const mark = step.status === "done" ? "✓" : step.status === "active" ? "▶" : "○"
+  console.log(`\n${task.id} · step ${stepN}/${task.steps.length}`)
+  console.log(`${mark} ${step.title}`)
+  if (detail?.body)            console.log(`\n${detail.body}`)
+  if (detail?.acceptance.length) {
+    console.log("\nAcceptance:")
+    for (const a of detail.acceptance) console.log(`  · ${a}`)
+  }
+  if (detail?.refs.length) {
+    console.log("\nRefs:")
+    for (const r of detail.refs) console.log(`  → ${r}`)
+  }
+  if (!detail) console.log("\n(no detail — write with: tm step [id] N --from-stdin)")
+}
+
+async function cmdSwitch(id: string): Promise<void> {
+  if (!id) { console.error("Usage: tm switch <task-id>"); Deno.exit(1) }
+  const root = findProjectRoot()
+  const idx = await loadIndex(root)
+  const entry = idx.tasks.find(t => t.id === id || t.slug === id)
+  if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+
+  // Pause the current active task
+  const current = await resolveActiveTask(root)
+  if (current && current.task.id !== id) {
+    const paused = { ...current.task, status: "paused" as const }
+    await saveTask(root, paused)
+  }
+
+  // Activate the target task
+  const task = await loadTask(root, entry.slug)
+  if (!task) { console.error("task.md not found"); Deno.exit(1) }
+  const activated = { ...task, status: "active" as const }
+  await saveTask(root, activated)
+  console.log(`Switched to ${id}: ${task.title}`)
+  console.log(`Step ${task.activeStep}/${task.steps.length} active`)
+}
+
+// ── .current helpers ──────────────────────────────────────────────────────────
+
+async function readCurrent(root: string): Promise<string | null> {
+  const raw = await readFile(currentFilePath(root))
+  return raw?.trim() || null
+}
+
+async function writeCurrent(root: string, taskId: string): Promise<void> {
+  await writeFile(currentFilePath(root), taskId + "\n")
+}
+
+async function readGlobalCurrent(): Promise<string | null> {
+  const raw = await readFile(globalCurrentPath(HOME))
+  return raw?.trim() || null
+}
+
+async function writeGlobalCurrent(taskId: string): Promise<void> {
+  await writeFile(globalCurrentPath(HOME), taskId + "\n")
+}
+
+// Resolve active task: .current → index active → null
+async function resolveActiveTask(root: string): Promise<{ task: Task; root: string } | null> {
+  const localId = await readCurrent(root)
+  if (localId) {
+    const idx = await loadIndex(root)
+    const entry = idx.tasks.find(t => t.id === localId || t.slug === localId)
+    if (entry) {
+      const taskRoot = entry.projectRoot || root
+      const task = await loadTask(taskRoot, entry.slug)
+      if (task) return { task, root: taskRoot }
+    }
+  }
+  const globalId = await readGlobalCurrent()
+  if (globalId) {
+    const globalIdx = await loadIndex(`${HOME}/.claude`)
+    const entry = globalIdx.tasks.find(t => t.id === globalId)
+    if (entry?.projectRoot) {
+      const task = await loadTask(entry.projectRoot, entry.slug)
+      if (task) return { task, root: entry.projectRoot }
+    }
+  }
+  return activeTask(root)
+}
+
+async function findEntryAcrossProjects(id: string): Promise<{ entry: IndexEntry; root: string } | null> {
+  // 1. current project root (cwd walk-up)
+  const cwdRoot = findProjectRoot()
+  const cwdIdx = await loadIndex(cwdRoot)
+  const cwdEntry = cwdIdx.tasks.find(t => t.id === id || t.slug === id)
+  if (cwdEntry) return { entry: cwdEntry, root: cwdRoot }
+
+  // 2. ~/projects/* — same scan as the plugin uses
+  try {
+    for (const entry of Deno.readDirSync(`${HOME}/projects`)) {
+      if (!entry.isDirectory) continue
+      const projRoot = `${HOME}/projects/${entry.name}`
+      const idx = await loadIndex(projRoot)
+      const found = idx.tasks.find(t => t.id === id || t.slug === id)
+      if (found) return { entry: found, root: projRoot }
+    }
+  } catch { /* ~/projects not listable */ }
+
+  // 3. global ~/.claude index
+  const globalIdx = await loadIndex(`${HOME}/.claude`)
+  const globalEntry = globalIdx.tasks.find(t => t.id === id || t.slug === id)
+  if (globalEntry) {
+    const entryRoot = globalEntry.projectRoot?.startsWith("~/")
+      ? `${HOME}${globalEntry.projectRoot.slice(1)}`
+      : globalEntry.projectRoot ?? HOME
+    return { entry: globalEntry, root: entryRoot }
+  }
+
+  return null
+}
+
+async function cmdNote(note: string): Promise<void> {
+  if (!note) { console.error("Usage: tm note \"your note\""); Deno.exit(1) }
+  const root = findProjectRoot()
+  const result = await resolveActiveTask(root)
+  if (!result) { console.error("No active task"); Deno.exit(1) }
+  const { task } = result
+
+  const paths = taskPaths(root, task.slug)
+  const stepN = task.activeStep
+  const path  = paths.stepDetailMd(stepN)
+  const existing = await readFile(path) ?? ""
+  const ts = new Date().toISOString().replace("T", " ").slice(0, 16)
+  const separator = existing.includes("## Notes") ? "" : "\n\n## Notes"
+  await writeFile(path, existing.trimEnd() + `${separator}\n- ${ts}: ${note}\n`)
+  console.log(`✓ Note added to step ${stepN}`)
+}
+
+async function cmdAttach(id: string): Promise<void> {
+  if (!id) { console.error("Usage: tm attach <task-id>"); Deno.exit(1) }
+
+  const result = await findEntryAcrossProjects(id)
+  if (!result) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+  const { entry, root } = result
+
+  await writeCurrent(root, entry.id)
+  await writeGlobalCurrent(entry.id)
+  console.log(`Attached to ${entry.id}: ${entry.title}`)
+  console.log(`Step ${entry.activeStep}/${entry.totalSteps} active`)
+}
+
+async function cmdWorktree(id: string): Promise<void> {
+  if (!id) { console.error("Usage: tm worktree <task-id>"); Deno.exit(1) }
+  const root = findProjectRoot()
+  const idx  = await loadIndex(root)
+  const entry = idx.tasks.find(t => t.id === id || t.slug === id)
+  if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+
+  const branch    = `task/${entry.id.toLowerCase()}`
+  const worktree  = `${root}/../${root.split("/").pop()}-${entry.id.toLowerCase()}`
+
+  console.log(`→ Creating worktree at ${worktree} on branch ${branch}`)
+
+  // create branch if it doesn't exist
+  const gitBranch = new Deno.Command("git", {
+    args: ["-C", root, "branch", "--list", branch],
+    stdout: "piped",
+  })
+  const { stdout } = await gitBranch.output()
+  const branchExists = new TextDecoder().decode(stdout).trim().length > 0
+
+  const worktreeArgs = branchExists
+    ? ["-C", root, "worktree", "add", worktree, branch]
+    : ["-C", root, "worktree", "add", "-b", branch, worktree]
+
+  const addWorktree = new Deno.Command("git", { args: worktreeArgs, stdout: "piped", stderr: "piped" })
+  const result = await addWorktree.output()
+  if (!result.success) {
+    console.error(`git worktree add failed: ${new TextDecoder().decode(result.stderr).trim()}`)
+    Deno.exit(1)
+  }
+
+  // write .current in the new worktree
+  await writeCurrent(worktree, entry.id)
+  await writeGlobalCurrent(entry.id)
+
+  // update index entry with worktree path
+  const updated = { ...idx, tasks: idx.tasks.map(t =>
+    t.id === entry!.id ? { ...t, worktreePath: worktree } : t
+  )}
+  await saveIndex(root, updated)
+
+  console.log(`✓ Worktree created: ${worktree}`)
+  console.log(`  Branch: ${branch}`)
+  console.log(`  cd ${worktree}`)
+  console.log(`  claude  # task ${entry.id} auto-attaches`)
+}
+
+async function cmdContext(note: string): Promise<void> {
+  if (!note) { console.error("Usage: tm context \"your note\""); Deno.exit(1) }
+  const root = findProjectRoot()
+  const result = await resolveActiveTask(root)
+  if (!result) { console.error("No active task"); Deno.exit(1) }
+  const { task } = result
+
+  const paths = taskPaths(root, task.slug)
+  const file = `${paths.contextDir}/${new Date().toISOString().slice(0, 10)}.md`
+  const existing = await readFile(file) ?? ""
+  await writeFile(file, existing + `\n- ${note}\n`)
+  console.log(`Note added to ${task.slug}/context/`)
+}
+
+// ── Completion scripts ────────────────────────────────────────────────────────
+
+function cmdCompletion(shell: string): void {
+  if (shell === "zsh") {
+    console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
+_tm() {
+  local -a cmds ids
+  cmds=(list new status done show switch attach worktree context completion)
+  ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
+  local state
+  _arguments \\
+    '1: :->cmd' \\
+    '2: :->arg' && return 0
+  case \$state in
+    cmd) _describe 'command' cmds ;;
+    arg)
+      case \$words[2] in
+        show|switch|attach|worktree) _describe 'task id' ids ;;
+      esac
+    ;;
+  esac
+}
+compdef _tm tm`)
+  } else if (shell === "bash") {
+    console.log(`# Add to ~/.bashrc:  eval "$(tm completion bash)"
+_tm_complete() {
+  local cur="\${COMP_WORDS[COMP_CWORD]}"
+  local prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  local cmds="list new status done show switch attach worktree context completion"
+  case "\$prev" in
+    show|switch|attach|worktree)
+      local ids
+      ids=\$(tm list --json 2>/dev/null | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//')
+      COMPREPLY=( \$(compgen -W "\$ids" -- "\$cur") )
+      return ;;
+  esac
+  COMPREPLY=( \$(compgen -W "\$cmds" -- "\$cur") )
+}
+complete -F _tm_complete tm`)
+  } else if (shell === "fish") {
+    console.log(`# Add to ~/.config/fish/completions/tm.fish (or pipe there):
+# tm completion fish > ~/.config/fish/completions/tm.fish
+function __tm_ids
+  tm list --json 2>/dev/null | string match -r '"id":"([^"]*)"' | string replace -r '"id":"(.*)"' '$1'
+end
+set -l cmds list new status done show switch attach worktree context completion
+complete -c tm -f -n "__fish_use_subcommand" -a "\$cmds"
+for sub in show switch attach worktree
+  complete -c tm -f -n "__fish_seen_subcommand_from \$sub" -a "(__tm_ids)"
+end`)
+  } else {
+    console.error(`Unknown shell: ${shell}`)
+    console.error("Usage: tm completion zsh|bash|fish")
+    Deno.exit(1)
+  }
+}
+
+// ── tm serve ──────────────────────────────────────────────────────────────────
+
+const TM_PORT = 7373
+
+function dashboardHtml(tasks: Array<IndexEntry & { source: string }>, tmToken = ""): string {
+  const statusColor: Record<string, string> = {
+    active: "#7c8cf8", paused: "#fbbf24", done: "#4ade80", pending: "#6b7694",
+  }
+  const statusIcon: Record<string, string> = {
+    active: "▶", paused: "⏸", done: "✓", pending: "○",
+  }
+
+  const cards = tasks.map(t => {
+    const pct = t.totalSteps ? Math.round((t.activeStep / t.totalSteps) * 100) : 0
+    const col = statusColor[t.status] ?? "#6b7694"
+    const icon = statusIcon[t.status] ?? "○"
+    return `
+<div class="card" data-id="${t.id}">
+  <div class="card-header">
+    <span class="task-id">${t.id}</span>
+    <div class="status-pill" style="color:${col};border-color:${col}40;background:${col}18"
+         onclick="cycleStatus('${t.id}',this)" title="Click to change status">
+      <span class="status-icon">${icon}</span>
+      <span class="status-label">${t.status}</span>
+    </div>
+  </div>
+  <div class="card-title">${t.title.replace(/</g,"&lt;")}</div>
+  <div class="card-meta">
+    <span>${t.source === "project" ? "📁" : "🌐"} ${t.source}</span>
+    <span>step ${t.activeStep}/${t.totalSteps}</span>
+  </div>
+  <div class="progress-wrap">
+    <div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${col}"></div></div>
+    <span class="progress-pct">${pct}%</span>
+  </div>
+  <div class="card-actions">
+    <a class="btn-link" href="/review/${t.id}">Review →</a>
+    <button class="btn-sm" onclick="openStep('${t.id}')">Steps</button>
+  </div>
+</div>`
+  }).join("\n")
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tm — dashboard</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0d0f17;--surface:#161923;--surface2:#1e2232;--border:#252a3a;--text:#dde3f0;--muted:#6b7694;--accent:#7c8cf8;--green:#4ade80;--amber:#fbbf24}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:14px/1.6 'Inter',system-ui,sans-serif;min-height:100vh}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.18);border-radius:3px}
+::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.32)}
+*{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.18) transparent}
+.topbar{display:flex;align-items:center;gap:1rem;padding:.8rem 1.5rem;background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10}
+.topbar-title{font-size:1rem;font-weight:700;color:var(--text);letter-spacing:-.01em}
+.topbar-title span{color:var(--accent)}
+.topbar-sep{flex:1}
+.btn{border:1px solid var(--border);background:transparent;color:var(--muted);border-radius:7px;padding:.38rem .9rem;font-size:.82rem;font-weight:600;cursor:pointer;transition:all .15s}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.btn.primary:hover{background:#9aaaf9;border-color:#9aaaf9}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:1rem;padding:1.5rem}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:1.1rem 1.2rem;display:flex;flex-direction:column;gap:.6rem;transition:border-color .15s}
+.card:hover{border-color:rgba(124,140,248,.35)}
+.card-header{display:flex;align-items:center;gap:.6rem}
+.task-id{font-size:.72rem;font-weight:700;font-family:monospace;color:var(--muted);letter-spacing:.04em}
+.status-pill{display:inline-flex;align-items:center;gap:.35rem;border:1px solid;border-radius:20px;padding:.15rem .55rem;font-size:.72rem;font-weight:600;cursor:pointer;transition:opacity .15s;user-select:none;margin-left:auto}
+.status-pill:hover{opacity:.75}
+.card-title{font-size:.92rem;font-weight:600;line-height:1.35;color:var(--text)}
+.card-meta{display:flex;gap:1rem;font-size:.72rem;color:var(--muted)}
+.progress-wrap{display:flex;align-items:center;gap:.5rem}
+.progress-track{flex:1;height:4px;background:var(--border);border-radius:2px;overflow:hidden}
+.progress-fill{height:100%;border-radius:2px;transition:width .3s}
+.progress-pct{font-size:.7rem;color:var(--muted);min-width:2.5rem;text-align:right}
+.card-actions{display:flex;gap:.5rem;margin-top:.2rem}
+.btn-link{color:var(--accent);font-size:.8rem;font-weight:600;text-decoration:none;padding:.3rem .6rem;border-radius:6px;border:1px solid transparent;transition:all .15s}
+.btn-link:hover{border-color:var(--accent);background:rgba(124,140,248,.1)}
+.btn-sm{background:transparent;border:1px solid var(--border);color:var(--muted);border-radius:6px;padding:.28rem .6rem;font-size:.78rem;font-weight:500;cursor:pointer;transition:all .15s}
+.btn-sm:hover{border-color:var(--accent);color:var(--accent)}
+.empty{padding:4rem;text-align:center;color:var(--muted);font-size:.9rem}
+/* modal */
+.overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:100;align-items:center;justify-content:center}
+.overlay.open{display:flex}
+.modal{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:1.5rem;width:min(520px,95vw);max-height:90vh;overflow-y:auto;display:flex;flex-direction:column;gap:1rem}
+.modal h2{font-size:1rem;font-weight:700}
+.field{display:flex;flex-direction:column;gap:.35rem}
+.field label{font-size:.78rem;font-weight:600;color:var(--muted)}
+.field input,.field textarea{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:.5rem .75rem;color:var(--text);font:14px/1.5 'Inter',sans-serif;outline:none;transition:border-color .15s}
+.field input:focus,.field textarea:focus{border-color:var(--accent)}
+.field textarea{resize:vertical;min-height:70px}
+.steps-list{display:flex;flex-direction:column;gap:.4rem}
+.step-row{display:flex;gap:.4rem;align-items:center}
+.step-row input{flex:1}
+.step-row button{background:transparent;border:1px solid var(--border);border-radius:6px;color:var(--muted);padding:.3rem .55rem;font-size:.78rem;cursor:pointer}
+.step-row button:hover{border-color:#ef4444;color:#ef4444}
+.modal-actions{display:flex;gap:.5rem;justify-content:flex-end;margin-top:.5rem}
+/* toast */
+.toast{position:fixed;bottom:1.5rem;right:1.5rem;z-index:999;padding:.55rem 1.1rem;border-radius:8px;font-size:.82rem;font-weight:600;animation:fadeUp .15s ease;pointer-events:none}
+.toast.success{background:rgba(74,222,128,.15);color:var(--green);border:1px solid var(--green)}
+.toast.error{background:rgba(239,68,68,.15);color:#ef4444;border:1px solid #ef4444}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="topbar-title">tm <span>dashboard</span></div>
+  <div class="topbar-sep"></div>
+  <button class="btn primary" onclick="document.getElementById('new-modal').classList.add('open')">+ New task</button>
+</div>
+
+<div class="grid" id="grid">
+${cards || '<div class="empty">No tasks yet — create one with the button above.</div>'}
+</div>
+
+<!-- New task modal -->
+<div class="overlay" id="new-modal">
+<div class="modal">
+  <h2>New task</h2>
+  <div class="field">
+    <label>Title *</label>
+    <input id="nt-title" placeholder="e.g. Add OAuth login" autofocus>
+  </div>
+  <div class="field">
+    <label>Description</label>
+    <textarea id="nt-body" placeholder="What needs to be done and why…" rows="3"></textarea>
+  </div>
+  <div class="field">
+    <label>Steps *</label>
+    <div class="steps-list" id="steps-list">
+      <div class="step-row">
+        <input placeholder="Step 1 title" class="step-input">
+        <button onclick="removeStep(this)">✕</button>
+      </div>
+    </div>
+    <button class="btn-sm" style="margin-top:.4rem;align-self:flex-start" onclick="addStep()">+ Add step</button>
+  </div>
+  <div class="modal-actions">
+    <button class="btn" onclick="document.getElementById('new-modal').classList.remove('open')">Cancel</button>
+    <button class="btn primary" onclick="submitNew()">Create task</button>
+  </div>
+</div>
+</div>
+
+<script>
+const TM_TOKEN = '${tmToken}'
+const authHeaders = h => ({...h, 'X-TM-Token': TM_TOKEN})
+const STATUS_CYCLE = ['active','paused','done','pending']
+const STATUS_ICON  = {active:'▶',paused:'⏸',done:'✓',pending:'○'}
+const STATUS_COLOR = {active:'#7c8cf8',paused:'#fbbf24',done:'#4ade80',pending:'#6b7694'}
+
+async function cycleStatus(id, el) {
+  const cur = el.querySelector('.status-label').textContent.trim()
+  const next = STATUS_CYCLE[(STATUS_CYCLE.indexOf(cur)+1) % STATUS_CYCLE.length]
+  try {
+    const r = await fetch('/status?task='+encodeURIComponent(id), {
+      method:'PATCH', headers: authHeaders({'Content-Type':'application/json'}),
+      body: JSON.stringify({status:next})
+    })
+    if (!r.ok) throw new Error(await r.text())
+    const col = STATUS_COLOR[next]
+    el.style.color = col
+    el.style.borderColor = col+'40'
+    el.style.background = col+'18'
+    el.querySelector('.status-icon').textContent = STATUS_ICON[next]
+    el.querySelector('.status-label').textContent = next
+    toast('Status → '+next, 'success')
+  } catch(e) { toast(e.message, 'error') }
+}
+
+function addStep() {
+  const list = document.getElementById('steps-list')
+  const n = list.children.length + 1
+  const row = document.createElement('div')
+  row.className = 'step-row'
+  row.innerHTML = '<input placeholder="Step '+n+' title" class="step-input"><button onclick="removeStep(this)">✕</button>'
+  list.appendChild(row)
+  row.querySelector('input').focus()
+}
+function removeStep(btn) {
+  const list = document.getElementById('steps-list')
+  if (list.children.length <= 1) return
+  btn.closest('.step-row').remove()
+}
+
+async function submitNew() {
+  const title = document.getElementById('nt-title').value.trim()
+  const body  = document.getElementById('nt-body').value.trim()
+  const steps = [...document.querySelectorAll('.step-input')].map(i=>i.value.trim()).filter(Boolean)
+  if (!title) { toast('Title required', 'error'); return }
+  if (!steps.length) { toast('At least one step required', 'error'); return }
+  try {
+    const r = await fetch('/new', {
+      method:'POST', headers: authHeaders({'Content-Type':'application/json'}),
+      body: JSON.stringify({title, body: body||undefined, steps})
+    })
+    if (!r.ok) throw new Error(await r.text())
+    const data = await r.json()
+    toast('Created '+data.id, 'success')
+    document.getElementById('new-modal').classList.remove('open')
+    setTimeout(()=>location.reload(), 800)
+  } catch(e) { toast(e.message, 'error') }
+}
+
+function openStep(id) {
+  window.location.href = '/review/'+id
+}
+
+function toast(msg, type='success') {
+  const el = document.createElement('div')
+  el.className = 'toast '+type
+  el.textContent = msg
+  document.body.appendChild(el)
+  setTimeout(()=>el.remove(), 2500)
+}
+
+document.getElementById('new-modal').addEventListener('click', e => {
+  if (e.target === e.currentTarget) e.currentTarget.classList.remove('open')
+})
+document.addEventListener('keydown', e => {
+  if (e.key==='Escape') document.querySelectorAll('.overlay.open').forEach(el=>el.classList.remove('open'))
+  if ((e.metaKey||e.ctrlKey) && e.key==='Enter') submitNew()
+})
+</script>
+</body>
+</html>`
+}
+
+const TM_PID_FILE      = `${Deno.env.get("HOME") ?? "/tmp"}/.local/share/tm/serve.pid`
+const TM_KEYCHAIN_SVC  = "tm-serve"
+const TM_KEYCHAIN_ACCT = "token"
+
+async function keychainGet(): Promise<string | null> {
+  try {
+    const p = new Deno.Command("security", {
+      args: ["find-generic-password", "-s", TM_KEYCHAIN_SVC, "-a", TM_KEYCHAIN_ACCT, "-w"],
+      stdout: "piped", stderr: "null",
+    })
+    const { success, stdout } = await p.output()
+    if (!success) return null
+    return new TextDecoder().decode(stdout).trim() || null
+  } catch { return null }
+}
+
+async function keychainSet(token: string): Promise<void> {
+  // delete first (add fails if entry exists)
+  const del = new Deno.Command("security", {
+    args: ["delete-generic-password", "-s", TM_KEYCHAIN_SVC, "-a", TM_KEYCHAIN_ACCT],
+    stdout: "null", stderr: "null",
+  })
+  await del.output().catch(() => {})
+  const add = new Deno.Command("security", {
+    args: ["add-generic-password", "-s", TM_KEYCHAIN_SVC, "-a", TM_KEYCHAIN_ACCT, "-w", token],
+    stdout: "null", stderr: "piped",
+  })
+  const { success, stderr } = await add.output()
+  if (!success) {
+    console.error("Keychain write failed:", new TextDecoder().decode(stderr))
+    throw new Error("Could not store token in Keychain")
+  }
+}
+
+async function readOrCreateToken(): Promise<string> {
+  const existing = await keychainGet()
+  if (existing && existing.length >= 32) return existing
+  const token = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "")
+  await keychainSet(token)
+  return token
+}
+
+/** CLI helper: print the token so scripts/the plugin can read it */
+async function cmdToken(): Promise<void> {
+  const t = await keychainGet()
+  if (!t) { console.error("No token found — run `tm serve` first"); Deno.exit(1) }
+  console.log(t)
+}
+
+// Routes that don't need auth (the dashboard HTML itself carries the token in JS)
+const PUBLIC_PATHS = new Set(["/", "/ping"])
+
+function checkAuth(req: Request, token: string): boolean {
+  // Authorization: Bearer <token>
+  const auth = req.headers.get("Authorization") ?? ""
+  if (auth === `Bearer ${token}`) return true
+  // X-TM-Token: <token>  (easier to set from fetch())
+  if ((req.headers.get("X-TM-Token") ?? "") === token) return true
+  // ?token=<token> in URL (for EventSource / SSE if we add it later)
+  const urlToken = new URL(req.url).searchParams.get("token")
+  if (urlToken === token) return true
+  return false
+}
+
+async function killExistingServer(): Promise<void> {
+  // Try PID file first
+  try {
+    const pid = parseInt((await Deno.readTextFile(TM_PID_FILE)).trim())
+    if (pid && !isNaN(pid)) {
+      try {
+        Deno.kill(pid, "SIGTERM")
+        console.log(`  Stopped previous server (pid ${pid})`)
+        await new Promise(r => setTimeout(r, 300))
+      } catch { /* already dead */ }
+    }
+    await Deno.remove(TM_PID_FILE).catch(() => {})
+  } catch { /* no pid file */ }
+
+  // Also try hitting /quit if still alive (use existing token if available)
+  try {
+    const t = await keychainGet()
+    const headers: Record<string, string> = t ? { "X-TM-Token": t } : {}
+    await fetch(`http://localhost:${TM_PORT}/quit`, { method: "POST", headers, signal: AbortSignal.timeout(600) })
+    await new Promise(r => setTimeout(r, 300))
+  } catch { /* not running or already stopped */ }
+}
+
+async function writePid(): Promise<void> {
+  await Deno.mkdir(TM_PID_FILE.replace(/\/[^/]+$/, ""), { recursive: true })
+  await Deno.writeTextFile(TM_PID_FILE, String(Deno.pid))
+}
+
+async function cmdServe(): Promise<void> {
+  const root = findProjectRoot()
+
+  await killExistingServer()
+  await writePid()
+
+  const token = await readOrCreateToken()
+
+  console.log(`tm serve  →  http://localhost:${TM_PORT}`)
+  console.log(`Project root: ${root}`)
+  console.log(`PID: ${Deno.pid}`)
+  console.log(`Token: ${token.slice(0, 8)}…  (Keychain: ${TM_KEYCHAIN_SVC})`)
+
+  // Clean up pid file on exit
+  const cleanup = () => { try { Deno.removeSync(TM_PID_FILE) } catch { /* ignore */ } }
+  Deno.addSignalListener("SIGINT",  () => { cleanup(); Deno.exit(0) })
+  Deno.addSignalListener("SIGTERM", () => { cleanup(); Deno.exit(0) })
+
+  // Track file mtimes for /version polling
+  const mtimes: Map<string, number> = new Map()
+
+  async function getTaskMtime(slug: string, projRoot: string): Promise<number> {
+    const paths = taskPaths(projRoot, slug)
+    try {
+      const stat = await Deno.stat(paths.taskMd)
+      return stat.mtime?.getTime() ?? Date.now()
+    } catch { return 0 }
+  }
+
+  async function findTaskEntry(id: string): Promise<{ entry: IndexEntry; root: string } | null> {
+    return findEntryAcrossProjects(id)
+  }
+
+  async function handler(req: Request): Promise<Response> {
+    const url = new URL(req.url)
+    const path = url.pathname
+    const cors = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET,PATCH,POST,OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type,Authorization,X-TM-Token",
+    }
+
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors })
+
+    // POST /quit — always requires auth so random processes can't kill us
+    if (path === "/quit" && req.method === "POST") {
+      if (!checkAuth(req, token)) return new Response("Unauthorized", { status: 401, headers: cors })
+      setTimeout(() => { cleanup(); Deno.exit(0) }, 50)
+      return Response.json({ ok: true }, { headers: cors })
+    }
+
+    // GET /ping — public (lets review page detect connected mode without a token)
+    if (path === "/ping" && req.method === "GET") {
+      return Response.json({ ok: true, pid: Deno.pid }, { headers: cors })
+    }
+
+    // All other routes require auth
+    if (!PUBLIC_PATHS.has(path) && !checkAuth(req, token)) {
+      return new Response("Unauthorized — pass X-TM-Token header or ?token= query param", { status: 401, headers: cors })
+    }
+
+    // GET / — dashboard (public but we pass token so the page JS can call authed routes)
+    if ((path === "/" || path === "") && req.method === "GET") {
+      const all = await allTasks()
+      const html = dashboardHtml(all, token)
+      return new Response(html, { headers: { ...cors, "Content-Type": "text/html" } })
+    }
+
+    // GET /tasks — JSON list
+    if (path === "/tasks" && req.method === "GET") {
+      const all = await allTasks()
+      return Response.json(all, { headers: cors })
+    }
+
+    // GET /version?task=ID
+    if (path === "/version" && req.method === "GET") {
+      const id = url.searchParams.get("task")
+      if (!id) return new Response("missing task", { status: 400, headers: cors })
+      const found = await findTaskEntry(id)
+      if (!found) return new Response("not found", { status: 404, headers: cors })
+      const mtime = await getTaskMtime(found.entry.slug, found.root)
+      return Response.json({ version: mtime }, { headers: cors })
+    }
+
+    // PATCH /save?task=ID  body=markdown
+    if (path === "/save" && req.method === "PATCH") {
+      const id = url.searchParams.get("task")
+      if (!id) return new Response("missing task", { status: 400, headers: cors })
+      const found = await findTaskEntry(id)
+      if (!found) return new Response("not found", { status: 404, headers: cors })
+      const md = await req.text()
+      const paths = taskPaths(found.root, found.entry.slug)
+      await Deno.writeTextFile(paths.taskMd, md)
+      mtimes.set(id, Date.now())
+      return Response.json({ ok: true }, { headers: cors })
+    }
+
+    // PATCH /status?task=ID  body={status}
+    if (path === "/status" && req.method === "PATCH") {
+      const id = url.searchParams.get("task")
+      if (!id) return new Response("missing task", { status: 400, headers: cors })
+      const found = await findTaskEntry(id)
+      if (!found) return new Response("not found", { status: 404, headers: cors })
+      const { status } = await req.json() as { status: string }
+      const validStatuses = ["active", "paused", "done", "pending"]
+      if (!validStatuses.includes(status)) return new Response("invalid status", { status: 400, headers: cors })
+      const task = await loadTask(found.root, found.entry.slug)
+      if (!task) return new Response("task.md not found", { status: 404, headers: cors })
+      await saveTask(found.root, { ...task, status: status as Task["status"] })
+      return Response.json({ ok: true, status }, { headers: cors })
+    }
+
+    // POST /new  body={title,body?,steps[]}
+    if (path === "/new" && req.method === "POST") {
+      const input = await req.json() as { title: string; body?: string; steps: string[] }
+      if (!input.title || !input.steps?.length) {
+        return new Response("title and steps required", { status: 400, headers: cors })
+      }
+      const idx = await loadIndex(root)
+      const id = nextTaskId(idx)
+      const slug = makeSlug(id, input.title)
+      const steps: Step[] = input.steps.map((s, i) => ({
+        n: i + 1, title: s, status: (i === 0 ? "active" : "pending") as Step["status"],
+      }))
+      const task: Task = {
+        id, slug, title: input.title, status: "active",
+        project: idx.project, projectRoot: root,
+        created: new Date().toISOString().slice(0, 10),
+        activeStep: 1, steps,
+        notes: input.body ?? "",
+      }
+      await saveTask(root, task)
+      return Response.json({ id, slug }, { headers: cors })
+    }
+
+    // GET /review/:id — dumb HTML + injected rich script
+    if (path.startsWith("/review/") && req.method === "GET") {
+      const id = path.slice("/review/".length)
+      const found = await findTaskEntry(id)
+      if (!found) return new Response("not found", { status: 404, headers: cors })
+      try {
+        const { html, threads, taskId } = await buildTaskHtml(found.root, found.entry.slug)
+        const rich = richScript(threads, taskId, `http://localhost:${TM_PORT}`, token)
+        const page = html.replace("</body>", `${rich}\n</body>`)
+        return new Response(page, { headers: { ...cors, "Content-Type": "text/html" } })
+      } catch (e) {
+        return new Response(`Error: ${e}`, { status: 500, headers: cors })
+      }
+    }
+
+    // GET /export/:id — dumb HTML as download attachment
+    if (path.startsWith("/export/") && req.method === "GET") {
+      const id = path.slice("/export/".length)
+      const found = await findTaskEntry(id)
+      if (!found) return new Response("not found", { status: 404, headers: cors })
+      try {
+        const { html, taskId } = await buildTaskHtml(found.root, found.entry.slug)
+        const pdf = url.searchParams.get("pdf") === "1"
+
+        if (pdf) {
+          // wkhtmltopdf: pipe HTML via stdin, get PDF on stdout
+          const tmp = await Deno.makeTempFile({ suffix: ".html" })
+          await Deno.writeTextFile(tmp, html)
+          const p = new Deno.Command("wkhtmltopdf", {
+            args: ["--quiet", "--print-media-type", tmp, "-"],
+            stdout: "piped", stderr: "null",
+          })
+          const { success, stdout } = await p.output()
+          await Deno.remove(tmp).catch(() => {})
+          if (!success) return new Response("wkhtmltopdf failed — is it installed?", { status: 500, headers: cors })
+          return new Response(stdout, {
+            headers: {
+              ...cors,
+              "Content-Type": "application/pdf",
+              "Content-Disposition": `attachment; filename="${taskId}.pdf"`,
+            },
+          })
+        }
+
+        return new Response(html, {
+          headers: {
+            ...cors,
+            "Content-Type": "text/html",
+            "Content-Disposition": `attachment; filename="${taskId}.html"`,
+          },
+        })
+      } catch (e) {
+        return new Response(`Error: ${e}`, { status: 500, headers: cors })
+      }
+    }
+
+    return new Response("not found", { status: 404, headers: cors })
+  }
+
+  Deno.serve({ port: TM_PORT, hostname: "localhost" }, handler)
+}
+
+// ── Session tracking helper ───────────────────────────────────────────────────
+
+async function recordSession(root: string, slug: string, taskId: string, steps: number[], note: string): Promise<void> {
+  if (!SESSION_ID) return
+  const paths  = taskPaths(root, slug)
+  const logPath = sessionLogPath(paths.dir)
+  const raw    = await readFile(logPath)
+  const log    = raw ? parseSessionLog(raw) : null
+  const ref: SessionRef = {
+    sessionId:   SESSION_ID,
+    startedAt:   new Date().toISOString(),
+    projectRoot: root,
+    steps,
+    note,
+  }
+  await writeFile(logPath, serialiseSessionLog(appendSession(log, taskId, ref)))
+}
+
+// ── tm analyse ────────────────────────────────────────────────────────────────
+
+async function cmdAnalyse(id?: string): Promise<void> {
+  // Resolve task
+  const root = findProjectRoot()
+  const idx  = await loadIndex(root)
+  const entry = id
+    ? idx.tasks.find(t => t.id === id || t.slug === id || t.id.toLowerCase() === id?.toLowerCase())
+    : idx.tasks.find(t => t.status === "active")
+
+  // Also check global index if not found locally
+  let taskEntry = entry
+  let taskRoot  = root
+  if (!taskEntry) {
+    // try global
+    const globalIdx = await loadIndex(HOME + "/.claude")
+    const ge = id
+      ? globalIdx.tasks.find(t => t.id === id || t.slug === id)
+      : globalIdx.tasks.find(t => t.status === "active")
+    if (ge) { taskEntry = ge; taskRoot = ge.projectRoot }
+  }
+
+  if (!taskEntry) {
+    console.error(id ? `Task not found: ${id}` : "No active task")
+    Deno.exit(1)
+  }
+
+  console.log(`\n🔍 Analysing ${taskEntry.id}: ${taskEntry.title}`)
+
+  const paths   = taskPaths(taskRoot, taskEntry.slug)
+  const logPath = sessionLogPath(paths.dir)
+  const logRaw  = await readFile(logPath)
+  const log     = logRaw ? parseSessionLog(logRaw) : null
+
+  // Find JSONL files: from sessions.json, from current session, or scan ~/.claude
+  const sessionIds = new Set<string>()
+  if (log) log.sessions.forEach(s => sessionIds.add(s.sessionId))
+  if (SESSION_ID) sessionIds.add(SESSION_ID)  // always include current session
+
+  // Find JSONL paths for known sessions
+  const jsonlPaths: string[] = []
+  const projectsDir = `${HOME}/.claude/projects`
+
+  if (sessionIds.size > 0) {
+    for await (const projectEntry of Deno.readDir(projectsDir)) {
+      if (!projectEntry.isDirectory) continue
+      const dir = `${projectsDir}/${projectEntry.name}`
+      for await (const f of Deno.readDir(dir)) {
+        if (!f.name.endsWith(".jsonl")) continue
+        const sid = f.name.replace(".jsonl", "")
+        if (sessionIds.has(sid)) {
+          jsonlPaths.push(`${dir}/${f.name}`)
+        }
+      }
+    }
+  }
+
+  // If no sessions.json yet (first run, or new task), scan all sessions for task references
+  if (jsonlPaths.length === 0) {
+    console.log(`  No sessions.json found — scanning all sessions for ${taskEntry.id}…`)
+    for await (const projectEntry of Deno.readDir(projectsDir)) {
+      if (!projectEntry.isDirectory) continue
+      const dir = `${projectsDir}/${projectEntry.name}`
+      for await (const f of Deno.readDir(dir)) {
+        if (!f.name.endsWith(".jsonl")) continue
+        try {
+          const raw = await Deno.readTextFile(`${dir}/${f.name}`)
+          if (raw.includes(taskEntry.id)) {
+            jsonlPaths.push(`${dir}/${f.name}`)
+          }
+        } catch { /* skip unreadable */ }
+      }
+    }
+    console.log(`  Found ${jsonlPaths.length} session(s) referencing ${taskEntry.id}`)
+  }
+
+  if (jsonlPaths.length === 0) {
+    console.log(`  No sessions found for ${taskEntry.id}. Run tasks with tm to auto-track sessions.`)
+    console.log(`  You can manually link sessions: sessions.json at ${logPath}`)
+    return
+  }
+
+  // Extract summaries
+  const summaries = []
+  for (const p of jsonlPaths) {
+    console.log(`  Parsing ${p.split("/").slice(-2).join("/")}…`)
+    try {
+      const raw    = await Deno.readTextFile(p)
+      const events = parseJsonl(raw)
+      const summary = extractSessionSummary(events)
+      summaries.push(summary)
+    } catch (e) {
+      console.warn(`  Warning: could not parse ${p}: ${e}`)
+    }
+  }
+
+  const analysis = aggregateSessions(taskEntry.id, summaries)
+  printAnalysis(analysis)
+}
+
+function printAnalysis(a: TaskAnalysis): void {
+  const bar = (n: number, max: number, width = 20): string => {
+    const filled = Math.round((n / Math.max(max, 1)) * width)
+    return "█".repeat(filled) + "░".repeat(width - filled)
+  }
+
+  console.log(`\n${"═".repeat(60)}`)
+  console.log(`  Task Analysis: ${a.taskId}`)
+  console.log(`${"═".repeat(60)}`)
+  console.log(`  Sessions:    ${a.sessions.length}`)
+  console.log(`  Total time:  ${a.totalMinutes} min`)
+  console.log(`  Total turns: ${a.totalTurns}`)
+  console.log(`  Tool calls:  ${a.totalToolCalls}`)
+  if (a.sessions.some(s => s.compacted)) {
+    console.log(`  ⚠ One or more sessions were compacted (context limit hit)`)
+  }
+
+  console.log(`\n  Top tools:`)
+  const maxCount = a.topTools[0]?.count ?? 1
+  for (const { tool, count } of a.topTools.slice(0, 8)) {
+    console.log(`    ${tool.padEnd(30)} ${bar(count, maxCount)} ${count}`)
+  }
+
+  if (a.allWastePatterns.length) {
+    console.log(`\n  Waste patterns detected:`)
+    for (const wp of a.allWastePatterns) {
+      console.log(`    ⚠ ${wp.kind} (${wp.count}×)`)
+      for (const ex of wp.examples.slice(0, 2)) {
+        console.log(`      · ${ex}`)
+      }
+    }
+  } else {
+    console.log(`\n  ✓ No waste patterns detected`)
+  }
+
+  console.log(`\n  Recommendations:`)
+  for (const r of a.recommendations) {
+    console.log(`    → ${r}`)
+  }
+
+  console.log(`\n  Per-session breakdown:`)
+  for (const s of a.sessions) {
+    console.log(`\n    Session ${s.sessionId.slice(0, 8)}…`)
+    if (s.aiTitle) console.log(`      Title:  ${s.aiTitle}`)
+    console.log(`      Time:   ${s.durationMinutes} min | Turns: ${s.turns} | Calls: ${s.totalToolCalls}`)
+    if (s.compacted) console.log(`      ⚠ compacted`)
+    if (s.wastePatterns.length) {
+      console.log(`      Waste:  ${s.wastePatterns.map(w => `${w.kind}(${w.count})`).join(", ")}`)
+    }
+  }
+  console.log(`\n${"═".repeat(60)}\n`)
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+
+const [cmd, ...rest] = Deno.args
+
+switch (cmd) {
+  case "list":       await cmdList(rest.includes("--json"), {
+                       status: rest.find(a => a.startsWith("--status="))?.split("=")[1],
+                       query:  rest.find(a => a.startsWith("--query="))?.split("=")[1],
+                     }); break
+  case "search":     await cmdSearch(rest.join(" ")); break
+  case "new":        await cmdNew(rest); break
+  case "status":     await cmdStatus(); break
+  case "done":       await cmdDone(); break
+  case "show":       await cmdShow(rest[0]); break
+  case "switch":     await cmdSwitch(rest[0]); break
+  case "attach":     await cmdAttach(rest[0]); break
+  case "worktree":   await cmdWorktree(rest[0]); break
+  case "context":    await cmdContext(rest.join(" ")); break
+  case "note":       await cmdNote(rest.join(" ")); break
+  case "step":       await cmdStep(rest); break
+  case "completion": cmdCompletion(rest[0]); break
+  case undefined:
+  case "":           await cmdList(false); break
+  case "export":     await cmdExport(rest[0]); break
+  case "review":     await cmdReview(rest.find(r => !r.startsWith("--")), rest.includes("--write")); break
+  case "serve":      await cmdServe(); break
+  case "token":      await cmdToken(); break
+  case "analyse":
+  case "analyze":    await cmdAnalyse(rest[0]); break
+  default:
+    console.error(`Unknown command: ${cmd}`)
+    console.error("Commands: list, new, status, done, show, step, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
+    Deno.exit(1)
+}

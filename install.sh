@@ -24,7 +24,7 @@ info()    { echo -e "  ${CYAN}💡${RESET} ${*}"; }
 indent()  { sed 's/^/  /' ; }
 
 # --- Progress ---
-TOTAL_STEPS=7
+TOTAL_STEPS=8
 CURRENT_STEP=0
 RESULTS=()
 START_TIME=$(date +%s)
@@ -413,6 +413,19 @@ EOF
   track "🔑" "Git identity — created"
 }
 
+# --- tm plugin for Claude Code ---
+install_tm_plugin() {
+  step "🤖 tm plugin (Claude Code)"
+
+  if bash "$DOTFILES/scripts/tm-plugin.sh" 2>&1 | indent; then
+    ok "Ready ${DIM}(new Claude Code sessions)${RESET}"
+    track "🤖" "tm plugin — ready"
+  else
+    warn "Not installed ${DIM}(see: bash ~/.dotfiles/scripts/tm-plugin.sh)${RESET}"
+    track "⚠️" "tm plugin — failed"
+  fi
+}
+
 # --- Summary ---
 print_summary() {
   local end_time=$(date +%s)
@@ -442,6 +455,7 @@ main() {
   setup_pj
   setup_macos
   setup_gitlocal
+  install_tm_plugin
 
   print_summary
 }
