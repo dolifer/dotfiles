@@ -12,6 +12,7 @@ export type AuditReport = {
   redundantCmds: number      // same Bash command again with nothing but reads in between
   pollingCalls: number       // identical non-Bash calls 3+ in a row, and sleep-wait shell commands
   toolSearchRepeats: number  // ToolSearch select: of a tool already loaded
+  blobDumps: number          // shell commands that print base64 or a large byte range into the transcript
   examples: string[]
 }
 
@@ -24,15 +25,59 @@ const short = (s: string): string => {
   return line.length > 80 ? line.slice(0, 79) + "…" : line
 }
 
-/** A shell command that waits by sleeping: a loop around `sleep`, or one sleep of 30 s or more. */
+const seconds = (n: string, unit: string): number => Number(n) * (unit === "h" ? 3600 : unit === "m" ? 60 : 1)
+
+/**
+ * The part of a shell command that runs now: heredoc bodies (a script or file being written)
+ * and commit/PR message text are dropped, so a `sleep` or `base64` inside them doesn't count.
+ */
+export function runnablePart(command: string): string {
+  const lines = command.split("\n")
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    out.push(lines[i]!)
+    const tags = [...lines[i]!.matchAll(/<<-?\s*(['"]?)(\w+)\1/g)].map(m => m[2]!)
+    for (const tag of tags) while (i + 1 < lines.length && lines[++i]!.trim() !== tag) { /* skip body */ }
+  }
+  return out.join("\n").replace(/\s(?:-m|--message|--body|--title)\s+(?:"(?:[^"\\]|\\.)*"|'[^']*')/g, " ")
+}
+
+/**
+ * A shell command that waits by sleeping: a while/until loop around `sleep`, a for loop that
+ * sleeps on every pass and breaks out once something is ready, or one sleep of 30 s or more.
+ * Not counted: sleeps in code being written (heredocs, commit messages), a for loop without a
+ * break that samples something a few times, and `cmd && break || sleep N` retries with
+ * backoff (sessions are told to retry pushes that way). Only real loop syntax counts (`; do`
+ * or a line break before `do`).
+ */
 export function isSleepWait(command: string): boolean {
-  if (/\b(?:for|while|until)\b[\s\S]*?\bdo\b(?:(?!\bdone\b)[\s\S])*?\bsleep\s+[\d.$]/.test(command)) return true
-  return [...command.matchAll(/(?:^|[;&|\n(]\s*)sleep\s+(\d+)([smh]?)/g)]
-    .some(m => Number(m[1]) * (m[2] === "h" ? 3600 : m[2] === "m" ? 60 : 1) >= 30)
+  const run = runnablePart(command)
+  const loop = /(?:^|[;&|\n(]\s*)(for|while|until)\b[^\n]*?(?:;|\n)\s*do\b((?:(?![;\n]\s*done\b)[\s\S])*)/g
+  for (const m of run.matchAll(loop)) {
+    const sleeps = [...m[2]!.matchAll(/(\|\|\s*)?\bsleep\s+(?:\$|[\d.]+)/g)]
+    if (!sleeps.length) continue
+    if (m[1] !== "for") return true
+    if (/\bbreak\b/.test(m[2]!) && sleeps.some(s => !s[1])) return true
+  }
+  return [...run.matchAll(/(?:^|[;&|\n(]\s*)sleep\s+(\d+)([smh]?)/g)]
+    .some(m => seconds(m[1]!, m[2]!) >= 30)
+}
+
+/**
+ * A shell command that prints encoded or bulk raw bytes into the transcript: `base64` encoding
+ * that isn't redirected to a file or counted, or `head -c`/`tail -c` of 10 000 bytes or more.
+ * Every later turn pays for that output again; copy files with a transfer tool instead.
+ */
+export function isBlobDump(command: string): boolean {
+  return runnablePart(command).split(/;|&&|\|\||\n/).some(seg => {
+    if (/(?:^|[^0-9&])>|\|\s*(?:wc|md5|sha\w*sum|shasum|cksum)\b/.test(seg)) return false  // stdout to a file, or counted
+    if (/\bbase64\b/.test(seg) && !/\bbase64\b[^|]*\s(?:-d|-D|--decode)\b/.test(seg)) return true
+    return [...seg.matchAll(/\b(?:head|tail)\s+-c\s*\+?(\d+)/g)].some(m => Number(m[1]) >= 10000)
+  })
 }
 
 export function auditCalls(calls: readonly AuditCall[]): AuditReport {
-  const r: AuditReport = { reReads: 0, redundantCmds: 0, pollingCalls: 0, toolSearchRepeats: 0, examples: [] }
+  const r: AuditReport = { reReads: 0, redundantCmds: 0, pollingCalls: 0, toolSearchRepeats: 0, blobDumps: 0, examples: [] }
   const editedLast = new Set<string>()  // paths whose last touch was a successful Edit/Write
   const loaded = new Set<string>()      // tools fetched with ToolSearch select:
   let lastCommand: string | undefined   // last Bash command, while nothing has changed state since
@@ -58,6 +103,10 @@ export function auditCalls(calls: readonly AuditCall[]): AuditReport {
       if (isSleepWait(command)) {
         r.pollingCalls++
         r.examples.push(`sleep-wait: ${short(command)}`)
+      }
+      if (isBlobDump(command)) {
+        r.blobDumps++
+        r.examples.push(`blob in output: ${short(command)}`)
       }
     } else if (!READ_ONLY.has(c.name)) {
       lastCommand = undefined
@@ -88,7 +137,7 @@ export function auditCalls(calls: readonly AuditCall[]): AuditReport {
 }
 
 export function formatAudit(r: AuditReport, totalCalls: number): string {
-  const total = r.reReads + r.redundantCmds + r.pollingCalls + r.toolSearchRepeats
+  const total = r.reReads + r.redundantCmds + r.pollingCalls + r.toolSearchRepeats + r.blobDumps
   if (!total) return `No audit findings this session (${totalCalls} tool calls checked).`
   return [
     `Session audit (${totalCalls} tool calls checked):`,
@@ -96,6 +145,7 @@ export function formatAudit(r: AuditReport, totalCalls: number): string {
     `  Redundant commands:   ${r.redundantCmds}`,
     `  Polling calls:        ${r.pollingCalls}`,
     `  ToolSearch repeats:   ${r.toolSearchRepeats}`,
+    `  Blobs in output:      ${r.blobDumps}`,
     "",
     ...r.examples.slice(0, 5).map(e => `  · ${e}`),
     ...(r.examples.length > 5 ? [`  · …and ${r.examples.length - 5} more`] : []),

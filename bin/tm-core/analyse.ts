@@ -1,6 +1,6 @@
 // tm-core/analyse.ts — JSONL session analyser for tm analyse
 
-import { isSleepWait } from "../tm-plugin/tm-core/audit.ts"
+import { isBlobDump, isSleepWait } from "../tm-plugin/tm-core/audit.ts"
 
 export type ToolCall = {
   toolUseId: string
@@ -27,6 +27,7 @@ export type WastePattern = {
       | "edit-revert"   // file edited then restored to prior content
       | "abandon"       // tool call started but no result recorded
       | "re-read-after-edit"  // file re-read immediately after editing it
+      | "blob-dump"     // base64 or a large byte range printed into the transcript
   count: number
   examples: string[]    // human-readable description of instances
 }
@@ -283,6 +284,16 @@ function detectWastePatterns(calls: ToolCall[]): WastePattern[] {
     }
   }
 
+  // blob-dump: encoded or bulk bytes printed into the transcript, paid for again on every later turn
+  {
+    const blobs: string[] = []
+    calls.forEach((c, i) => {
+      const command = c.input.command as string ?? ""
+      if (c.name === "Bash" && isBlobDump(command)) blobs.push(`Bash at call #${i}: "${command.replace(/\s+/g, " ")}"`.slice(0, 200))
+    })
+    if (blobs.length) patterns.push({ kind: "blob-dump", count: blobs.length, examples: blobs.slice(0, 5) })
+  }
+
   return patterns
 }
 
@@ -369,6 +380,11 @@ function buildRecommendations(
   const poll = waste.find(w => w.kind === "poll-loop")
   if (poll) {
     recs.push(`Poll loop detected (${poll.count} repeated calls). Use background tasks + notifications rather than polling.`)
+  }
+
+  const blob = waste.find(w => w.kind === "blob-dump")
+  if (blob) {
+    recs.push(`${blob.count} command(s) printed base64 or a large byte range into the transcript. Move files with a transfer tool (scp, gh, a staging/upload tool) or write them to disk; every later turn re-reads that output.`)
   }
 
   const readCount = topTools.find(t => t.tool === "Read")?.count ?? 0

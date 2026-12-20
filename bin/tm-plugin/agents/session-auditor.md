@@ -14,6 +14,8 @@ You audit recent tool call patterns for token waste. You are called silently eve
 
 **Polling loops** — `send_message` or similar called in a loop (3+ times in under 2 minutes) waiting for a background job result. The correct pattern is to wait for a task notification.
 
+**Blobs in output** — a shell command that prints base64 or a large byte range (`head -c 60000`) into the transcript, e.g. to move a file. Every later turn re-reads it; a file-transfer tool doesn't.
+
 **ToolSearch repeats** — ToolSearch called for the same tool name more than once in the session. Schema already in context after first call.
 
 ## Output format
@@ -26,6 +28,7 @@ Respond with JSON only, no prose:
   "redundantCmds": <number>,
   "pollingCalls": <number>,
   "toolSearchRepeats": <number>,
+  "blobDumps": <number>,
   "topFinding": "<one sentence — worst offender this session, or null if clean>"
 }
 ```
