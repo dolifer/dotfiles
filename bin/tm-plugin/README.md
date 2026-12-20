@@ -18,6 +18,16 @@ The `tm` CLI is compiled separately:
 deno compile --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx --output ~/.local/bin/tm ~/.dotfiles/bin/tm.ts
 ```
 
+## Layout
+
+There is one copy of the shared code: `bin/tm-plugin/tm-core/` (task store, types, audit, session analyser). The plugin loads it from its own folder, and the CLI (`bin/tm.ts`) imports it from there too. Don't add a second copy outside the plugin folder; a test fails if one appears or if a hook imports from outside the plugin.
+
+Tests live next to the code:
+
+```
+deno test --allow-all bin/tm-plugin/tm-core/ bin/tm-rich/
+```
+
 ## What it does
 
 - `/tm new "task name"` — Claude drafts steps, you approve, task starts

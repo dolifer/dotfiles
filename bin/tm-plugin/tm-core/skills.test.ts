@@ -1,5 +1,5 @@
 // tm-core/skills.test.ts — skill integration / regression tests
-// Run with: deno test --allow-read --allow-write --allow-env --allow-run bin/tm-core/skills.test.ts
+// Run with: deno test --allow-read --allow-write --allow-env --allow-run bin/tm-plugin/tm-core/skills.test.ts
 //
 // Each test simulates what a skill does (or what it instructs the agent to do)
 // and verifies the outcome on disk. Tests use a temp project root so they never
@@ -51,7 +51,7 @@ async function runTm(root: string, sessionId = "test-session-abc", ...args: stri
       "--allow-read", "--allow-write", "--allow-env",
       "--allow-run=gh,git,fzf,mmdc,npx,security",
       "--allow-net=localhost",
-      new URL("../tm.ts", import.meta.url).pathname,
+      new URL("../../tm.ts", import.meta.url).pathname,
       ...args,
     ],
     env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: sessionId },
@@ -87,7 +87,7 @@ Deno.test("[create] creates task from JSON stdin", async () => {
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
       "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
-      new URL("../tm.ts", import.meta.url).pathname,
+      new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
     stdin: "piped",
@@ -139,7 +139,7 @@ Deno.test("[create] rejects empty steps", async () => {
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
       "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
-      new URL("../tm.ts", import.meta.url).pathname,
+      new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
     stdin: "piped",
@@ -167,7 +167,7 @@ Deno.test("[create] skill: batch edits — tm new then tm done in one session", 
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
       "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
-      new URL("../tm.ts", import.meta.url).pathname,
+      new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
     stdin: "piped", stdout: "piped", stderr: "piped",
@@ -458,7 +458,7 @@ Deno.test("[create] step-size: more than 10 steps should still create (CLI has n
   const cmd = new Deno.Command("deno", {
     args: ["run", "--allow-read", "--allow-write", "--allow-env",
       "--allow-run=gh,git,fzf,mmdc,npx,security", "--allow-net=localhost",
-      new URL("../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
+      new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
     stdin: "piped", stdout: "piped", stderr: "piped",
     env: { ...Deno.env.toObject(), CLAUDE_SESSION_ID: "test-step-size" },
     cwd: root,

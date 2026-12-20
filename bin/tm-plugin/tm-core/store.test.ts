@@ -1,5 +1,5 @@
 // tm-core/store.test.ts — unit tests for pure store functions
-// Run: deno test bin/tm-core/store.test.ts
+// Run: deno test bin/tm-plugin/tm-core/store.test.ts
 
 import { assertEquals, assertExists, assertStrictEquals } from "https://deno.land/std@0.224.0/assert/mod.ts"
 import {

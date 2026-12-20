@@ -1,6 +1,6 @@
 // tm-core/analyse.ts — JSONL session analyser for tm analyse
 
-import { isBlobDump, isSleepWait } from "../tm-plugin/tm-core/audit.ts"
+import { isBlobDump, isSleepWait } from "./audit.ts"
 
 export type ToolCall = {
   toolUseId: string
