@@ -1,7 +1,7 @@
 #!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security --allow-net=localhost
 // tm — task manager CLI
 // Usage: tm [command] [args]
-// Installed via: make tm → ~/.local/bin/tm
+// Compile to ~/.local/bin/tm: see bin/tm-plugin/README.md
 
 import {
   parseTask, parseIndex, serialiseTask, serialiseIndex,

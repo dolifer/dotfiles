@@ -1,5 +1,8 @@
 {
   "name": "just011f-dotfiles",
+  "owner": {
+    "name": "Denis Olifer"
+  },
   "plugins": [
     {
       "name": "tm",

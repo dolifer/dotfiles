@@ -4,14 +4,18 @@ Step-by-step task tracking with handoffs, session health monitoring, and ADHD-op
 
 ## Install
 
-```
-/plugin install tm --marketplace just011f/dotfiles
-```
-
-Or with the CLI:
+`dot install` and `dot update` install the plugin for every session and keep it current. By hand:
 
 ```
-claude plugin install tm --marketplace just011f/dotfiles
+bash ~/.dotfiles/scripts/tm-plugin.sh
+```
+
+Bump `version` in `.claude-plugin/plugin.json` with every change: Claude Code refreshes its copy only then.
+
+The `tm` CLI is compiled separately:
+
+```
+deno compile --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx --output ~/.local/bin/tm ~/.dotfiles/bin/tm.ts
 ```
 
 ## What it does
