@@ -226,6 +226,7 @@ export function buildBrief(input: BriefInput): string {
 
   const finish = [
     "",
+    "",   // blank line before the heading: the context above is joined without a trailing newline
     "## Finish",
     `1. Run the checks yourself until they pass. Stop line ${spec?.stopLine ?? "pr"}: ${permitsLine({ ...permits, push: false, openPr: false, merge: false })}. Workers never push, open PRs or merge; the coordinator does that.`,
     `2. Pipe evidence to \`${tm} done ${step} --evidence -\`: {"acceptance":[{"item":"<criterion>","proof":"<output, file:line or test>"}],"unverified":["..."],"notes":"what the next step should know"}. tm re-runs the checks; on a failure fix it and run done again.`,
