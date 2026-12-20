@@ -13,10 +13,10 @@ import {
   makeAnchor, addThread, replyToThread, setThreadStatus, reconcileThreads,
   normaliseText,
   sessionLogPath, parseSessionLog, serialiseSessionLog, appendSession,
-} from "./tm-core/store.ts"
-import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-core/types.ts"
-import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-core/analyse.ts"
-import type { TaskAnalysis } from "./tm-core/analyse.ts"
+} from "./tm-plugin/tm-core/store.ts"
+import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-plugin/tm-core/types.ts"
+import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
+import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
 
 // ── Env / paths ───────────────────────────────────────────────────────────────
 

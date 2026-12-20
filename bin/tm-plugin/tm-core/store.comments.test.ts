@@ -1,5 +1,5 @@
 // tm-core/store.comments.test.ts — tests for comment anchor matching & thread ops
-// Run: deno test bin/tm-core/store.comments.test.ts
+// Run: deno test bin/tm-plugin/tm-core/store.comments.test.ts
 
 import { assertEquals, assertNotEquals } from "jsr:@std/assert"
 import {

@@ -1,5 +1,5 @@
 // tm-core/store.handoff.test.ts — handoff + step-detail parse/serialise + misc gaps
-// Run: deno test bin/tm-core/store.handoff.test.ts
+// Run: deno test bin/tm-plugin/tm-core/store.handoff.test.ts
 
 import { assertEquals, assertExists, assertMatch } from "jsr:@std/assert"
 import {

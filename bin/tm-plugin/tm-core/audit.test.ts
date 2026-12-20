@@ -1,7 +1,7 @@
 // tm-core/audit.test.ts — /tm-audit waste detection and the transcript formats tm analyse reads
 
 import { assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
-import { auditCalls, formatAudit, isBlobDump, isSleepWait, shellReads } from "../tm-plugin/tm-core/audit.ts"
+import { auditCalls, formatAudit, isBlobDump, isSleepWait, shellReads } from "./audit.ts"
 import { extractSessionSummary, parseJsonl } from "./analyse.ts"
 
 const call = (name: string, input: Record<string, unknown>, isError = false) => ({ name, input, isError })
@@ -130,13 +130,26 @@ Deno.test("[analyse] long inputs that differ late are not a poll loop; a sleep l
 })
 
 // ── plugin packaging ─────────────────────────────────────────────────────────
-// The plugin installs as its own folder, so it carries copies of these files. A stale copy
-// missing an export stops the whole hooks module from loading, and every /tm-* command with it.
+// The plugin installs as its own folder, so tm-core lives inside it and the CLI imports it from
+// there. A second copy outside the plugin would drift; a hook import that leaves the plugin
+// folder would stop the whole hooks module from loading, and every /tm-* command with it.
 
-Deno.test("[plugin] bundled tm-core copies match bin/tm-core", async () => {
-  for (const f of ["store.ts", "types.ts"]) {
-    const [cli, plugin] = await Promise.all(["./", "../tm-plugin/tm-core/"]
-      .map(d => Deno.readTextFile(new URL(d + f, import.meta.url))))
-    assertEquals(plugin, cli, `cp bin/tm-core/${f} bin/tm-plugin/tm-core/${f}`)
+Deno.test("[plugin] one tm-core, inside the plugin folder", async () => {
+  const outside = new URL("../../tm-core/", import.meta.url)
+  const stray = await Deno.stat(outside).then(() => true, () => false)
+  assertEquals(stray, false, "bin/tm-core must not exist: tm-core lives in bin/tm-plugin/tm-core")
+
+  const cli = await Deno.readTextFile(new URL("../../tm.ts", import.meta.url))
+  for (const m of cli.matchAll(/from "(\.[^"]*tm-core\/[^"]+)"/g)) {
+    assertStringIncludes(m[1], "./tm-plugin/tm-core/", `CLI imports tm-core from the plugin: ${m[1]}`)
+  }
+
+  for (const f of ["../hooks/register.tsx", "../tm-plugin/adapter.ts"]) {
+    const src = await Deno.readTextFile(new URL(f, import.meta.url))
+    for (const m of src.matchAll(/from "(\.\.?\/[^"]+)"/g)) {
+      const target = new URL(m[1], new URL(f, import.meta.url)).pathname
+      const root = new URL("../", import.meta.url).pathname
+      assertEquals(target.startsWith(root), true, `${f} imports outside the plugin: ${m[1]}`)
+    }
   }
 })
