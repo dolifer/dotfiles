@@ -23,6 +23,7 @@ If `TM_ROLE=worker` is set in your environment, stop: workers never coordinate.
 - `blocked` with `questions`: put each question to the user in one message. Record each answer with `tm ask <n> --answer "<text>"`, then continue the loop; the step restarts with the answer in its brief.
 - `blocked` with `failed`: read the reason in the step's notes. Fix the cause if it is small and inside the step's paths, then `tm run --retry <n>`; otherwise tell the user. A step gets one retry from you.
 - `blocked` otherwise (spec not approved, open questions): tell the user what tm says and stop.
+- `review`: every step is done and the stop line allows a push, so the change gets a read-only review first. Get the prompt with `tm reviewer brief`. If `reviewAgent` is `claude`, start one `step-reviewer` subagent with it; if `codex` and the `codex` CLI is installed, run Codex read-only with it. Pipe the reviewer's JSON to `tm reviewer verdict -`. Blocking findings reopen the steps that own the files: continue the loop. Findings tm prints as not owned by any step are yours to fix or to put to the user. Never push while tm run says `review`.
 - `done`: follow the stop line in `permits`. `local`: commit if needed, never push. `pr`: open the PR following the repository's conventions, then stop; never merge. `merged`: merge only after the review gate passes. Then tell the user the task is finished.
 
 ## Resuming

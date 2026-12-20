@@ -66,11 +66,20 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 
 `/tm-run` makes the session a coordinator: it loops on `tm run --json` and starts each ready step as a parallel `step-worker` subagent, up to `maxParallel` (default 3), until a gate or the stop line. tm decides; the session only carries it out.
 
-- `tm run [<task-id>] [--json]` starts ready steps (marks them `running` and logs a dispatch id like `TM-001-s2-a1` before any worker starts, so a restart never starts a step twice), lists what is in flight, and says why it stops: `gate`, `blocked`, `done` or `plan`. It needs autonomy `auto-task`.
+- `tm run [<task-id>] [--json]` starts ready steps (marks them `running` and logs a dispatch id like `TM-001-s2-a1` before any worker starts, so a restart never starts a step twice), lists what is in flight, and says why it stops: `gate`, `blocked`, `review`, `done` or `plan`. It needs autonomy `auto-task`.
 - `tm brief <n>` prints a self-contained worker brief (spec goal, constraints, decisions, the step, notes from the steps it depends on, answers so far, finish protocol), capped at about 2,000 tokens.
 - Workers run tm as `TM_ROLE=worker tm ...` and finish with `tm done <n> --evidence -`, `tm ask <n> "<question>"` or `tm fail <n> "<reason>"`. A worker can't start `tm run`.
 - `tm ask <n> --answer <text>` records the user's answer; the next `tm run` starts the step again with it in the brief. `tm run --retry <n>` puts a failed step back; `tm run --redispatch <n>` hands a running step whose worker is gone to a new one.
 - The stop line is enforced in what `tm run` permits: `local` commits and never pushes, `pr` opens the PR and never merges, `plan` runs no steps.
+
+## Review gate
+
+When every step is done and the stop line allows a push (`pr`, `merged`), `tm run` stops with `review` until a read-only reviewer has passed the current commit.
+
+- `tm reviewer brief [--base <ref>]` prints the reviewer's prompt: base, head, diff stat and diff (cut at 24,000 characters), each step's check result and the spec's acceptance criteria. It holds no worker briefs, so the reviewer judges the code, not the reasoning. The base defaults to the merge base with `origin/HEAD`, `origin/main` or `main`.
+- `tm reviewer verdict [<file>|-]` records the reviewer's JSON (`{"findings":[{"severity","issue","file","line","repro","step"}]}`) in `review.md`. A finding without `file` + `line` or a `repro` is discarded. Blocking findings reopen the step that names them, or whose `owns` covers the file; the next `tm run` hands it back to a worker with the finding in its brief.
+- A verdict counts only for the commit it reviewed: a fix after a review needs a new one.
+- `reviewAgent` picks the reviewer: `claude` (the `step-reviewer` agent, default) or `codex`.
 
 ## Session health
 
@@ -106,3 +115,4 @@ Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.opt
 | `ghIssues` | `false` | Link to GitHub Issues |
 | `autonomy` | `guided` | `guided`, `auto-step` or `auto-task` (a task's spec can override) |
 | `maxParallel` | `3` | Steps `tm run` starts at once |
+| `reviewAgent` | `claude` | Reviewer before the first push: `claude` or `codex` |

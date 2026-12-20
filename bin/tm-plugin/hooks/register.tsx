@@ -149,6 +149,7 @@ const CONFIG_DEFAULTS = {
   ghIssues:           false,
   autonomy:           "guided" as Autonomy,
   maxParallel:        3,
+  reviewAgent:        "claude" as "claude" | "codex",
 }
 type TmConfig = typeof CONFIG_DEFAULTS
 
@@ -186,6 +187,7 @@ export const register: Register = (on, options) => {
     ghIssues:           Boolean(options.ghIssues ?? CONFIG_DEFAULTS.ghIssues),
     autonomy:           (options.autonomy as Autonomy) ?? CONFIG_DEFAULTS.autonomy,
     maxParallel:        Number(options.maxParallel ?? CONFIG_DEFAULTS.maxParallel),
+    reviewAgent:        (options.reviewAgent as TmConfig["reviewAgent"]) ?? CONFIG_DEFAULTS.reviewAgent,
   }
 
   // ── session.start ─────────────────────────────────────────────────────────
@@ -684,6 +686,7 @@ Propose the full step list (replace or refine existing steps as needed).`
         `  ghIssues           ${cfg.ghIssues}`,
         `  autonomy           ${cfg.autonomy}  (guided | auto-step | auto-task; a task's spec can override)`,
         `  maxParallel        ${cfg.maxParallel}  (steps tm run starts at once)`,
+        `  reviewAgent        ${cfg.reviewAgent}  (claude | codex: reviews before the first push)`,
         "",
         `  stored at ~/.claude/tasks/.tm-config.json`,
       ]

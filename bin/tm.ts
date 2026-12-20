@@ -27,6 +27,7 @@ import {
 import {
   decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL,
 } from "./tm-plugin/tm-core/coordinator.ts"
+import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
 
@@ -698,6 +699,7 @@ async function cmdRun(args: string[]): Promise<void> {
   const plan = decideRun(task, await loadDetails(root, task), spec, await readEvents(root, task.slug), {
     autonomy: effectiveAutonomy(spec, cfg.autonomy as string | undefined),
     maxParallel: isNaN(max) || max < 1 ? DEFAULT_MAX_PARALLEL : max,
+    head: await gitHead(root),
   })
 
   // record dispatches before anyone starts: a restart sees the steps running and starts nothing twice
@@ -711,8 +713,10 @@ async function cmdRun(args: string[]): Promise<void> {
     ])
   }
 
-  if (json) { console.log(JSON.stringify(plan, null, 2)); return }
+  const reviewAgent = cfg.reviewAgent === "codex" ? "codex" : "claude"
+  if (json) { console.log(JSON.stringify({ ...plan, reviewAgent }, null, 2)); return }
   console.log(formatRun(plan))
+  if (plan.stop?.kind === "review") console.log(`  reviewer: ${reviewAgent} (tm reviewer brief, then tm reviewer verdict)`)
   if (plan.stop?.kind === "autonomy") Deno.exit(1)
 }
 
@@ -779,6 +783,105 @@ async function appendNote(path: string, note: string, ts: string): Promise<void>
   const existing = (await readFile(path)) ?? ""
   const sep = existing.includes("## Notes") ? "" : `${existing ? "\n\n" : ""}## Notes`
   await writeFile(path, existing.trimEnd() + `${sep}\n- ${ts.slice(0, 16)}: ${note}\n`)
+}
+
+// ── tm reviewer — the review gate before the first push ──────────────────────
+
+async function git(root: string, ...args: string[]): Promise<{ ok: boolean; out: string }> {
+  try {
+    const { success, stdout } = await new Deno.Command("git", { args, cwd: root, stdout: "piped", stderr: "null" }).output()
+    return { ok: success, out: new TextDecoder().decode(stdout) }
+  } catch {
+    return { ok: false, out: "" }
+  }
+}
+
+async function gitHead(root: string): Promise<string | undefined> {
+  const r = await git(root, "rev-parse", "HEAD")
+  return r.ok ? r.out.trim() : undefined
+}
+
+// Where the change starts: --base, else the merge base with origin's default branch, then main
+async function reviewBase(root: string, explicit?: string): Promise<string> {
+  if (explicit) return explicit
+  for (const ref of ["origin/HEAD", "origin/main", "main"]) {
+    const r = await git(root, "merge-base", "HEAD", ref)
+    if (r.ok && r.out.trim()) return r.out.trim()
+  }
+  return "HEAD"
+}
+
+// tm reviewer brief [<task-id>] [--base <ref>]   — the read-only reviewer's prompt
+// tm reviewer verdict [<task-id>] [<file>|-]     — record its JSON findings; blocking ones reopen steps
+async function cmdReviewer(args: string[]): Promise<void> {
+  const [sub, ...rest] = args
+  const baseIdx = rest.indexOf("--base")
+  const explicitBase = baseIdx === -1 ? undefined : rest[baseIdx + 1]
+  const positional = rest.filter((a, i) => !a.startsWith("--") && (baseIdx === -1 || i !== baseIdx + 1))
+  const id = positional.find(a => /^[A-Z]+-\d+/.test(a))
+  const { task, root } = await activeOrExit(id)
+  const ts = new Date().toISOString()
+  const head = (await gitHead(root)) ?? "HEAD"
+
+  if (sub === "brief") {
+    const base = await reviewBase(root, explicitBase)
+    const range = `${base}...${head}`
+    const spec = await loadSpecFor(root, task)
+    const checks = []
+    for (const s of task.steps) {
+      const ev = await readFile(taskPaths(root, task.slug).evidenceMd(s.n))
+      checks.push({ step: s.n, passed: ev === null ? null : /\npassed: true\n/.test(ev) })
+    }
+    console.log(buildReviewerBrief({
+      task, acceptance: spec?.acceptance ?? [], base, head,
+      diffStat: (await git(root, "diff", "--stat", range)).out,
+      diff: (await git(root, "diff", range)).out,
+      checks,
+    }))
+    return
+  }
+
+  if (sub === "verdict") {
+    if (IS_WORKER) { console.error("A worker cannot record a review verdict"); Deno.exit(1) }
+    const src = positional.find(a => a !== id) ?? "-"
+    const raw = src === "-" ? new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer()) : await readFile(src)
+    if (raw === null) { console.error(`Verdict file not found: ${src}`); Deno.exit(1) }
+    const verdict = parseVerdict(raw)
+    for (const r of verdict.rejected) console.error(`  discarded (${r.why}): ${JSON.stringify(r.finding).slice(0, 120)}`)
+    const blocking = verdict.findings.filter(f => f.severity === "blocking")
+    const paths = taskPaths(root, task.slug)
+    const report = [
+      `---\ntask: ${task.id}\nhead: ${head}\ndate: ${ts}\nblocking: ${blocking.length}\n---\n`,
+      "## Findings",
+      ...(verdict.findings.length ? verdict.findings.map(f => `- ${formatFinding(f)}`) : ["(none)"]),
+      ...(verdict.rejected.length ? ["", "## Discarded (no file:line or repro)", ...verdict.rejected.map(r => `- ${r.why}: ${JSON.stringify(r.finding).slice(0, 200)}`)] : []),
+      "",
+    ].join("\n")
+    await writeFile(`${paths.dir}/review.md`, report)
+    await appendEvents(root, task.slug, [{
+      ts, task: task.id, type: "review.verdict", id: head, note: blocking.length ? `${blocking.length} blocking` : "passed",
+    }])
+    for (const f of verdict.findings.filter(f => f.severity === "nit")) console.log(`  nit: ${formatFinding(f)}`)
+    if (!blocking.length) { console.log(`✓ Review passed for ${head.slice(0, 12)}: the push may go ahead (review.md)`); return }
+
+    // blocking findings reopen the steps that own them; the next tm run hands them back to workers
+    const { byStep, unrouted } = routeFindings(blocking, task, await loadDetails(root, task))
+    let updated: Task = task
+    for (const [n, fs] of byStep) {
+      for (const f of fs) await appendNote(paths.stepDetailMd(n), `Review: ${formatFinding(f)}`, ts)
+      updated = setStatus(updated, n, "pending")
+    }
+    if (byStep.size) updated = { ...updated, status: "active" }
+    await saveTask(root, updated)
+    await appendEvents(root, task.slug, statusEvents(task, updated, ts, "review"))
+    for (const [n, fs] of byStep) console.log(`↺ step ${n} reopened: ${fs.length} blocking finding(s)`)
+    for (const f of unrouted) console.log(`! not owned by any step, for the coordinator: ${formatFinding(f)}`)
+    console.log(`✗ Review blocked the push: ${blocking.length} blocking finding(s) (review.md). Next: tm run`)
+    Deno.exit(1)
+  }
+
+  console.error("Usage: tm reviewer brief [--base <ref>]  |  tm reviewer verdict [<file>|-]")
+  Deno.exit(1)
 }
 
 // tm next [<task-id>] [--json] — steps that can start now, and why the rest wait
@@ -1937,7 +2040,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status next run brief ask fail done accept show step spec switch attach worktree context completion)
+  cmds=(list new status next run brief ask fail reviewer done accept show step spec switch attach worktree context completion)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -1958,7 +2061,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next run brief ask fail done accept show step spec switch attach worktree context completion"
+  local cmds="list new status next run brief ask fail reviewer done accept show step spec switch attach worktree context completion"
   case "\$prev" in
     show|switch|attach|worktree)
       local ids
@@ -2698,6 +2801,7 @@ switch (cmd) {
   case "brief":      await cmdBrief(rest); break
   case "ask":        await cmdAsk(rest); break
   case "fail":       await cmdFail(rest); break
+  case "reviewer":   await cmdReviewer(rest); break
   case "show":       await cmdShow(rest[0]); break
   case "switch":     await cmdSwitch(rest[0]); break
   case "attach":     await cmdAttach(rest[0]); break
@@ -2717,6 +2821,6 @@ switch (cmd) {
   case "analyze":    await cmdAnalyse(rest[0]); break
   default:
     console.error(`Unknown command: ${cmd}`)
-    console.error("Commands: list, new, status, next, run, brief, ask, fail, done, accept, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
+    console.error("Commands: list, new, status, next, run, brief, ask, fail, reviewer, done, accept, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
     Deno.exit(1)
 }
