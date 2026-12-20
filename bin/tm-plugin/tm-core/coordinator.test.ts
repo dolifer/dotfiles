@@ -108,6 +108,7 @@ Deno.test("[brief] self-contained, finish protocol always present, under 2,000 t
   assert(b.includes("TM_ROLE=worker tm done 2 --evidence -"))
   assert(b.includes("TM_ROLE=worker tm ask 2"))
   assert(b.includes("Workers never push"))
+  assert(b.includes("\n\n## Finish\n"), "finish heading on its own paragraph")
 
   const small = buildBrief({
     task: task(["done", "running"]), step: 2,
