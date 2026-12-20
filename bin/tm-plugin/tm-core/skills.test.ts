@@ -62,7 +62,7 @@ async function runTm(root: string, sessionId = "test-session-abc", ...args: stri
     args: [
       "run",
       "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca",
       "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname,
       ...args,
@@ -99,7 +99,7 @@ Deno.test("[create] creates task from JSON stdin", async () => {
   const cmd = new Deno.Command("deno", {
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
@@ -151,7 +151,7 @@ Deno.test("[create] rejects empty steps", async () => {
   const cmd = new Deno.Command("deno", {
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
@@ -179,7 +179,7 @@ Deno.test("[create] skill: batch edits — tm new then tm done in one session", 
   const create = new Deno.Command("deno", {
     args: [
       "run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname,
       "new", "--from-stdin",
     ],
@@ -470,7 +470,7 @@ Deno.test("[create] step-size: more than 10 steps should still create (CLI has n
   })
   const cmd = new Deno.Command("deno", {
     args: ["run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
     stdin: "piped", stdout: "piped", stderr: "piped",
     env: tmEnv({ CLAUDE_SESSION_ID: "test-step-size" }),
@@ -512,7 +512,7 @@ Deno.test("[spec] tm new writes spec.md; answering renumbers; approve waits for 
   })
   const cmd = new Deno.Command("deno", {
     args: ["run", "--allow-read", "--allow-write", "--allow-env",
-      "--allow-run=gh,git,fzf,mmdc,npx,security,sh", "--allow-net=localhost",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca", "--allow-net=localhost",
       new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
     stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(),
   })
@@ -554,7 +554,7 @@ Deno.test("[auto-step] evidence, failing checks, acceptance proofs and review ga
     ],
   })
   const p = new Deno.Command("deno", {
-    args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
+    args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca",
       "--allow-net=localhost", new URL("../../tm.ts", import.meta.url).pathname, "new", "--from-stdin"],
     stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(),
   }).spawn()
@@ -603,7 +603,7 @@ Deno.test("[run] a two-step task runs to stop line local; restarts start nothing
   const tmPath = new URL("../../tm.ts", import.meta.url).pathname
   const tmIn = async (input: string, extra: Record<string, string>, ...a: string[]) => {
     const p = new Deno.Command("deno", {
-      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
+      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca",
         "--allow-net=localhost", tmPath, ...a],
       stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(extra),
     }).spawn()
@@ -682,7 +682,7 @@ Deno.test("[review] stop line pr waits for a read-only review; blocking findings
   const tm = (...a: string[]) => runTm(root, "s", ...a)
   const tmIn = async (input: string, ...a: string[]) => {
     const p = new Deno.Command("deno", {
-      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
+      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca",
         "--allow-net=localhost", new URL("../../tm.ts", import.meta.url).pathname, ...a],
       stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(),
     }).spawn()
@@ -731,4 +731,98 @@ Deno.test("[review] stop line pr waits for a read-only review; blocking findings
   assertEquals(done.stop.kind, "done")
   assertStringIncludes(done.stop.reason, "merging is the user's")
   await Deno.remove(root, { recursive: true })
+})
+
+// ── [orca] tm run --via orca against a fake orca on PATH ──────────────────────
+
+const FAKE_ORCA = `#!/bin/sh
+echo "$*" >> "$FAKE_ORCA/log"
+n=$(wc -l < "$FAKE_ORCA/log" | tr -d ' ')
+ok() { echo "{\\"ok\\":true,\\"result\\":$1}"; }
+case "$1 $2" in
+  "repo add") ok '{}' ;;
+  "terminal create") ok '{"handle":"term_1"}' ;;
+  "orchestration run-create") ok '{"runId":"run_1"}' ;;
+  "orchestration task-create") ok "{\\"taskId\\":\\"task_$n\\"}" ;;
+  "orchestration worker-start") ok "{\\"dispatchId\\":\\"ctx_$n\\"}" ;;
+  "orchestration gate-create") ok '{"gateId":"gate_1"}' ;;
+  "orchestration gate-list") if [ -f "$FAKE_ORCA/gates.json" ]; then cat "$FAKE_ORCA/gates.json"; else ok '{"gates":[]}'; fi ;;
+  "orchestration check") if [ -f "$FAKE_ORCA/check.json" ]; then cat "$FAKE_ORCA/check.json"; rm "$FAKE_ORCA/check.json"; else ok '{"messages":[]}'; fi ;;
+  *) echo '{"ok":false,"error":{"code":"unknown_command"}}' ;;
+esac
+`
+
+Deno.test("[orca] tm run --via orca: workers, reconnect, questions as gates, failures from worker_done", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+  const fakeDir = await Deno.makeTempDir({ prefix: "fake-orca-" })
+  await Deno.writeTextFile(`${fakeDir}/orca`, FAKE_ORCA)
+  await Deno.chmod(`${fakeDir}/orca`, 0o755)
+  const env = { FAKE_ORCA: fakeDir, PATH: `${fakeDir}:${Deno.env.get("PATH")}` }
+  const tmPath = new URL("../../tm.ts", import.meta.url).pathname
+  const run = async (input: string, extra: Record<string, string>, ...a: string[]) => {
+    const p = new Deno.Command("deno", {
+      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca",
+        "--allow-net=localhost", tmPath, ...a],
+      stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv({ ...env, ...extra }),
+    }).spawn()
+    const w = p.stdin.getWriter()
+    await w.write(new TextEncoder().encode(input))
+    await w.close()
+    const { code, stdout, stderr } = await p.output()
+    return { code, out: new TextDecoder().decode(stdout), err: new TextDecoder().decode(stderr) }
+  }
+  const tm = (...a: string[]) => run("", {}, ...a)
+  const worker = (input: string, ...a: string[]) => run(input, { TM_ROLE: "worker" }, ...a)
+  const log = async () => (await Deno.readTextFile(`${fakeDir}/log`)).trim().split("\n")
+  const dir = `${root}/.claude/tasks/TM-001-orca-sample`
+  const orcaState = async () => JSON.parse(await Deno.readTextFile(`${dir}/orca.json`))
+
+  assertEquals((await run(JSON.stringify({
+    title: "Orca sample", body: "Two files", steps: [
+      { title: "Make a", owns: ["a.txt"], deps: [] }, { title: "Make b", owns: ["b.txt"], deps: [] },
+    ],
+  }), {}, "new", "--from-stdin")).code, 0)
+  await tm("spec", "stop", "local")
+  await tm("spec", "autonomy", "auto-task")
+  await tm("spec", "approve")
+
+  const first = await tm("run", "--via", "orca", "--once")
+  assertEquals(first.code, 0, first.err)
+  assertStringIncludes(first.out, "Orca run run_1 · caller term_1")
+  let calls = await log()
+  assertEquals(calls.filter(c => c.startsWith("orchestration worker-start")).length, 2)
+  assert(calls.some(c => c.includes("worker-start") && c.includes("--worktree current") && c.includes("--from term_1")))
+  assertStringIncludes(await Deno.readTextFile(`${dir}/orca-step-1.md`), "TM_ROLE=worker tm done 1 --evidence -")
+
+  await tm("run", "--via", "orca", "--once")
+  calls = await log()
+  assertEquals(calls.filter(c => c.startsWith("orchestration worker-start")).length, 2, "reconnecting starts nothing twice")
+  assertEquals(calls.filter(c => c.startsWith("orchestration run-create")).length, 1)
+
+  // step 1 finishes; step 2 asks, the question becomes an Orca gate, the answer comes back from Orca
+  await Deno.writeTextFile(`${root}/a.txt`, "")
+  assertEquals((await worker("{}", "done", "1", "--evidence", "-")).code, 0)
+  assertEquals((await worker("", "ask", "2", "Which name?")).code, 0)
+  assertStringIncludes((await tm("run", "--via", "orca", "--once")).out, "Orca gate gate_1")
+  await Deno.writeTextFile(`${fakeDir}/gates.json`, JSON.stringify({ ok: true, result: { gates: [{ id: "gate_1", taskId: "x", status: "resolved", resolution: "b.txt" }] } }))
+  const answered = await tm("run", "--via", "orca", "--once")
+  assertStringIncludes(answered.out, "step 2 answered in Orca: b.txt")
+  assertStringIncludes(answered.out, "[TM-001-s2-a2]")
+  assertStringIncludes(await Deno.readTextFile(`${dir}/orca-step-2.md`), "A: b.txt")
+
+  // the new worker gives up through Orca without telling tm: the waiting loop records the failure and stops
+  await Deno.remove(`${fakeDir}/gates.json`)
+  const ctx = (await orcaState()).steps["2"].dispatchId
+  await Deno.writeTextFile(`${fakeDir}/check.json`, JSON.stringify({ ok: true, result: { messages: [
+    { id: "m1", type: "worker_done", body: "disk full", payload: { dispatchId: ctx, outcome: "failed" } },
+  ] } }))
+  const waited = await tm("run", "--via", "orca")
+  assertEquals(waited.code, 0, waited.err)
+  assertStringIncludes(waited.out, "step 2 failed: disk full")
+  const t = parseTask(await Deno.readTextFile(`${dir}/task.md`))!
+  assertEquals(t.steps.map(s => s.status), ["done", "failed"])
+
+  await Deno.remove(root, { recursive: true })
+  await Deno.remove(fakeDir, { recursive: true })
 })

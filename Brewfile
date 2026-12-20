@@ -39,5 +39,9 @@ cask "zed"
 cask "bruno"
 cask "fork"
 
+# Orca: runs tm steps as parallel agent workers (tm run --via orca); phone app for remote
+tap "stablyai/orca"
+cask "stablyai/orca/orca"
+
 # k8s
 cask "freelens"
