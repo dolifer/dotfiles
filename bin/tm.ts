@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security --allow-net=localhost
+#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh --allow-net=localhost
 // tm — task manager CLI
 // Usage: tm [command] [args]
 // Compile to ~/.local/bin/tm: see bin/tm-plugin/README.md
@@ -18,9 +18,13 @@ import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments
 import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
 import {
   parseSpec, serialiseSpec, emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine,
-  isStopLine, formatSpecStatus, effectiveDeps,
+  isStopLine, formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy, setAutonomy,
 } from "./tm-plugin/tm-core/spec.ts"
-import type { Spec, StopLine, Gate } from "./tm-plugin/tm-core/types.ts"
+import { nextSteps, statusAfterEvidence, formatNext } from "./tm-plugin/tm-core/graph.ts"
+import {
+  eventLine, statusEvents, parseEvidenceInput, unprovenItems, serialiseEvidence, tailLines,
+} from "./tm-plugin/tm-core/events.ts"
+import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
 
 // ── Env / paths ───────────────────────────────────────────────────────────────
@@ -361,6 +365,7 @@ async function createTask(input: NewInput): Promise<void> {
     openQuestions: sp.openQuestions ?? [],
   }
   await writeFile(paths.specMd, serialiseSpec(spec))
+  await appendEvents(root, slug, [{ ts: new Date().toISOString(), task: id, type: "task.created", note: input.title }])
 
   console.log(`\n✓ ${id}: ${input.title}`)
   if (input.body) console.log(`  ${input.body.split("\n")[0]}`)
@@ -471,25 +476,175 @@ async function cmdStatus(): Promise<void> {
   if (spec) console.log(formatSpecStatus(spec))
 }
 
-async function cmdDone(): Promise<void> {
-  const root = findProjectRoot()
-  const result = await resolveActiveTask(root)
+// ── tm done / tm accept / tm next ───────────────────────────────────────────
+
+async function readTmConfig(): Promise<Record<string, unknown>> {
+  try { return JSON.parse(await Deno.readTextFile(`${HOME}/.claude/tasks/.tm-config.json`)) } catch { return {} }
+}
+
+async function appendEvents(root: string, slug: string, events: readonly TmEvent[]): Promise<void> {
+  if (!events.length) return
+  const path = taskPaths(root, slug).eventsJsonl
+  await Deno.mkdir(path.replace(/\/[^/]+$/, ""), { recursive: true })
+  await Deno.writeTextFile(path, events.map(eventLine).join(""), { append: true })
+}
+
+async function loadDetails(root: string, task: Task): Promise<Map<number, StepDetail | null>> {
+  const paths = taskPaths(root, task.slug)
+  const out = new Map<number, StepDetail | null>()
+  for (const s of task.steps) {
+    const raw = await readFile(paths.stepDetailMd(s.n))
+    out.set(s.n, raw ? parseStepDetail(raw, task.id) : null)
+  }
+  return out
+}
+
+async function loadSpecFor(root: string, task: Task): Promise<Spec | null> {
+  return parseSpec(await readFile(taskPaths(root, task.slug).specMd) ?? "")
+}
+
+async function runCheck(cmd: string, cwd: string): Promise<CheckResult> {
+  try {
+    const { code, stdout, stderr } = await new Deno.Command("sh", { args: ["-c", cmd], cwd, stdout: "piped", stderr: "piped" }).output()
+    const dec = new TextDecoder()
+    return { cmd, code, tail: tailLines(dec.decode(stdout) + dec.decode(stderr)) }
+  } catch (e) {
+    return { cmd, code: 127, tail: String(e) }
+  }
+}
+
+function setStatus(task: Task, n: number, status: Step["status"]): Task {
+  return { ...task, steps: task.steps.map(s => s.n === n ? { ...s, status } : s) }
+}
+
+// tm done [<n>] [--evidence <file|->]
+//   guided:    marks the active step done (evidence optional; checks run when given)
+//   auto-*:    evidence required; checks re-run; every acceptance item needs a proof;
+//              a review/human gate parks the step in "review" until `tm accept`
+async function cmdDone(args: string[] = []): Promise<void> {
+  const root0 = findProjectRoot()
+  const result = await resolveActiveTask(root0)
   if (!result) { console.error("No active task"); Deno.exit(1) }
-  const { task } = result
+  const { task, root } = result
 
-  const now = new Date().toISOString().slice(0, 10)
-  const updated = markStepDone(task, task.activeStep, now)
+  const evIdx = args.indexOf("--evidence")
+  const evSrc = evIdx !== -1 ? args[evIdx + 1] : undefined
+  const nArg = args.find((a, i) => /^\d+$/.test(a) && i !== evIdx + 1)
+  const stepN = nArg ? parseInt(nArg) : task.activeStep
+  const step = task.steps.find(s => s.n === stepN)
+  if (!step) { console.error(`Step ${stepN} not found`); Deno.exit(1) }
+
+  const spec = await loadSpecFor(root, task)
+  const autonomy: Autonomy = effectiveAutonomy(spec, (await readTmConfig()).autonomy as string | undefined)
+  const detail = (await loadDetails(root, task)).get(stepN) ?? null
+  const ts = new Date().toISOString()
+  const paths = taskPaths(root, task.slug)
+
+  if (evIdx !== -1 && !evSrc) { console.error("--evidence needs a file path or - for stdin"); Deno.exit(1) }
+  if (!evSrc && autonomy !== "guided") {
+    console.error(`Autonomy is ${autonomy}: tm done needs --evidence <file|-> (checks, acceptance proofs, what is unverified)`)
+    Deno.exit(1)
+  }
+
+  let finalStatus: "done" | "review" = "done"
+  if (evSrc) {
+    const raw = evSrc === "-"
+      ? new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
+      : await readFile(evSrc)
+    if (raw === null) { console.error(`Evidence file not found: ${evSrc}`); Deno.exit(1) }
+    const input = parseEvidenceInput(raw)
+    const checks: CheckResult[] = []
+    for (const cmd of detail?.checks ?? []) {
+      console.log(`$ ${cmd}`)
+      checks.push(await runCheck(cmd, root))
+    }
+    const failed = checks.filter(c => c.code !== 0)
+    const evidence: Evidence = {
+      task: task.id, step: stepN, date: ts, passed: failed.length === 0, checks,
+      acceptance: input.acceptance ?? [], unverified: input.unverified ?? [], notes: input.notes ?? "",
+    }
+    await writeFile(paths.evidenceMd(stepN), serialiseEvidence(evidence))
+    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "evidence", step: stepN, note: evidence.passed ? "checks passed" : `${failed.length} check(s) failed` }])
+
+    if (failed.length) {
+      for (const f of failed) console.error(`✗ ${f.cmd} → exit ${f.code}\n${f.tail}`)
+      console.error(`Step ${stepN} stays open: ${failed.length} check(s) failed. Evidence: ${paths.evidenceMd(stepN)}`)
+      Deno.exit(1)
+    }
+    const missing = autonomy === "guided" ? [] : unprovenItems(detail?.acceptance ?? [], input)
+    if (missing.length) {
+      console.error(`Step ${stepN} stays open: no proof for ${missing.length} acceptance item(s):`)
+      for (const m of missing) console.error(`  - ${m}`)
+      Deno.exit(1)
+    }
+    finalStatus = statusAfterEvidence(autonomy, detail?.gate)
+    console.log(`✓ ${checks.length} check(s) passed · evidence in step-${stepN}.evidence.md`)
+  }
+
+  const updated = finalStatus === "done"
+    ? markStepDone(task, stepN, ts.slice(0, 10))
+    : setStatus(task, stepN, "review")
   await saveTask(root, updated)
+  await appendEvents(root, task.slug, statusEvents(task, updated, ts))
+  if (SESSION_ID) await recordSession(root, task.slug, task.id, [stepN], updated.status === "done" ? "done" : "step-done")
 
-  if (SESSION_ID) await recordSession(root, task.slug, task.id, [task.activeStep], updated.status === "done" ? "done" : "step-done")
-
-  if (updated.status === "done") {
+  if (finalStatus === "review") {
+    console.log(`◐ Step ${stepN} waits for review (${detail?.gate} gate). Accept with: tm accept ${stepN}`)
+  } else if (updated.status === "done") {
     console.log(`✓ ${task.id} complete — all ${task.steps.length} steps done`)
     if (task.ghIssue) await closeGhIssue(task.ghIssue, root)
   } else {
-    const next = updated.steps.find(s => s.status === "active")
-    console.log(`✓ Step ${task.activeStep} done → step ${updated.activeStep}: ${next?.title ?? "?"}`)
+    const next = updated.steps.find(s => s.n === updated.activeStep)
+    console.log(`✓ Step ${stepN} done → step ${updated.activeStep}: ${next?.title ?? "?"}`)
   }
+}
+
+// tm accept [<n>] — accept a step waiting in review (default: the only one waiting)
+async function cmdAccept(args: string[]): Promise<void> {
+  const result = await resolveActiveTask(findProjectRoot())
+  if (!result) { console.error("No active task"); Deno.exit(1) }
+  const { task, root } = result
+  const waiting = task.steps.filter(s => s.status === "review")
+  const n = args[0] ? parseInt(args[0]) : waiting.length === 1 ? waiting[0].n : NaN
+  if (isNaN(n)) {
+    console.error(waiting.length ? `Several steps wait for review: ${waiting.map(s => s.n).join(", ")}. Run tm accept <n>` : "No step waits for review")
+    Deno.exit(1)
+  }
+  const step = task.steps.find(s => s.n === n)
+  if (step?.status !== "review") { console.error(`Step ${n} is not waiting for review`); Deno.exit(1) }
+  const ts = new Date().toISOString()
+  const updated = markStepDone(task, n, ts.slice(0, 10))
+  await saveTask(root, updated)
+  await appendEvents(root, task.slug, statusEvents(task, updated, ts, "accepted"))
+  const next = updated.steps.find(s => s.n === updated.activeStep)
+  console.log(updated.status === "done"
+    ? `✓ Step ${n} accepted · ${task.id} complete`
+    : `✓ Step ${n} accepted → step ${updated.activeStep}: ${next?.title ?? "?"}`)
+}
+
+// tm next [<task-id>] [--json] — steps that can start now, and why the rest wait
+async function cmdNext(args: string[]): Promise<void> {
+  const json = args.includes("--json")
+  const id = args.find(a => !a.startsWith("--"))
+  let root = findProjectRoot()
+  let task: Task | null = null
+  if (id) {
+    const entry = (await loadIndex(root)).tasks.find(t => t.id === id || t.slug === id)
+    if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+    root = entry.projectRoot || root
+    task = await loadTask(root, entry.slug)
+  } else {
+    const r = await resolveActiveTask(root)
+    if (r) { task = r.task; root = r.root }
+  }
+  if (!task) { console.error("No active task"); Deno.exit(1) }
+
+  const spec = await loadSpecFor(root, task)
+  const autonomy = effectiveAutonomy(spec, (await readTmConfig()).autonomy as string | undefined)
+  const next = nextSteps(task, await loadDetails(root, task), spec)
+  if (json) { console.log(JSON.stringify({ ...next, autonomy }, null, 2)); return }
+
+  console.log(formatNext(task, next, autonomy))
 }
 
 async function closeGhIssue(issue: number, root: string): Promise<void> {
@@ -1352,6 +1507,7 @@ async function cmdStep(args: string[]): Promise<void> {
 // tm spec [<task-id>] answer <n> <text>   answer question n: it moves to Decisions, the rest renumber
 // tm spec [<task-id>] ask <text>          add an open question
 // tm spec [<task-id>] stop <line>         set the stop line: plan | local | pr | merged
+// tm spec [<task-id>] autonomy <level>    guided | auto-step | auto-task | default (follow /tm-config)
 
 async function cmdSpec(args: string[]): Promise<void> {
   let root = findProjectRoot()
@@ -1373,8 +1529,9 @@ async function cmdSpec(args: string[]): Promise<void> {
   const path = taskPaths(root, task.slug).specMd
   const spec = parseSpec(await readFile(path) ?? "") ?? emptySpec(task.id, task.title, task.notes)
   const today = new Date().toISOString().slice(0, 10)
-  const save = async (next: Spec, msg: string) => {
+  const save = async (next: Spec, msg: string, type: TmEvent["type"] = "spec.changed") => {
     await writeFile(path, serialiseSpec(next))
+    await appendEvents(root, task!.slug, [{ ts: new Date().toISOString(), task: task!.id, type, note: msg }])
     console.log(`✓ ${msg}`)
     console.log(`  ${formatSpecStatus(next)}`)
   }
@@ -1391,14 +1548,14 @@ async function cmdSpec(args: string[]): Promise<void> {
     case "approve": {
       const r = approveSpec(spec, today)
       if (!r.ok) fail(`Not approved: ${r.error}`)
-      else await save(r.spec, `${task.id} spec approved`)
+      else await save(r.spec, `${task.id} spec approved`, "spec.approved")
       return
     }
     case "answer": {
       const n = parseInt(more[0])
       const r = answerQuestion(spec, n, more.slice(1).join(" "), today)
       if (!r.ok) fail(`Not answered: ${r.error}`)
-      else await save(r.spec, `Question ${n} answered and moved to Decisions`)
+      else await save(r.spec, `Question ${n} answered and moved to Decisions`, "spec.answered")
       return
     }
     case "ask": {
@@ -1413,8 +1570,15 @@ async function cmdSpec(args: string[]): Promise<void> {
       await save(setStopLine(spec, line as StopLine), `Stop line set to ${line}`)
       return
     }
+    case "autonomy": {
+      const level = more[0] ?? ""
+      if (level === "default") { await save(setAutonomy(spec, undefined), "Autonomy follows /tm-config again"); return }
+      if (!isAutonomy(level)) fail("Usage: tm spec autonomy guided|auto-step|auto-task|default")
+      await save(setAutonomy(spec, level as Autonomy), `Autonomy for ${task.id} set to ${level}`)
+      return
+    }
     default:
-      fail("Usage: tm spec [<id>] [show|approve|answer <n> <text>|ask <text>|stop <line>]")
+      fail("Usage: tm spec [<id>] [show|approve|answer <n> <text>|ask <text>|stop <line>|autonomy <level>]")
   }
 }
 
@@ -1614,7 +1778,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status done show step spec switch attach worktree context completion)
+  cmds=(list new status next done accept show step spec switch attach worktree context completion)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -1635,7 +1799,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status done show step spec switch attach worktree context completion"
+  local cmds="list new status next done accept show step spec switch attach worktree context completion"
   case "\$prev" in
     show|switch|attach|worktree)
       local ids
@@ -2368,7 +2532,9 @@ switch (cmd) {
   case "search":     await cmdSearch(rest.join(" ")); break
   case "new":        await cmdNew(rest); break
   case "status":     await cmdStatus(); break
-  case "done":       await cmdDone(); break
+  case "done":       await cmdDone(rest); break
+  case "accept":     await cmdAccept(rest); break
+  case "next":       await cmdNext(rest); break
   case "show":       await cmdShow(rest[0]); break
   case "switch":     await cmdSwitch(rest[0]); break
   case "attach":     await cmdAttach(rest[0]); break
@@ -2388,6 +2554,6 @@ switch (cmd) {
   case "analyze":    await cmdAnalyse(rest[0]); break
   default:
     console.error(`Unknown command: ${cmd}`)
-    console.error("Commands: list, new, status, done, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
+    console.error("Commands: list, new, status, next, done, accept, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
     Deno.exit(1)
 }

@@ -60,6 +60,13 @@
       "type": "boolean",
       "default": false,
       "description": "Link tasks to GitHub Issues (requires gh CLI)"
+    },
+    "autonomy": {
+      "title": "Autonomy",
+      "type": "string",
+      "default": "guided",
+      "options": ["guided", "auto-step", "auto-task"],
+      "description": "guided: you close steps with /tm-done. auto-step: Claude closes a step with evidence (tm done --evidence) and stops. auto-task: Claude also starts the next ready step. A task's spec can override."
     }
   }
 }

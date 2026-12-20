@@ -26,13 +26,23 @@
 // Open questions hold only unanswered items. answerQuestion moves the answer into Decisions
 // and the rest renumber, so the list never carries half-done or outdated entries.
 
-import type { Decision, Spec, SpecState, StopLine, StepDetail } from "./types.ts"
-import { STOP_LINES } from "./types.ts"
+import type { Autonomy, Decision, Spec, SpecState, StopLine, StepDetail } from "./types.ts"
+import { AUTONOMY_LEVELS, STOP_LINES } from "./types.ts"
 
 export const DEFAULT_STOP_LINE: StopLine = "pr"
 
 export function isStopLine(s: string): s is StopLine {
   return (STOP_LINES as readonly string[]).includes(s)
+}
+
+export function isAutonomy(s: string): s is Autonomy {
+  return (AUTONOMY_LEVELS as readonly string[]).includes(s)
+}
+
+// The task's own setting wins over the global /tm-config one
+export function effectiveAutonomy(spec: Spec | null, configured: string | undefined): Autonomy {
+  if (spec?.autonomy) return spec.autonomy
+  return configured && isAutonomy(configured) ? configured : "guided"
 }
 
 export function emptySpec(task: string, title: string, goal = "", stopLine: StopLine = DEFAULT_STOP_LINE): Spec {
@@ -82,6 +92,7 @@ export function parseSpec(raw: string): Spec | null {
     title: titleM ? titleM[1].trim() : "",
     status: fm.status === "approved" ? "approved" : "draft",
     stopLine: isStopLine(fm.stop_line ?? "") ? fm.stop_line as StopLine : DEFAULT_STOP_LINE,
+    ...(isAutonomy(fm.autonomy ?? "") ? { autonomy: fm.autonomy as Autonomy } : {}),
     ...(fm.approved_hash ? { approvedHash: fm.approved_hash } : {}),
     ...(fm.approved_at ? { approvedAt: fm.approved_at } : {}),
     goal: section(raw, "Goal"),
@@ -127,6 +138,7 @@ export function serialiseSpec(s: Spec): string {
     `task: ${s.task}`,
     `status: ${s.status}`,
     `stop_line: ${s.stopLine}`,
+    ...(s.autonomy ? [`autonomy: ${s.autonomy}`] : []),
     `approved_hash: ${s.approvedHash ?? ""}`,
     `approved_at: ${s.approvedAt ?? ""}`,
     "---",
@@ -151,7 +163,7 @@ function clean(s: Spec): Spec {
 
 // FNV-1a, 32 bit: no crypto API needed, so the CLI (Deno) and the plugin compute the same value
 export function specHash(s: Spec): string {
-  const text = specBody(s) + `\nstop_line: ${s.stopLine}\n`
+  const text = specBody(s) + `\nstop_line: ${s.stopLine}\n` + (s.autonomy ? `autonomy: ${s.autonomy}\n` : "")
   let h = 0x811c9dc5
   for (let i = 0; i < text.length; i++) {
     h ^= text.charCodeAt(i)
@@ -203,6 +215,12 @@ export function addQuestion(s: Spec, question: string): Spec {
   return edited({ ...s, openQuestions: [...s.openQuestions, question.trim()] })
 }
 
+export function setAutonomy(s: Spec, autonomy: Autonomy | undefined): Spec {
+  if (s.autonomy === autonomy) return s
+  const { autonomy: _old, ...rest } = s
+  return edited(autonomy ? { ...rest, autonomy } : rest)
+}
+
 export function setStopLine(s: Spec, stopLine: StopLine): Spec {
   return s.stopLine === stopLine ? s : edited({ ...s, stopLine })
 }
@@ -219,5 +237,6 @@ export function formatSpecStatus(s: Spec): string {
   const state = specState(s)
   const label = state === "stale" ? "draft (edited after approval)" : state
   const qs = s.openQuestions.length ? ` · ${s.openQuestions.length} open question(s)` : ""
-  return `spec ${label} · stop line ${s.stopLine}${qs}`
+  const auto = s.autonomy ? ` · autonomy ${s.autonomy}` : ""
+  return `spec ${label} · stop line ${s.stopLine}${auto}${qs}`
 }

@@ -3,16 +3,19 @@ import { atom, read, update } from "claude-code"
 import {
   loadIndex, loadTask, saveTask, activeTask, findProjectRoot,
   writeHandoff, resolveActiveTask, writeCurrent, writeGlobalCurrent,
-  loadStepDetail, appendStepNote, loadSpec, saveSpec,
+  loadStepDetail, loadStepDetails, appendStepNote, loadSpec, saveSpec, appendEvents,
 } from "../tm-plugin/adapter"
 import {
   emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine, isStopLine,
-  formatSpecStatus, effectiveDeps,
+  formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy,
 } from "../tm-core/spec"
+import { nextSteps, formatNext } from "../tm-core/graph"
+import { AUTONOMY_LEVELS } from "../tm-core/types"
+import { statusEvents } from "../tm-core/events"
 import { markStepDone, serialiseHandoff, nextTaskId, makeSlug } from "../tm-core/store"
 import { auditCalls, formatAudit } from "../tm-core/audit"
 import type { AuditCall } from "../tm-core/audit"
-import type { Task, StepDetail, Spec, StopLine } from "../tm-core/types"
+import type { Task, StepDetail, Spec, StopLine, Autonomy } from "../tm-core/types"
 
 // ── State atoms ───────────────────────────────────────────────────────────────
 
@@ -56,7 +59,7 @@ const WORK_RULES = `## Work rules (token budget)
 
 // ── Task context for prompt injection ────────────────────────────────────────
 
-function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null): string {
+function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null, autonomy: Autonomy = "guided"): string {
   const stepList = task.steps.map(s => {
     const mark = s.status === "done" ? "✓" : s.status === "active" ? "▶" : "○"
     return `  ${mark} ${s.n}. ${s.title}`
@@ -99,7 +102,21 @@ function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null)
 
   if (task.notes) lines.push("", `Task description: ${task.notes}`)
 
-  lines.push("", "When this step is complete, tell the user to run `/tm done`.")
+  if (autonomy === "guided") {
+    lines.push("", "When this step is complete, tell the user to run `/tm done`.")
+  } else {
+    lines.push(
+      "",
+      `Autonomy: ${autonomy}. When this step is complete, close it yourself with evidence:`,
+      "pipe JSON to `tm done --evidence -`, shaped {\"acceptance\":[{\"item\":\"<criterion>\",\"proof\":\"<command output, file:line or test name>\"}],\"unverified\":[\"<what you could not check>\"],\"notes\":\"...\"}.",
+      "Every acceptance criterion needs a proof. tm re-runs the checks; if one fails, fix it and try again.",
+      detail?.gate && detail.gate !== "none"
+        ? "This step is gated: after tm done it waits in review until the user runs `tm accept`. Stop there and tell them."
+        : autonomy === "auto-task"
+          ? "Then run `tm next` and start the next ready step, unless the stop line or a gate says stop."
+          : "Then stop and tell the user the step is done; they start the next one.",
+    )
+  }
   return lines.join("\n")
 }
 
@@ -130,6 +147,7 @@ const CONFIG_DEFAULTS = {
   stepModel:          "sonnet" as "haiku" | "sonnet" | "opus",
   auditMode:          "badge"  as "silent" | "badge" | "full",
   ghIssues:           false,
+  autonomy:           "guided" as Autonomy,
 }
 type TmConfig = typeof CONFIG_DEFAULTS
 
@@ -165,6 +183,7 @@ export const register: Register = (on, options) => {
     stepModel:          (options.stepModel as TmConfig["stepModel"]) ?? CONFIG_DEFAULTS.stepModel,
     auditMode:          (options.auditMode as TmConfig["auditMode"]) ?? CONFIG_DEFAULTS.auditMode,
     ghIssues:           Boolean(options.ghIssues ?? CONFIG_DEFAULTS.ghIssues),
+    autonomy:           (options.autonomy as Autonomy) ?? CONFIG_DEFAULTS.autonomy,
   }
 
   // ── session.start ─────────────────────────────────────────────────────────
@@ -198,6 +217,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "tm-new",     description: "Create a new task — /tm-new <title>" })
     await $.command.register({ name: "tm-done",    description: "Mark active step done and write handoff" })
     await $.command.register({ name: "tm-status",  description: "Show active task status" })
+    await $.command.register({ name: "tm-next",    description: "Show which steps can start now and why others wait" })
     await $.command.register({ name: "tm-handoff", description: "Write handoff doc for current step" })
     await $.command.register({ name: "tm-attach",  description: "Attach this session to a task — /tm-attach <id>" })
     await $.command.register({ name: "tm-switch",  description: "Switch active task (writes handoff, compacts session)" })
@@ -231,7 +251,8 @@ export const register: Register = (on, options) => {
         const task   = await loadTask(read_, root, slug)
         const detail = task ? await loadStepDetail(read_, root, slug, stepN) : null
         const spec   = task ? await loadSpec(read_, root, slug) : null
-        if (task) sections.push({ id: "tm:task-context", text: taskContext(task, detail, spec), scope: "session" })
+        const auto   = effectiveAutonomy(spec, (await read($, configAtom)).autonomy)
+        if (task) sections.push({ id: "tm:task-context", text: taskContext(task, detail, spec, auto), scope: "session" })
       }
     }
 
@@ -309,7 +330,7 @@ export const register: Register = (on, options) => {
   // ── /tm dispatcher ────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm" }, async (_$, _e) => {
-    return { text: "tm commands:\n  /tm-list        — list all tasks\n  /tm-status      — active task + step\n  /tm-done        — mark step done\n  /tm-handoff     — write handoff doc\n  /tm-switch <id> — switch active task\n  /tm-spec        — show, approve, answer <n> <text>, ask <text>, stop <line>\n  /tm-audit       — session efficiency report\n  /tm-cost        — context usage" }
+    return { text: "tm commands:\n  /tm-list        — list all tasks\n  /tm-status      — active task + step\n  /tm-done        — mark step done (guided mode; auto modes use tm done --evidence)\n  /tm-next        — steps ready now, and why others wait\n  /tm-handoff     — write handoff doc\n  /tm-switch <id> — switch active task\n  /tm-spec        — show, approve, answer <n> <text>, ask <text>, stop <line>\n  /tm-audit       — session efficiency report\n  /tm-cost        — context usage" }
   })
 
   // ── /tm list ──────────────────────────────────────────────────────────────
@@ -374,8 +395,24 @@ export const register: Register = (on, options) => {
     const root = await read($, projectRootAtom)
     const slug = await read($, activeTaskSlug)
     const spec = slug ? await loadSpec((p) => $.fs.read(p), root, slug) : null
+    const auto = effectiveAutonomy(spec, (await read($, configAtom)).autonomy)
     const specLine = spec ? `\n${formatSpecStatus(spec)}` : ""
-    return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}${specLine}\nContext: ${pct}%` }
+    const autoLine = `\nAutonomy: ${auto}`
+    return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}${specLine}\nContext: ${pct}%${autoLine}` }
+  })
+
+  // ── /tm next ──────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-next" }, async ($, _e) => {
+    const root = await read($, projectRootAtom)
+    const slug = await read($, activeTaskSlug)
+    if (!slug) return { text: "No active task." }
+    const read_ = (p: string) => $.fs.read(p)
+    const task = await loadTask(read_, root, slug)
+    if (!task) return { text: "Task file not found." }
+    const spec = await loadSpec(read_, root, slug)
+    const auto = effectiveAutonomy(spec, (await read($, configAtom)).autonomy)
+    return { text: formatNext(task, nextSteps(task, await loadStepDetails(read_, root, task), spec), auto) }
   })
 
   // ── /tm done ──────────────────────────────────────────────────────────────
@@ -388,6 +425,12 @@ export const register: Register = (on, options) => {
     const task = await loadTask((p) => $.fs.read(p), root, slug)
     if (!task) return { text: "Task file not found." }
 
+    const cfg0 = await read($, configAtom)
+    const auto = effectiveAutonomy(await loadSpec((p) => $.fs.read(p), root, slug), cfg0.autonomy)
+    if (auto !== "guided") {
+      return { text: `Autonomy is ${auto}: close steps with \`tm done --evidence <file|->\` so checks re-run and every acceptance item has proof.` }
+    }
+
     const id    = await read($, activeTaskId)
     const stepN = await read($, activeStepN)
     if (id) await doWriteHandoff($, root, slug, id, stepN)
@@ -395,6 +438,8 @@ export const register: Register = (on, options) => {
     const now     = new Date().toISOString().slice(0, 10)
     const updated = markStepDone(task, task.activeStep, now)
     await saveTask((p) => $.fs.read(p), (p, d) => $.fs.write(p, d), root, updated)
+    await appendEvents((p) => $.fs.read(p), (p, d) => $.fs.write(p, d), root, slug,
+      statusEvents(task, updated, new Date().toISOString(), "/tm-done"))
 
     const nextStep = updated.steps.find(s => s.status === "active")
     update($, activeStepN, () => updated.activeStep)
@@ -635,6 +680,7 @@ Propose the full step list (replace or refine existing steps as needed).`
         `  stepModel          ${cfg.stepModel}`,
         `  auditMode          ${cfg.auditMode}`,
         `  ghIssues           ${cfg.ghIssues}`,
+        `  autonomy           ${cfg.autonomy}  (guided | auto-step | auto-task; a task's spec can override)`,
         "",
         `  stored at ~/.claude/tasks/.tm-config.json`,
       ]
@@ -654,6 +700,7 @@ Propose the full step list (replace or refine existing steps as needed).`
     let newVal: string | number | boolean = raw
     if (typeof defVal === "number")  newVal = Number(raw)
     if (typeof defVal === "boolean") newVal = raw === "true" || raw === "1" || raw === "on"
+    if (key === "autonomy" && !isAutonomy(raw)) return { text: `autonomy must be one of: ${AUTONOMY_LEVELS.join(", ")}` }
 
     const updated = { ...cfg, [key as keyof TmConfig]: newVal } as TmConfig
     update($, configAtom, () => updated)

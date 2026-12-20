@@ -15,7 +15,7 @@ No version bump is needed after a change: Claude Code reads the plugin straight 
 The `tm` CLI is compiled separately:
 
 ```
-deno compile --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx --output ~/.local/bin/tm ~/.dotfiles/bin/tm.ts
+deno compile --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh --allow-net=localhost --output ~/.local/bin/tm ~/.dotfiles/bin/tm.ts
 ```
 
 ## Layout
@@ -31,7 +31,8 @@ deno test --allow-all bin/tm-plugin/tm-core/ bin/tm-rich/
 ## What it does
 
 - `/tm new "task name"` — Claude drafts steps, you approve, task starts
-- `/tm done` — marks step complete, writes a handoff doc, advances to next step
+- `/tm done` — marks step complete, writes a handoff doc, advances to next step (guided mode)
+- `/tm next` — steps that can start now, and why the others wait
 - `/tm list` — shows open tasks with step progress bar
 - `/tm status` — current task + step + context usage %
 - `/tm handoff` — write handoff doc manually (decisions, traps, files touched, next-step prompt)
@@ -46,6 +47,20 @@ Every task has a `spec.md` next to `task.md`: Goal, Non-goals, Constraints, Deci
 - `tm spec ask <text>` and `tm spec stop <line>` add a question and set the stop line. In a session: `/tm-spec` with the same subcommands.
 
 Steps can carry `deps` (default: the previous step), `owns` (paths it may edit), `checks` (commands that must pass), `gate` (`none`, `review`, `human`), `model` and `agent`. Set them in `tm new --from-stdin` JSON or `tm step <n> --from-stdin`; `tm step <n>` shows them. `/tm-plan` proposes them along with open questions.
+
+## Autonomy and evidence
+
+`autonomy` decides who closes a step: `guided` (default, you run `/tm done`), `auto-step` (Claude closes it with evidence, then stops) or `auto-task` (Claude also starts the next ready step). Set it with `/tm-config autonomy <level>`, or per task with `tm spec autonomy <level|default>`; the spec wins.
+
+- `tm next [--json]` lists ready steps (deps done, spec approved, no open questions, no `owns` overlap with a running step) and says why the rest wait.
+- `tm done [<n>] --evidence <file|->` re-runs the step's checks in the project root and writes `step-N.evidence.md`. A failing check keeps the step open. In auto modes evidence is required, and every acceptance item needs a proof:
+
+  ```json
+  {"acceptance":[{"item":"tests pass","proof":"deno test: 129 passed"}],"unverified":["Mac compile"],"notes":"..."}
+  ```
+
+- A step with `gate: review` or `human` goes to `review` (`?`) after `tm done` in auto modes, and dependents wait until `tm accept [<n>]`.
+- Every status change, spec approval, answer and evidence lands in `events.jsonl` next to `task.md`, one JSON line each.
 
 ## Session health
 
@@ -79,3 +94,4 @@ Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.opt
 | `stepModel` | `sonnet` | Model for step planner |
 | `auditMode` | `badge` | Audit verbosity |
 | `ghIssues` | `false` | Link to GitHub Issues |
+| `autonomy` | `guided` | `guided`, `auto-step` or `auto-task` (a task's spec can override) |
