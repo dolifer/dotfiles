@@ -1,5 +1,7 @@
 // tm-core/analyse.ts — JSONL session analyser for tm analyse
 
+import { isSleepWait } from "../tm-plugin/tm-core/audit.ts"
+
 export type ToolCall = {
   toolUseId: string
   name: string
@@ -42,7 +44,7 @@ export type SessionSummary = {
   topTools: Array<{ tool: string; count: number }>
   wastePatterns: WastePattern[]
   taskRefs: string[]    // TM-NNN ids found in user messages or tool inputs
-  compacted: boolean    // session was compacted (derived-from event present)
+  compacted: boolean    // session was compacted (compact boundary or derived-from via compact)
 }
 
 // ── JSONL parsing ─────────────────────────────────────────────────────────────
@@ -53,6 +55,24 @@ export function parseJsonl(raw: string): JsonlEvent[] {
   return raw.split("\n")
     .filter(l => l.trim())
     .flatMap(l => { try { return [JSON.parse(l)] } catch { return [] } })
+}
+
+function toolCallsOf(ev: JsonlEvent): ToolCall[] {
+  const timestamp = ev.timestamp
+  if (typeof timestamp !== "string") return []
+  if (ev.type === "call-started") {
+    return [{
+      toolUseId: ev.toolUseId as string,
+      name: ev.name as string,
+      input: (ev.input ?? {}) as Record<string, unknown>,
+      timestamp,
+    }]
+  }
+  const content = (ev.message as { content?: unknown } | undefined)?.content
+  if (ev.type !== "assistant" || !Array.isArray(content)) return []
+  return content.filter(b => b?.type === "tool_use").map(b => ({
+    toolUseId: b.id, name: b.name, input: b.input ?? {}, timestamp,
+  }))
 }
 
 // ── Session summary extraction ────────────────────────────────────────────────
@@ -67,7 +87,7 @@ export function extractSessionSummary(events: JsonlEvent[]): SessionSummary {
   let compacted = false
   const timestamps: string[] = []
   const toolCalls: ToolCall[] = []
-  const toolResults = new Map<string, number>()  // toolUseId → durationMs
+  const seenCalls = new Set<string>()
   const taskRefs = new Set<string>()
   const turns: Array<{ durationMs: number; messageCount: number; ts: string }> = []
   let totalPromptTokens = 0
@@ -80,22 +100,21 @@ export function extractSessionSummary(events: JsonlEvent[]): SessionSummary {
       aiTitle = ev.aiTitle as string
     }
 
+    // Remote Control sessions start with a derived-from via "launch": only "compact" counts
     if (type === "derived-from") {
-      compacted = true
+      const sources = (ev.sessions ?? []) as Array<{ via?: string }>
+      if (sources.some(s => s.via === "compact")) compacted = true
     }
+    if (type === "system" && ev.subtype === "compact_boundary") compacted = true
 
-    if (type === "call-started") {
-      const ts = ev.timestamp as string
-      timestamps.push(ts)
-      toolCalls.push({
-        toolUseId: ev.toolUseId as string,
-        name: ev.name as string,
-        input: (ev.input ?? {}) as Record<string, unknown>,
-        timestamp: ts,
-      })
-      // scan input for task refs
-      const inputStr = JSON.stringify(ev.input ?? "")
-      for (const m of inputStr.matchAll(TASK_ID_RE)) taskRefs.add(m[0])
+    // call-started exists only in newer transcripts and misses some calls;
+    // tool_use blocks are in all of them. Read both, count each id once.
+    for (const call of toolCallsOf(ev)) {
+      if (seenCalls.has(call.toolUseId)) continue
+      seenCalls.add(call.toolUseId)
+      timestamps.push(call.timestamp)
+      toolCalls.push(call)
+      for (const m of JSON.stringify(call.input).matchAll(TASK_ID_RE)) taskRefs.add(m[0])
     }
 
     if (type === "system" && (ev.subtype as string) === "turn_duration") {
@@ -124,6 +143,8 @@ export function extractSessionSummary(events: JsonlEvent[]): SessionSummary {
       }
     }
   }
+
+  toolCalls.sort((a, b) => a.timestamp.localeCompare(b.timestamp))
 
   // ── annotate tool call durations ────────────────────────────────────────────
   // The JSONL doesn't store result times directly; approximate from next call-started
@@ -243,14 +264,21 @@ function detectWastePatterns(calls: ToolCall[]): WastePattern[] {
     const pollExamples: string[] = []
     for (const [sig, indices] of sigCounts) {
       if (indices.length >= 3) {
-        pollExamples.push(`"${sig}" called ${indices.length}× at calls #${indices.slice(0,3).join(", ")}…`)
+        pollExamples.push(`"${sig.slice(0, 200)}" called ${indices.length}× at calls #${indices.slice(0,3).join(", ")}…`)
       }
     }
+    let total = pollExamples.reduce((n, ex) => {
+      const m = ex.match(/called (\d+)×/)
+      return n + (m ? parseInt(m[1]) : 0)
+    }, 0)
+    // a command already counted above as repeated is not counted again
+    calls.forEach((c, i) => {
+      if (c.name !== "Bash" || !isSleepWait(c.input.command as string ?? "")) return
+      if ((sigCounts.get(callSignature(c))?.length ?? 0) >= 3) return
+      total++
+      pollExamples.push(`Bash sleep-wait at call #${i}: "${(c.input.description ?? c.input.command) as string}"`.slice(0, 200))
+    })
     if (pollExamples.length) {
-      const total = pollExamples.reduce((n, ex) => {
-        const m = ex.match(/called (\d+)×/)
-        return n + (m ? parseInt(m[1]) : 0)
-      }, 0)
       patterns.push({ kind: "poll-loop", count: total, examples: pollExamples.slice(0, 5) })
     }
   }
@@ -258,14 +286,10 @@ function detectWastePatterns(calls: ToolCall[]): WastePattern[] {
   return patterns
 }
 
+/** The whole input, so calls that differ only past a prefix stay distinct. Bash's free-text description is ignored. */
 function callSignature(c: ToolCall): string {
-  // Only flag truly identical calls — include enough input detail to disambiguate
-  if (c.name === "Bash") return `Bash:${(c.input.command as string ?? "").trim().slice(0, 200)}`
-  if (c.name === "Read") return `Read:${c.input.file_path ?? c.input.path ?? ""}:${c.input.offset ?? ""}:${c.input.limit ?? ""}`
-  if (c.name === "Edit") return `Edit:${c.input.file_path ?? ""}:${(c.input.old_string as string ?? "").slice(0, 40)}`
-  if (c.name === "Write") return `Write:${c.input.file_path ?? ""}:${(c.input.content as string ?? "").slice(0, 40)}`
-  // For MCP tools, use the full input fingerprint
-  return `${c.name}:${JSON.stringify(c.input).slice(0, 80)}`
+  if (c.name === "Bash") return `Bash:${(c.input.command as string ?? "").trim()}`
+  return `${c.name}:${JSON.stringify(c.input)}`
 }
 
 function shorten(p: string): string {

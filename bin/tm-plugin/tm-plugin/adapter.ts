@@ -2,14 +2,15 @@
 // Plugin rules: cannot import Node APIs; cannot pass $.fs as an object value.
 // Solution: each function takes (read, write, stat) as individual callbacks.
 
-import type { Task, Index, IndexEntry, TaskPaths } from "../tm-core/types"
+import type { Task, Index, IndexEntry, TaskPaths, StepDetail } from "../tm-core/types"
 import {
   parseTask, parseIndex, serialiseTask, serialiseIndex,
   taskPaths, indexEntryFrom, upsertIndexEntry,
   currentFilePath, globalCurrentPath,
+  parseStepDetail,
 } from "../tm-core/store"
 
-export type { Task, Index, IndexEntry, TaskPaths }
+export type { Task, Index, IndexEntry, TaskPaths, StepDetail }
 export { taskPaths, indexEntryFrom, upsertIndexEntry }
 
 type ReadFn  = (path: string) => Promise<string>
@@ -114,7 +115,7 @@ export async function resolveActiveTask(
   // 2. global .current (cross-repo)
   const globalId = await readGlobalCurrent(read, home)
   if (globalId) {
-    const globalIdx = await loadIndex(read, home + "/.claude")
+    const globalIdx = await loadIndex(read, home)
     const entry = globalIdx.tasks.find(t => t.id === globalId || t.slug === globalId)
     if (entry) {
       const task = await loadTask(read, resolveRoot(entry.projectRoot), entry.slug)
@@ -124,6 +125,25 @@ export async function resolveActiveTask(
 
   // 3. first active task in project index (legacy fallback)
   return activeTask(read, root)
+}
+
+// ── Step detail ──────────────────────────────────────────────────────────────
+
+export async function loadStepDetail(
+  read: ReadFn, root: string, slug: string, stepN: number,
+): Promise<StepDetail | null> {
+  const raw = await safeRead(read, taskPaths(root, slug).stepDetailMd(stepN))
+  return raw ? parseStepDetail(raw) : null
+}
+
+export async function appendStepNote(
+  read: ReadFn, write: WriteFn, root: string, slug: string, stepN: number,
+  note: string, ts: string,
+): Promise<void> {
+  const path = taskPaths(root, slug).stepDetailMd(stepN)
+  const existing = await safeRead(read, path) ?? ""
+  const separator = existing.includes("## Notes") ? "" : "\n\n## Notes"
+  await write(path, existing.trimEnd() + `${separator}\n- ${ts}: ${note}\n`)
 }
 
 // ── Handoff ───────────────────────────────────────────────────────────────────

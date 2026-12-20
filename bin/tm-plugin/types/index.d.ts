@@ -12,9 +12,6 @@ declare module 'claude-code' {
       contextPct:         number
       healthBlocked:      boolean
       healthDeferredOnce: boolean
-      auditReReads:       number
-      auditRedundantCmds: number
-      auditPollingCalls:  number
       paneOpen:           boolean
       config:             {
         adhdMode:           string

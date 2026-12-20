@@ -11,6 +11,16 @@ export type Step = {
   readonly costUsd?: number
 }
 
+// Rich step detail — stored in step-N.md alongside task.md, optional
+export type StepDetail = {
+  readonly step: number       // matches Step.n
+  readonly task: string       // task id
+  readonly title: string      // mirrors Step.title for self-contained reads
+  readonly body?: string      // what this step involves / implementation notes
+  readonly acceptance: readonly string[]  // [ ] checklist items
+  readonly refs: readonly string[]        // URLs, RFC numbers, file paths
+}
+
 export type TaskStatus = "active" | "done" | "paused" | "abandoned"
 
 export type Task = {
@@ -51,10 +61,59 @@ export type Handoff = {
   readonly task: string        // task id
   readonly step: number        // step number this handoff covers
   readonly updated: string     // ISO date
+  readonly sessionId?: string  // Claude Code session ID that wrote this handoff
   readonly decisions: readonly string[]
   readonly traps: readonly string[]
   readonly filesTouched: readonly string[]
   readonly nextStepPrompt: string
+}
+
+// ── Session tracking ──────────────────────────────────────────────────────────
+
+export type SessionRef = {
+  readonly sessionId: string   // Claude Code session UUID
+  readonly startedAt: string   // ISO timestamp
+  readonly projectRoot: string // cwd when session touched this task
+  readonly steps: readonly number[]  // which step numbers were active
+  readonly note?: string       // "new" | "resume" | "done" | free text
+}
+
+// Stored at <task-dir>/sessions.json
+export type SessionLog = {
+  readonly version: 1
+  readonly task: string        // task id
+  readonly sessions: readonly SessionRef[]
+}
+
+// ── Review comments ──────────────────────────────────────────────────────────
+
+export type ThreadStatus = "open" | "resolved" | "wontfix" | "orphaned"
+
+export type ThreadMessage = {
+  readonly role: "user" | "claude"
+  readonly ts: string        // "2026-12-17 14:22"
+  readonly text: string
+}
+
+// Anchor: quote + section. Re-matched on each HTML load via fuzzy text search.
+export type ThreadAnchor = {
+  readonly quote: string     // exact selected text at time of creation
+  readonly section: string   // e.g. "step-6", "desc", "handoff"
+  readonly quoteHead: string // first 20 chars — fast pre-filter
+}
+
+export type Thread = {
+  readonly id: string        // e.g. "t-1734441762843"
+  readonly anchor: ThreadAnchor
+  readonly status: ThreadStatus
+  readonly created: string   // ISO ts
+  readonly messages: readonly ThreadMessage[]
+}
+
+export type ReviewComments = {
+  readonly version: 1
+  readonly task: string      // task id
+  readonly threads: readonly Thread[]
 }
 
 // Path helpers — resolved at runtime, never stored
@@ -64,4 +123,6 @@ export type TaskPaths = {
   readonly handoffMd: string   // .../handoff.md
   readonly contextDir: string  // .../context/
   readonly indexJson: string   // <root>/.claude/tasks/index.json
+  readonly commentsJson: string // .../comments.json
+  stepDetailMd: (n: number) => string  // .../step-N.md
 }

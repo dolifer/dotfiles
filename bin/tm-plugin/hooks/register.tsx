@@ -6,6 +6,8 @@ import {
   loadStepDetail, appendStepNote,
 } from "../tm-plugin/adapter"
 import { markStepDone, serialiseHandoff, nextTaskId, makeSlug } from "../tm-core/store"
+import { auditCalls, formatAudit } from "../tm-core/audit"
+import type { AuditCall } from "../tm-core/audit"
 import type { Task, StepDetail } from "../tm-core/types"
 
 // ── State atoms ───────────────────────────────────────────────────────────────
@@ -20,7 +22,6 @@ const projectRootAtom = atom({ plugin: "tm", key: "projectRoot" } as const,     
 const contextPct      = atom({ plugin: "tm", key: "contextPct" } as const,      0)
 const healthBlocked   = atom({ plugin: "tm", key: "healthBlocked" } as const,   false)
 const healthDeferred  = atom({ plugin: "tm", key: "healthDeferredOnce" } as const, false)
-const auditReReads    = atom({ plugin: "tm", key: "auditReReads" } as const,    0)
 const paneOpen        = atom({ plugin: "tm", key: "paneOpen" } as const,        false)
 
 // ── ADHD rules ────────────────────────────────────────────────────────────────
@@ -354,6 +355,7 @@ export const register: Register = (on, options) => {
 
     if (updated.status === "done") {
       let extra = ""
+      const cfg = await read($, configAtom)
       if (task.ghIssue && cfg.ghIssues === true) {
         try {
           const { exitCode } = await $.process.run(["gh", "issue", "close", String(task.ghIssue)], { cwd: root })
@@ -540,9 +542,13 @@ Propose the full step list (replace or refine existing steps as needed).`
   // ── /tm audit ─────────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-audit" }, async ($, _e) => {
-    const reReads = await read($, auditReReads)
-    if (!reReads) return { text: "No audit findings this session." }
-    return { text: `Session audit:\n  Re-reads after edit: ${reReads}` }
+    const messages = await $.session.messages()
+    const calls = messages.flatMap(m => m.toolUses).map((t): AuditCall => ({
+      name: t.tool,
+      input: (t.input ?? {}) as Record<string, unknown>,
+      isError: t.isError,
+    }))
+    return { text: formatAudit(auditCalls(calls), calls.length) }
   })
 
   // ── /tm cost ──────────────────────────────────────────────────────────────
