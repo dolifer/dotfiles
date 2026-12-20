@@ -594,3 +594,73 @@ Deno.test("[auto-step] evidence, failing checks, acceptance proofs and review ga
   assert(events.includes("spec.approved") && events.includes("evidence") && events.includes("step.status"))
   await Deno.remove(root, { recursive: true })
 })
+
+// ── [run] coordinator loop via the CLI: dispatch, resume, worker guard, ask/answer, stop line ─
+
+Deno.test("[run] a two-step task runs to stop line local; restarts start nothing twice", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+  const tmPath = new URL("../../tm.ts", import.meta.url).pathname
+  const tmIn = async (input: string, extra: Record<string, string>, ...a: string[]) => {
+    const p = new Deno.Command("deno", {
+      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh",
+        "--allow-net=localhost", tmPath, ...a],
+      stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(extra),
+    }).spawn()
+    const w = p.stdin.getWriter()
+    await w.write(new TextEncoder().encode(input))
+    await w.close()
+    const { code, stdout, stderr } = await p.output()
+    return { code, out: new TextDecoder().decode(stdout), err: new TextDecoder().decode(stderr) }
+  }
+  const worker = (input: string, ...a: string[]) => tmIn(input, { TM_ROLE: "worker" }, ...a)
+  const tm = (...a: string[]) => runTm(root, "s", ...a)
+
+  const payload = JSON.stringify({
+    title: "Run sample", body: "Two files",
+    spec: { stopLine: "local" },
+    steps: [
+      { title: "Make a", owns: ["a.txt"], checks: ["test -f a.txt"], acceptance: ["a exists"], deps: [] },
+      { title: "Make b", owns: ["b.txt"], checks: ["test -f b.txt"], acceptance: ["b exists"], deps: [] },
+    ],
+  })
+  assertEquals((await tmIn(payload, {}, "new", "--from-stdin")).code, 0)
+  assertEquals((await tm("spec", "stop", "local")).code, 0)
+  assertEquals((await tm("spec", "autonomy", "auto-task")).code, 0)
+  assertEquals((await tm("spec", "approve")).code, 0)
+
+  const first = JSON.parse((await tm("run", "--json")).out)
+  assertEquals(first.dispatch.map((d: { id: string }) => d.id), ["TM-001-s1-a1", "TM-001-s2-a1"])
+  assertEquals(first.permits.push, false)
+  const again = JSON.parse((await tm("run", "--json")).out)
+  assertEquals([again.dispatch.length, again.inFlight.length], [0, 2], "a restart starts nothing twice")
+
+  assertEquals((await worker("", "run")).code, 1, "a worker cannot start a nested run")
+  const brief = await tm("brief", "1")
+  assertStringIncludes(brief.out, "TM_ROLE=worker tm done 1 --evidence -")
+  assertStringIncludes(brief.out, "Edit only: a.txt")
+
+  // step 1 finishes; step 2 asks, gets an answer, and is started again as attempt 2
+  await Deno.writeTextFile(`${root}/a.txt`, "")
+  const proof = (item: string) => JSON.stringify({ acceptance: [{ item, proof: "test -f" }], notes: `${item} done` })
+  assertEquals((await worker(proof("a exists"), "done", "1", "--evidence", "-")).code, 0)
+  assertEquals((await worker("", "ask", "2", "Which", "name?")).code, 0)
+  const asked = JSON.parse((await tm("run", "--json")).out)
+  assertEquals([asked.stop.kind, asked.questions[0].question], ["blocked", "Which name?"])
+  assertEquals((await tm("ask", "2", "--answer", "b.txt")).code, 0)
+  const resumed = JSON.parse((await tm("run", "--json")).out)
+  assertEquals(resumed.dispatch.map((d: { id: string }) => d.id), ["TM-001-s2-a2"])
+  assertStringIncludes((await tm("brief", "2")).out, "A: b.txt")
+
+  await Deno.writeTextFile(`${root}/b.txt`, "")
+  assertEquals((await worker(proof("b exists"), "done", "2", "--evidence", "-")).code, 0)
+  const endRun = await tm("run", "TM-001", "--json")
+  assertEquals(endRun.code, 0, endRun.err)
+  const end = JSON.parse(endRun.out)
+  assertEquals(end.stop.kind, "done")
+  assertStringIncludes(end.stop.reason, "never push")
+
+  const events = (await Deno.readTextFile(`${root}/.claude/tasks/TM-001-run-sample/events.jsonl`)).trim().split("\n").map(l => JSON.parse(l))
+  assertEquals(events.filter(e => e.type === "run.dispatch").length, 3)
+  await Deno.remove(root, { recursive: true })
+})

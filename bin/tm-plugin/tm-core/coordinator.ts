@@ -1,0 +1,239 @@
+// tm-core/coordinator.ts — what `tm run` does next, as a pure function of the task folder.
+// The coordinator (a Claude session following /tm-run, later Orca) only executes what this decides:
+// which steps to hand to workers, what is still in flight, and when to stop.
+// Everything is rebuilt from task.md, the step files, spec.md and events.jsonl, so a run that was
+// interrupted resumes without starting anything twice.
+
+import type { Autonomy, Spec, StepDetail, StopLine, Task, TmEvent } from "./types.ts"
+import { nextSteps } from "./graph.ts"
+
+export const DEFAULT_MAX_PARALLEL = 3
+// ~2,000 tokens at ~4 characters a token
+export const BRIEF_MAX_CHARS = 8000
+
+// ── stop line ────────────────────────────────────────────────────────────────
+
+export type StopPermits = {
+  readonly runSteps: boolean
+  readonly commit: boolean
+  readonly push: boolean
+  readonly openPr: boolean
+  readonly merge: boolean
+}
+
+// What the stop line allows. Nothing past it, ever: `local` never pushes, `pr` never merges.
+export function stopLinePermits(line: StopLine): StopPermits {
+  switch (line) {
+    case "plan":   return { runSteps: false, commit: false, push: false, openPr: false, merge: false }
+    case "local":  return { runSteps: true,  commit: true,  push: false, openPr: false, merge: false }
+    case "pr":     return { runSteps: true,  commit: true,  push: true,  openPr: true,  merge: false }
+    case "merged": return { runSteps: true,  commit: true,  push: true,  openPr: true,  merge: true }
+  }
+}
+
+export function permitsLine(p: StopPermits): string {
+  const yes = (["commit", "push", "openPr", "merge"] as const).filter(k => p[k])
+  const no = (["commit", "push", "openPr", "merge"] as const).filter(k => !p[k])
+  const name = (k: string) => k === "openPr" ? "open a PR" : k
+  return [
+    yes.length ? `allowed: ${yes.map(name).join(", ")}` : "",
+    no.length ? `never: ${no.map(name).join(", ")}` : "",
+  ].filter(Boolean).join("; ")
+}
+
+// ── dispatch records ─────────────────────────────────────────────────────────
+
+export type DispatchRecord = { readonly step: number; readonly id: string; readonly attempt: number; readonly ts: string }
+
+// Latest dispatch per step, from events.jsonl
+export function dispatches(events: readonly TmEvent[]): Map<number, DispatchRecord> {
+  const out = new Map<number, DispatchRecord>()
+  for (const e of events) {
+    if (e.type !== "run.dispatch" || e.step === undefined || !e.id) continue
+    out.set(e.step, { step: e.step, id: e.id, attempt: e.attempt ?? 1, ts: e.ts })
+  }
+  return out
+}
+
+export function dispatchId(task: string, step: number, attempt: number): string {
+  return `${task}-s${step}-a${attempt}`
+}
+
+// Last note of an event type per step (the open question of a blocked step, the reason of a failed one)
+function lastNote(events: readonly TmEvent[], type: TmEvent["type"]): Map<number, string> {
+  const out = new Map<number, string>()
+  for (const e of events) if (e.type === type && e.step !== undefined) out.set(e.step, e.note ?? "")
+  return out
+}
+
+// ── the decision ─────────────────────────────────────────────────────────────
+
+export type Dispatch = {
+  readonly n: number
+  readonly title: string
+  readonly id: string
+  readonly attempt: number
+  readonly agent?: string
+  readonly model?: string
+}
+
+export type InFlight = { readonly n: number; readonly title: string; readonly id?: string; readonly since?: string }
+
+export type StopKind = "autonomy" | "plan" | "done" | "gate" | "blocked"
+
+export type RunPlan = {
+  readonly task: string
+  readonly autonomy: Autonomy
+  readonly stopLine: StopLine
+  readonly permits: StopPermits
+  readonly dispatch: readonly Dispatch[]
+  readonly inFlight: readonly InFlight[]
+  readonly review: readonly number[]
+  readonly questions: readonly { readonly n: number; readonly question: string }[]
+  readonly failed: readonly { readonly n: number; readonly reason: string }[]
+  readonly waiting: readonly { readonly n: number; readonly reason: string }[]
+  readonly stop?: { readonly kind: StopKind; readonly reason: string }
+}
+
+export type RunOptions = { readonly autonomy: Autonomy; readonly maxParallel?: number }
+
+export function decideRun(
+  task: Task,
+  details: ReadonlyMap<number, StepDetail | null>,
+  spec: Spec | null,
+  events: readonly TmEvent[],
+  opts: RunOptions,
+): RunPlan {
+  const stopLine: StopLine = spec?.stopLine ?? "pr"
+  const permits = stopLinePermits(stopLine)
+  const next = nextSteps(task, details, spec)
+  const sent = dispatches(events)
+  const asks = lastNote(events, "step.ask")
+  const fails = lastNote(events, "step.fail")
+  const title = (n: number) => task.steps.find(s => s.n === n)?.title ?? ""
+
+  const inFlight: InFlight[] = task.steps.filter(s => s.status === "running").map(s => {
+    const d = sent.get(s.n)
+    return { n: s.n, title: s.title, ...(d ? { id: d.id, since: d.ts } : {}) }
+  })
+  const review = task.steps.filter(s => s.status === "review").map(s => s.n)
+  const questions = task.steps.filter(s => s.status === "blocked").map(s => ({ n: s.n, question: asks.get(s.n) ?? "" }))
+  const failed = task.steps.filter(s => s.status === "failed").map(s => ({ n: s.n, reason: fails.get(s.n) ?? "" }))
+  const waiting = next.waiting.map(w => ({ n: w.n, reason: w.reason }))
+  const base = { task: task.id, autonomy: opts.autonomy, stopLine, permits, inFlight, review, questions, failed, waiting }
+  const stopped = (kind: StopKind, reason: string): RunPlan => ({ ...base, dispatch: [], stop: { kind, reason } })
+
+  if (opts.autonomy !== "auto-task") {
+    return stopped("autonomy", `autonomy is ${opts.autonomy}: tm run needs auto-task (tm spec autonomy auto-task)`)
+  }
+  if (next.done) {
+    const tail = stopLine === "local" ? "stop line local: commit, never push"
+      : stopLine === "pr" ? "stop line pr: open the PR, then stop; merging is the user's"
+      : stopLine === "merged" ? "stop line merged: the PR may merge once review passes"
+      : "stop line plan"
+    return stopped("done", `all steps done; ${tail}`)
+  }
+  if (!permits.runSteps) return stopped("plan", "stop line plan: planning only, no step runs")
+
+  const slots = Math.max(0, (opts.maxParallel ?? DEFAULT_MAX_PARALLEL) - inFlight.length)
+  const dispatch: Dispatch[] = next.ready.slice(0, slots).map(r => {
+    const attempt = (sent.get(r.n)?.attempt ?? 0) + 1
+    return {
+      n: r.n, title: r.title, id: dispatchId(task.id, r.n, attempt), attempt,
+      ...(r.agent ? { agent: r.agent } : {}),
+      ...(r.model ? { model: r.model } : {}),
+    }
+  })
+  if (dispatch.length || inFlight.length) return { ...base, dispatch }
+
+  if (review.length) return stopped("gate", `step ${review.join(", ")} waits for review: tm accept <n>`)
+  const reason = next.blocker
+    || (questions.length ? `step ${questions.map(q => q.n).join(", ")} asked a question: tm ask <n> --answer <text>` : "")
+    || (failed.length ? `step ${failed.map(f => f.n).join(", ")} failed: fix it, then tm run --retry <n>` : "")
+    || `nothing can start: ${waiting.map(w => `step ${w.n} ${w.reason}`).join("; ") || title(task.activeStep)}`
+  return stopped("blocked", reason)
+}
+
+// ── human view ───────────────────────────────────────────────────────────────
+
+export function formatRun(plan: RunPlan): string {
+  const lines = [`${plan.task} · ${plan.autonomy} · stop line ${plan.stopLine} (${permitsLine(plan.permits)})`]
+  for (const d of plan.dispatch) {
+    lines.push(`▶ start step ${d.n}: ${d.title}  [${d.id}${d.agent ? `, agent ${d.agent}` : ""}${d.model ? `, model ${d.model}` : ""}]`)
+    lines.push(`    brief: tm brief ${d.n}`)
+  }
+  for (const f of plan.inFlight) lines.push(`◐ step ${f.n} running${f.id ? ` (${f.id} since ${f.since})` : ""}`)
+  for (const n of plan.review) lines.push(`? step ${n} waits for review: tm accept ${n}`)
+  for (const q of plan.questions) lines.push(`! step ${q.n} asks: ${q.question}  → tm ask ${q.n} --answer <text>`)
+  for (const f of plan.failed) lines.push(`✗ step ${f.n} failed: ${f.reason}  → tm run --retry ${f.n}`)
+  if (plan.stop) lines.push(`■ stop: ${plan.stop.reason}`)
+  return lines.join("\n")
+}
+
+// ── worker brief ─────────────────────────────────────────────────────────────
+
+// Text under a "## <heading>" up to the next "## " heading
+export function section(md: string, heading: string): string {
+  const m = md.match(new RegExp(`(?:^|\\n)## ${heading}\\n([\\s\\S]*?)(?=\\n## |$)`))
+  const text = m ? m[1].trim() : ""
+  return text === "(none)" ? "" : text
+}
+
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, max - 1).trimEnd() + "…"
+}
+
+export type BriefInput = {
+  readonly task: Task
+  readonly step: number
+  readonly detail: StepDetail | null
+  readonly spec: Spec | null
+  readonly stepNotes?: string                                       // "## Notes" of step-N.md (questions and answers)
+  readonly deps?: readonly { readonly n: number; readonly title: string; readonly evidence: string }[]
+}
+
+// A self-contained brief: a worker starts fresh and reads nothing else to begin.
+export function buildBrief(input: BriefInput): string {
+  const { task, step, detail, spec } = input
+  const title = task.steps.find(s => s.n === step)?.title ?? detail?.title ?? `step ${step}`
+  const permits = stopLinePermits(spec?.stopLine ?? "pr")
+  const tm = "TM_ROLE=worker tm"
+  const out: string[] = [
+    `# Worker brief: ${task.id} step ${step} — ${title}`,
+    "",
+    `You are a tm worker for task "${task.title}". Do this step only; other steps belong to other workers.`,
+  ]
+
+  if (spec?.goal) out.push("", "## Goal", clip(spec.goal, 800))
+  if (spec?.constraints.length) out.push("", "## Constraints", ...spec.constraints.slice(0, 10).map(c => `- ${clip(c, 200)}`))
+  if (spec?.decisions.length) {
+    out.push("", "## Decisions", ...spec.decisions.slice(-8).map(d => `- ${clip(d.text, 200)}`))
+  }
+
+  out.push("", "## This step")
+  if (detail?.body) out.push(clip(detail.body, 1500))
+  if (detail?.acceptance.length) out.push("", "Acceptance (each needs a proof):", ...detail.acceptance.map(a => `- ${a}`))
+  out.push("", detail?.owns?.length ? `Edit only: ${detail.owns.join(", ")}` : "Edit only what this step needs.")
+  if (detail?.checks?.length) out.push(`Checks that must pass: ${detail.checks.map(c => "`" + c + "`").join(", ")}`)
+  if (detail?.refs.length) out.push(`References: ${detail.refs.join(", ")}`)
+
+  const deps = (input.deps ?? []).filter(d => d.evidence.trim())
+  if (deps.length) {
+    out.push("", "## From earlier steps")
+    for (const d of deps) out.push(`- step ${d.n} (${d.title}): ${clip(d.evidence.replace(/\s*\n\s*/g, " "), 500)}`)
+  }
+  if (input.stepNotes?.trim()) out.push("", "## Notes and answers so far", clip(input.stepNotes.trim(), 1000))
+
+  const finish = [
+    "",
+    "## Finish",
+    `1. Run the checks yourself until they pass. Stop line ${spec?.stopLine ?? "pr"}: ${permitsLine({ ...permits, push: false, openPr: false, merge: false })}. Workers never push, open PRs or merge; the coordinator does that.`,
+    `2. Pipe evidence to \`${tm} done ${step} --evidence -\`: {"acceptance":[{"item":"<criterion>","proof":"<output, file:line or test>"}],"unverified":["..."],"notes":"what the next step should know"}. tm re-runs the checks; on a failure fix it and run done again.`,
+    `3. A decision only the user can make: \`${tm} ask ${step} "<question>"\`, then stop.`,
+    `4. Cannot finish: \`${tm} fail ${step} "<reason>"\`, then stop.`,
+    "Never run tm run, tm accept or another step's commands. Reply with one line: done, asked or failed, and why.",
+  ].join("\n")
+
+  // the finish protocol always survives; context above it is clipped to fit the budget
+  return clip(out.join("\n"), BRIEF_MAX_CHARS - finish.length) + finish
+}

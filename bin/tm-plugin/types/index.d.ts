@@ -24,6 +24,7 @@ declare module 'claude-code' {
         auditMode:          string
         ghIssues:           boolean
         autonomy:           "guided" | "auto-step" | "auto-task"
+        maxParallel:        number
       }
     }
   }
