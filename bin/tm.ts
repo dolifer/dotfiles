@@ -16,6 +16,11 @@ import {
 } from "./tm-plugin/tm-core/store.ts"
 import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-plugin/tm-core/types.ts"
 import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
+import {
+  parseSpec, serialiseSpec, emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine,
+  isStopLine, formatSpecStatus, effectiveDeps,
+} from "./tm-plugin/tm-core/spec.ts"
+import type { Spec, StopLine, Gate } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
 
 // ── Env / paths ───────────────────────────────────────────────────────────────
@@ -248,6 +253,21 @@ type NewStepInput = string | {
   body?: string
   acceptance?: string[]
   refs?: string[]
+  deps?: number[]
+  owns?: string[]
+  checks?: string[]
+  gate?: Gate
+  model?: string
+  agent?: string
+}
+
+type NewSpecInput = {
+  goal?: string
+  nonGoals?: string[]
+  constraints?: string[]
+  acceptance?: string[]
+  openQuestions?: string[]
+  stopLine?: StopLine
 }
 
 type NewInput = {
@@ -256,10 +276,25 @@ type NewInput = {
   steps: NewStepInput[]
   project?: string   // absolute path or ~/projects/name
   ghIssue?: number
+  spec?: NewSpecInput
 }
 
 function stepTitle(s: NewStepInput): string {
   return typeof s === "string" ? s : s.title
+}
+
+type GraphFields = Pick<StepDetail, "deps" | "owns" | "checks" | "gate" | "model" | "agent">
+
+function stepGraphFields(s: Partial<GraphFields>): GraphFields {
+  const gate = s.gate === "none" || s.gate === "review" || s.gate === "human" ? s.gate : undefined
+  return {
+    ...(Array.isArray(s.deps) ? { deps: s.deps.filter(n => Number.isInteger(n) && n > 0) } : {}),
+    ...(s.owns?.length ? { owns: s.owns } : {}),
+    ...(s.checks?.length ? { checks: s.checks } : {}),
+    ...(gate ? { gate } : {}),
+    ...(s.model ? { model: s.model } : {}),
+    ...(s.agent ? { agent: s.agent } : {}),
+  }
 }
 
 async function createTask(input: NewInput): Promise<void> {
@@ -310,9 +345,22 @@ async function createTask(input: NewInput): Promise<void> {
       body: s.body,
       acceptance: s.acceptance ?? [],
       refs: s.refs ?? [],
+      ...stepGraphFields(s),
     }
     await writeFile(paths.stepDetailMd(i + 1), serialiseStepDetail(detail))
   }
+
+  // every new task starts with a draft spec
+  const sp = input.spec ?? {}
+  const stopLine = sp.stopLine && isStopLine(sp.stopLine) ? sp.stopLine : undefined
+  const spec: Spec = {
+    ...emptySpec(id, input.title, sp.goal ?? input.body ?? "", stopLine),
+    nonGoals: sp.nonGoals ?? [],
+    constraints: sp.constraints ?? [],
+    acceptance: sp.acceptance ?? [],
+    openQuestions: sp.openQuestions ?? [],
+  }
+  await writeFile(paths.specMd, serialiseSpec(spec))
 
   console.log(`\n✓ ${id}: ${input.title}`)
   if (input.body) console.log(`  ${input.body.split("\n")[0]}`)
@@ -321,6 +369,7 @@ async function createTask(input: NewInput): Promise<void> {
     const hasDetail = typeof input.steps[s.n - 1] !== "string"
     console.log(`  ${mark} ${s.n}. ${s.title}${hasDetail ? " ·" : ""}`)
   }
+  console.log(`  ${formatSpecStatus(spec)}`)
   console.log(`\nRoot: ${root}`)
 }
 
@@ -418,6 +467,8 @@ async function cmdStatus(): Promise<void> {
   const { task } = result
   const step = task.steps.find(s => s.n === task.activeStep)
   console.log(`${task.id} › step ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}`)
+  const spec = parseSpec(await readFile(taskPaths(result.root, task.slug).specMd) ?? "")
+  if (spec) console.log(formatSpecStatus(spec))
 }
 
 async function cmdDone(): Promise<void> {
@@ -1249,7 +1300,7 @@ async function cmdStep(args: string[]): Promise<void> {
     const raw = new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
     let patch: Partial<Omit<StepDetail, "step" | "task" | "title">>
     try { patch = JSON.parse(raw) } catch {
-      console.error("--from-stdin: expected JSON { body?, acceptance?, refs? }")
+      console.error("--from-stdin: expected JSON { body?, acceptance?, refs?, deps?, owns?, checks?, gate?, model?, agent? }")
       Deno.exit(1)
     }
     const existing = await readFile(detailPath)
@@ -1261,6 +1312,7 @@ async function cmdStep(args: string[]): Promise<void> {
       body: patch.body ?? base?.body,
       acceptance: patch.acceptance ?? base?.acceptance ?? [],
       refs: patch.refs ?? base?.refs ?? [],
+      ...stepGraphFields({ ...base, ...patch }),
     }
     await writeFile(detailPath, serialiseStepDetail(detail))
     console.log(`✓ step-${stepN}.md written`)
@@ -1282,7 +1334,88 @@ async function cmdStep(args: string[]): Promise<void> {
     console.log("\nRefs:")
     for (const r of detail.refs) console.log(`  → ${r}`)
   }
+  const deps = effectiveDeps(stepN, detail)
+  console.log(`\nDeps: ${deps.length ? deps.join(", ") : "none"}${detail?.deps ? "" : " (default: previous step)"}`)
+  if (detail?.gate)          console.log(`Gate: ${detail.gate}`)
+  if (detail?.owns?.length)   console.log(`Owns: ${detail.owns.join(", ")}`)
+  if (detail?.checks?.length) {
+    console.log("Checks:")
+    for (const c of detail.checks) console.log(`  $ ${c}`)
+  }
+  if (detail?.model || detail?.agent) console.log(`Runs on: ${[detail.agent, detail.model].filter(Boolean).join(" / ")}`)
   if (!detail) console.log("\n(no detail — write with: tm step [id] N --from-stdin)")
+}
+
+// ── tm spec ───────────────────────────────────────────────────────────────────
+// tm spec [<task-id>]                     show the spec
+// tm spec [<task-id>] approve             approve (refused while questions are open)
+// tm spec [<task-id>] answer <n> <text>   answer question n: it moves to Decisions, the rest renumber
+// tm spec [<task-id>] ask <text>          add an open question
+// tm spec [<task-id>] stop <line>         set the stop line: plan | local | pr | merged
+
+async function cmdSpec(args: string[]): Promise<void> {
+  let root = findProjectRoot()
+  let task: Task | null = null
+  let rest = args
+  if (args[0] && /^[A-Z]+-\d+/.test(args[0])) {
+    const idx = await loadIndex(root)
+    const entry = idx.tasks.find(t => t.id === args[0] || t.slug === args[0])
+    if (!entry) { console.error(`Task not found: ${args[0]}`); Deno.exit(1) }
+    root = entry.projectRoot || root
+    task = await loadTask(root, entry.slug)
+    rest = args.slice(1)
+  } else {
+    const result = await resolveActiveTask(root)
+    if (result) { task = result.task; root = result.root }
+  }
+  if (!task) { console.error("No active task"); Deno.exit(1) }
+
+  const path = taskPaths(root, task.slug).specMd
+  const spec = parseSpec(await readFile(path) ?? "") ?? emptySpec(task.id, task.title, task.notes)
+  const today = new Date().toISOString().slice(0, 10)
+  const save = async (next: Spec, msg: string) => {
+    await writeFile(path, serialiseSpec(next))
+    console.log(`✓ ${msg}`)
+    console.log(`  ${formatSpecStatus(next)}`)
+  }
+  const fail = (msg: string): never => { console.error(msg); Deno.exit(1) }
+
+  const [sub, ...more] = rest
+  switch (sub) {
+    case undefined:
+    case "show": {
+      console.log(serialiseSpec(spec).replace(/^---\n[\s\S]*?\n---\n\n?/, ""))
+      console.log(formatSpecStatus(spec))
+      return
+    }
+    case "approve": {
+      const r = approveSpec(spec, today)
+      if (!r.ok) fail(`Not approved: ${r.error}`)
+      else await save(r.spec, `${task.id} spec approved`)
+      return
+    }
+    case "answer": {
+      const n = parseInt(more[0])
+      const r = answerQuestion(spec, n, more.slice(1).join(" "), today)
+      if (!r.ok) fail(`Not answered: ${r.error}`)
+      else await save(r.spec, `Question ${n} answered and moved to Decisions`)
+      return
+    }
+    case "ask": {
+      const q = more.join(" ").trim()
+      if (!q) fail("Usage: tm spec ask <question>")
+      await save(addQuestion(spec, q), `Question ${spec.openQuestions.length + 1} added`)
+      return
+    }
+    case "stop": {
+      const line = more[0] ?? ""
+      if (!isStopLine(line)) fail("Usage: tm spec stop plan|local|pr|merged")
+      await save(setStopLine(spec, line as StopLine), `Stop line set to ${line}`)
+      return
+    }
+    default:
+      fail("Usage: tm spec [<id>] [show|approve|answer <n> <text>|ask <text>|stop <line>]")
+  }
 }
 
 async function cmdSwitch(id: string): Promise<void> {
@@ -1481,7 +1614,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status done show switch attach worktree context completion)
+  cmds=(list new status done show step spec switch attach worktree context completion)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -1502,7 +1635,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status done show switch attach worktree context completion"
+  local cmds="list new status done show step spec switch attach worktree context completion"
   case "\$prev" in
     show|switch|attach|worktree)
       local ids
@@ -2243,6 +2376,7 @@ switch (cmd) {
   case "context":    await cmdContext(rest.join(" ")); break
   case "note":       await cmdNote(rest.join(" ")); break
   case "step":       await cmdStep(rest); break
+  case "spec":       await cmdSpec(rest); break
   case "completion": cmdCompletion(rest[0]); break
   case undefined:
   case "":           await cmdList(false); break
@@ -2254,6 +2388,6 @@ switch (cmd) {
   case "analyze":    await cmdAnalyse(rest[0]); break
   default:
     console.error(`Unknown command: ${cmd}`)
-    console.error("Commands: list, new, status, done, show, step, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
+    console.error("Commands: list, new, status, done, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
     Deno.exit(1)
 }

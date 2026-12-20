@@ -17,8 +17,15 @@ Produce a numbered step list in this exact format, nothing else:
 Steps for: <task title>
 
 1. <step title> — <1-line description of what done looks like>
+   deps: <step numbers this needs first, or "none">
+   owns: <paths or globs this step edits>
+   checks: <commands that prove it works, in backticks>
+   gate: <none | review | human>
 2. <step title> — <done looks like>
 ...
+
+Open questions:
+1. <decision only the user can make, or "none">
 ```
 
 Then on a new line:
@@ -37,6 +44,11 @@ Highest-risk step: <N> — <reason in one sentence>
 - Flag the highest-risk step (the one most likely to surface surprises).
 - Complexity estimate: be honest. "~2 hours" is better than "~1 day".
 - Do not number steps beyond what the task genuinely needs. 10 steps that could be 5 is waste.
+- `deps` lists only real dependencies, so independent steps can run in parallel. Steps whose `owns` overlap must depend on each other.
+- `checks` are commands a worker can run unattended (tests, type checks, a CLI smoke run).
+- `gate: human` only for irreversible or taste decisions; `review` for risky code; otherwise `none`.
+- Open questions are only what the user must decide: secrets, spending, irreversible steps, product choices. Never ask what the repo can answer. Each answer is folded into the spec's Decisions and the question is removed, so the list only ever holds unanswered items.
+- Prefer the smallest plan that meets the goal; challenge every extra step.
 
 ## Step size constraint — one step = one session
 

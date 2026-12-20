@@ -38,13 +38,24 @@ Invoked as `/tm-create` or when the user says "create a task for this", "make a 
         "Tokens expire per config",
         "Refresh rotates the refresh token"
       ],
-      "refs": ["RFC 7519", "docs/api-spec.md"]
+      "refs": ["RFC 7519", "docs/api-spec.md"],
+      "deps": [1],
+      "owns": ["src/auth/**"],
+      "checks": ["npm test -- auth"],
+      "gate": "review"
     },
     "Add middleware to validate bearer tokens",
     "Write integration tests for auth flows",
     "Update API docs"
   ],
-  "project": "/Users/user/projects/paper-net"
+  "project": "/Users/user/projects/paper-net",
+  "spec": {
+    "goal": "Mobile clients authenticate with short-lived JWTs instead of session cookies.",
+    "constraints": ["No new auth provider"],
+    "acceptance": ["Mobile app logs in and refreshes without cookies"],
+    "openQuestions": ["Access token lifetime: 15 or 60 minutes?"],
+    "stopLine": "pr"
+  }
 }
 ```
 
@@ -53,6 +64,10 @@ Invoked as `/tm-create` or when the user says "create a task for this", "make a 
    - `body`: 1–3 sentences of implementation context — what to do and key constraints
    - `acceptance`: concrete, testable criteria (not vague goals)
    - `refs`: file paths, URLs, RFC numbers — things Claude should read when starting the step
+   - `deps`, `owns`, `checks`, `gate` (optional): steps it needs first (default: the previous step), paths it edits,
+     commands that prove it works, and `none` / `review` / `human`
+   - `spec` (optional): goal (defaults to `body`), non-goals, constraints, acceptance, open questions (only what the user
+     must decide) and stop line (`plan`, `local`, `pr` default, `merged`). Every task gets a draft spec in `spec.md`
    - `project` is an absolute path or omitted (current dir)
    - `ghIssue` is a number or omitted
    - `steps` must be non-empty
@@ -70,6 +85,7 @@ echo '<JSON>' | tm new --from-stdin
    - `tm worktree <id>` — open a git worktree for isolated work
    - `tm step <id> <n> --from-stdin` — add or update rich detail for a step later
    - `tm show <id>` — see full task with all step details
+   - `tm spec answer <n> <text>` — answer an open question (it moves to Decisions; the rest renumber), then `tm spec approve`
 
 ## Constraints
 

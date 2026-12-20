@@ -14,6 +14,7 @@ export function taskPaths(projectRoot: string, slug: string): TaskPaths {
     contextDir:    `${dir}/context`,
     indexJson:     `${projectRoot}/.claude/tasks/index.json`,
     commentsJson:  `${dir}/comments.json`,
+    specMd:        `${dir}/spec.md`,
     stepDetailMd:  (n: number) => `${dir}/step-${n}.md`,
   }
 }
@@ -48,7 +49,8 @@ export function globalCurrentPath(home: string): string {
 //
 //   ## Steps
 //   - [x] 1. <done step>
-//   - [>] 2. <active step>   (> = active, space = pending, x = done, - = skipped)
+//   - [>] 2. <active step>   (> = active, space = pending, x = done, - = skipped,
+//                             ~ = running, ? = review, ! = blocked, F = failed)
 //   - [ ] 3. <pending step>
 //
 //   ## Notes
@@ -69,6 +71,14 @@ function parseFrontmatter(raw: string): Record<string, string> {
 
 const STEP_RE = /^- \[(.)\] (\d+)\. (.+)$/
 
+const STATUS_MARK: Record<StepStatus, string> = {
+  pending: " ", active: ">", done: "x", skipped: "-",
+  running: "~", review: "?", blocked: "!", failed: "F",
+}
+const MARK_STATUS: Record<string, StepStatus> = Object.fromEntries(
+  Object.entries(STATUS_MARK).map(([status, mark]) => [mark, status as StepStatus]),
+)
+
 function parseSteps(raw: string): Step[] {
   const section = raw.match(/## Steps\n([\s\S]*?)(?=\n## |\n$|$)/)
   if (!section) return []
@@ -77,11 +87,7 @@ function parseSteps(raw: string): Step[] {
     .filter(Boolean)
     .map(m => {
       const mark = m![1]
-      const status: StepStatus =
-        mark === "x" ? "done"
-        : mark === ">" ? "active"
-        : mark === "-" ? "skipped"
-        : "pending"
+      const status: StepStatus = MARK_STATUS[mark] ?? "pending"
       return { n: parseInt(m![2]), title: m![3], status } satisfies Step
     })
 }
@@ -113,7 +119,7 @@ export function parseTask(raw: string): Task | null {
 // ── task.md serialisation ────────────────────────────────────────────────────
 
 function stepMark(s: StepStatus): string {
-  return s === "done" ? "x" : s === "active" ? ">" : s === "skipped" ? "-" : " "
+  return STATUS_MARK[s] ?? " "
 }
 
 export function serialiseTask(t: Task): string {
@@ -177,7 +183,7 @@ export function markStepDone(task: Task, stepN: number, now: string): Task {
   const next = steps.find(s => s.status === "pending")
   return {
     ...task,
-    steps,
+    steps: next ? steps.map(s => s.n === next.n ? { ...s, status: "active" as StepStatus } : s) : steps,
     activeStep: next?.n ?? task.activeStep,
     status: next ? "active" : "done",
   }
@@ -279,6 +285,10 @@ export function serialiseStepDetail(d: StepDetail): string {
     "---",
     `step: ${d.step}`,
     `task: ${d.task}`,
+    ...(d.deps ? [`deps: ${d.deps.join(", ")}`] : []),
+    ...(d.gate ? [`gate: ${d.gate}`] : []),
+    ...(d.model ? [`model: ${d.model}`] : []),
+    ...(d.agent ? [`agent: ${d.agent}`] : []),
     "---",
     "",
     `## ${d.title}`,
@@ -294,6 +304,14 @@ export function serialiseStepDetail(d: StepDetail): string {
     lines.push("", "## Refs")
     for (const r of d.refs) lines.push(`- ${r}`)
   }
+  if (d.owns?.length) {
+    lines.push("", "## Owns")
+    for (const o of d.owns) lines.push(`- ${o}`)
+  }
+  if (d.checks?.length) {
+    lines.push("", "## Checks")
+    for (const c of d.checks) lines.push(`- \`${c}\``)
+  }
   lines.push("")
   return lines.join("\n")
 }
@@ -306,27 +324,39 @@ export function parseStepDetail(raw: string, fallbackTask = ""): StepDetail | nu
   const titleM = raw.match(/^## (.+)$/m)
   const title = titleM ? titleM[1].trim() : ""
 
-  // body: text between ## title and next ## heading (or end)
-  const bodyM = raw.match(/^## .+\n+([\s\S]*?)(?=\n## |\n---$|$)/m)
-  const body = bodyM ? bodyM[1].trim() : undefined
+  // body: text between the ## title and the next ## heading (or end)
+  const afterTitle = raw.replace(FRONTMATTER_RE, "").replace(/^[\s\S]*?^## .+$/m, "")
+  const body = afterTitle.split(/^## /m)[0].trim()
 
   const acceptanceM = raw.match(/## Acceptance\n([\s\S]*?)(?=\n## |$)/)
   const acceptance = acceptanceM
     ? acceptanceM[1].split("\n").filter(l => /^- /.test(l)).map(l => l.replace(/^- \[.?\] /, "").trim())
     : []
 
-  const refsM = raw.match(/## Refs\n([\s\S]*?)(?=\n## |$)/)
-  const refs = refsM
-    ? refsM[1].split("\n").filter(l => /^- /.test(l)).map(l => l.slice(2).trim())
-    : []
+  const listOf = (name: string) => {
+    const m = raw.match(new RegExp(`## ${name}\\n([\\s\\S]*?)(?=\\n## |$)`))
+    return m ? m[1].split("\n").filter(l => /^- /.test(l)).map(l => l.slice(2).trim()) : []
+  }
+  const refs = listOf("Refs")
+  const owns = listOf("Owns")
+  const checks = listOf("Checks").map(c => c.replace(/^`(.*)`$/, "$1"))
+  const deps = fm.deps === undefined ? undefined
+    : fm.deps.split(",").map(x => parseInt(x.trim())).filter(n => n > 0)
+  const gate = fm.gate === "none" || fm.gate === "review" || fm.gate === "human" ? fm.gate : undefined
 
   return {
     step: stepN,
     task: fm.task ?? fallbackTask,
     title,
-    body: body || undefined,
+    ...(body ? { body } : {}),
     acceptance,
     refs,
+    ...(deps ? { deps } : {}),
+    ...(owns.length ? { owns } : {}),
+    ...(checks.length ? { checks } : {}),
+    ...(gate ? { gate } : {}),
+    ...(fm.model ? { model: fm.model } : {}),
+    ...(fm.agent ? { agent: fm.agent } : {}),
   }
 }
 

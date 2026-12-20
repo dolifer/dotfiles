@@ -2,7 +2,8 @@
 // Plugin rules: cannot import Node APIs; cannot pass $.fs as an object value.
 // Solution: each function takes (read, write, stat) as individual callbacks.
 
-import type { Task, Index, IndexEntry, TaskPaths, StepDetail } from "../tm-core/types"
+import type { Task, Index, IndexEntry, TaskPaths, StepDetail, Spec } from "../tm-core/types"
+import { parseSpec, serialiseSpec } from "../tm-core/spec"
 import {
   parseTask, parseIndex, serialiseTask, serialiseIndex,
   taskPaths, indexEntryFrom, upsertIndexEntry,
@@ -144,6 +145,17 @@ export async function appendStepNote(
   const existing = await safeRead(read, path) ?? ""
   const separator = existing.includes("## Notes") ? "" : "\n\n## Notes"
   await write(path, existing.trimEnd() + `${separator}\n- ${ts}: ${note}\n`)
+}
+
+// ── Spec ──────────────────────────────────────────────────────────────────────
+
+export async function loadSpec(read: ReadFn, root: string, slug: string): Promise<Spec | null> {
+  const raw = await safeRead(read, taskPaths(root, slug).specMd)
+  return raw ? parseSpec(raw) : null
+}
+
+export async function saveSpec(write: WriteFn, root: string, slug: string, spec: Spec): Promise<void> {
+  await write(taskPaths(root, slug).specMd, serialiseSpec(spec))
 }
 
 // ── Handoff ───────────────────────────────────────────────────────────────────
