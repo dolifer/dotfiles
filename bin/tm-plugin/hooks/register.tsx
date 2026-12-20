@@ -113,7 +113,7 @@ function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null,
       detail?.gate && detail.gate !== "none"
         ? "This step is gated: after tm done it waits in review until the user runs `tm accept`. Stop there and tell them."
         : autonomy === "auto-task"
-          ? "Then run `tm next` and start the next ready step, unless the stop line or a gate says stop."
+          ? "Then run `tm next`; in auto-task, /tm-run coordinates the remaining steps as parallel workers until a gate or the stop line."
           : "Then stop and tell the user the step is done; they start the next one.",
     )
   }
@@ -148,6 +148,7 @@ const CONFIG_DEFAULTS = {
   auditMode:          "badge"  as "silent" | "badge" | "full",
   ghIssues:           false,
   autonomy:           "guided" as Autonomy,
+  maxParallel:        3,
 }
 type TmConfig = typeof CONFIG_DEFAULTS
 
@@ -184,6 +185,7 @@ export const register: Register = (on, options) => {
     auditMode:          (options.auditMode as TmConfig["auditMode"]) ?? CONFIG_DEFAULTS.auditMode,
     ghIssues:           Boolean(options.ghIssues ?? CONFIG_DEFAULTS.ghIssues),
     autonomy:           (options.autonomy as Autonomy) ?? CONFIG_DEFAULTS.autonomy,
+    maxParallel:        Number(options.maxParallel ?? CONFIG_DEFAULTS.maxParallel),
   }
 
   // ── session.start ─────────────────────────────────────────────────────────
@@ -330,7 +332,7 @@ export const register: Register = (on, options) => {
   // ── /tm dispatcher ────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm" }, async (_$, _e) => {
-    return { text: "tm commands:\n  /tm-list        — list all tasks\n  /tm-status      — active task + step\n  /tm-done        — mark step done (guided mode; auto modes use tm done --evidence)\n  /tm-next        — steps ready now, and why others wait\n  /tm-handoff     — write handoff doc\n  /tm-switch <id> — switch active task\n  /tm-spec        — show, approve, answer <n> <text>, ask <text>, stop <line>\n  /tm-audit       — session efficiency report\n  /tm-cost        — context usage" }
+    return { text: "tm commands:\n  /tm-list        — list all tasks\n  /tm-status      — active task + step\n  /tm-done        — mark step done (guided mode; auto modes use tm done --evidence)\n  /tm-next        — steps ready now, and why others wait\n  /tm-run         — coordinate the task in auto-task mode (parallel workers)\n  /tm-handoff     — write handoff doc\n  /tm-switch <id> — switch active task\n  /tm-spec        — show, approve, answer <n> <text>, ask <text>, stop <line>\n  /tm-audit       — session efficiency report\n  /tm-cost        — context usage" }
   })
 
   // ── /tm list ──────────────────────────────────────────────────────────────
@@ -681,6 +683,7 @@ Propose the full step list (replace or refine existing steps as needed).`
         `  auditMode          ${cfg.auditMode}`,
         `  ghIssues           ${cfg.ghIssues}`,
         `  autonomy           ${cfg.autonomy}  (guided | auto-step | auto-task; a task's spec can override)`,
+        `  maxParallel        ${cfg.maxParallel}  (steps tm run starts at once)`,
         "",
         `  stored at ~/.claude/tasks/.tm-config.json`,
       ]

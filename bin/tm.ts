@@ -22,8 +22,11 @@ import {
 } from "./tm-plugin/tm-core/spec.ts"
 import { nextSteps, statusAfterEvidence, formatNext } from "./tm-plugin/tm-core/graph.ts"
 import {
-  eventLine, statusEvents, parseEvidenceInput, unprovenItems, serialiseEvidence, tailLines,
+  eventLine, statusEvents, parseEvidenceInput, unprovenItems, serialiseEvidence, tailLines, parseEvents,
 } from "./tm-plugin/tm-core/events.ts"
+import {
+  decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL,
+} from "./tm-plugin/tm-core/coordinator.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
 
@@ -620,6 +623,162 @@ async function cmdAccept(args: string[]): Promise<void> {
   console.log(updated.status === "done"
     ? `✓ Step ${n} accepted · ${task.id} complete`
     : `✓ Step ${n} accepted → step ${updated.activeStep}: ${next?.title ?? "?"}`)
+}
+
+// ── tm run / tm brief / tm ask / tm fail ─────────────────────────────────────
+// tm run is the coordinator's next move; workers (TM_ROLE=worker) only brief, ask, fail and done.
+
+const IS_WORKER = Deno.env.get("TM_ROLE") === "worker"
+
+async function readEvents(root: string, slug: string): Promise<TmEvent[]> {
+  return parseEvents((await readFile(taskPaths(root, slug).eventsJsonl)) ?? "")
+}
+
+// The task named by id (it may already be done), else the active one
+async function activeOrExit(id?: string): Promise<{ task: Task; root: string }> {
+  if (id) {
+    const root = findProjectRoot()
+    const entry = (await loadIndex(root)).tasks.find(t => t.id === id || t.slug === id)
+    const task = entry ? await loadTask(entry.projectRoot || root, entry.slug) : null
+    if (!entry || !task) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+    return { task, root: entry.projectRoot || root }
+  }
+  const r = await resolveActiveTask(findProjectRoot())
+  if (!r) { console.error("No active task"); Deno.exit(1) }
+  return r
+}
+
+function stepArg(task: Task, raw: string | undefined, usage: string): number {
+  const n = raw ? parseInt(raw) : NaN
+  if (isNaN(n) || !task.steps.some(s => s.n === n)) { console.error(usage); Deno.exit(1) }
+  return n
+}
+
+async function changeStatus(root: string, task: Task, n: number, to: Step["status"], ts: string, note?: string): Promise<Task> {
+  const updated = setStatus(task, n, to)
+  await saveTask(root, updated)
+  await appendEvents(root, task.slug, statusEvents(task, updated, ts, note))
+  return updated
+}
+
+// tm run [<task-id>] [--json] [--max <n>] [--retry <n>] [--redispatch <n>]
+async function cmdRun(args: string[]): Promise<void> {
+  if (IS_WORKER) { console.error("tm run is for the coordinator; a worker (TM_ROLE=worker) cannot start a nested run"); Deno.exit(1) }
+  const json = args.includes("--json")
+  const opt = (name: string) => { const i = args.indexOf(name); return i === -1 ? undefined : args[i + 1] }
+  const id = args.find((a, i) => !a.startsWith("--") && !/^\d+$/.test(a) && !["--max", "--retry", "--redispatch"].includes(args[i - 1]))
+  let { task, root } = await activeOrExit(id)
+  const ts = new Date().toISOString()
+
+  const retry = opt("--retry")
+  if (retry !== undefined) {
+    const n = stepArg(task, retry, "Usage: tm run --retry <n>")
+    const s = task.steps.find(x => x.n === n)!
+    if (s.status !== "failed" && s.status !== "blocked") { console.error(`Step ${n} is ${s.status}, not failed or blocked`); Deno.exit(1) }
+    task = await changeStatus(root, task, n, "pending", ts, "retry")
+  }
+
+  const redispatch = opt("--redispatch")
+  if (redispatch !== undefined) {
+    // the worker on a running step is gone (session ended, machine slept): hand the step to a new worker
+    const n = stepArg(task, redispatch, "Usage: tm run --redispatch <n>")
+    if (task.steps.find(x => x.n === n)!.status !== "running") { console.error(`Step ${n} is not running`); Deno.exit(1) }
+    const prev = dispatches(await readEvents(root, task.slug)).get(n)
+    const attempt = (prev?.attempt ?? 0) + 1
+    const id = dispatchId(task.id, n, attempt)
+    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "run.dispatch", step: n, id, attempt, note: "redispatch" }])
+    if (json) console.log(JSON.stringify({ redispatch: { n, id, attempt } }))
+    else console.log(`▶ step ${n} handed to a new worker [${id}]\n    brief: tm brief ${n}`)
+    return
+  }
+
+  const cfg = await readTmConfig()
+  const spec = await loadSpecFor(root, task)
+  const max = opt("--max") ? parseInt(opt("--max")!) : Number(cfg.maxParallel ?? DEFAULT_MAX_PARALLEL)
+  const plan = decideRun(task, await loadDetails(root, task), spec, await readEvents(root, task.slug), {
+    autonomy: effectiveAutonomy(spec, cfg.autonomy as string | undefined),
+    maxParallel: isNaN(max) || max < 1 ? DEFAULT_MAX_PARALLEL : max,
+  })
+
+  // record dispatches before anyone starts: a restart sees the steps running and starts nothing twice
+  for (const d of plan.dispatch) {
+    const before = task
+    task = setStatus(task, d.n, "running")
+    await saveTask(root, task)
+    await appendEvents(root, task.slug, [
+      { ts, task: task.id, type: "run.dispatch", step: d.n, id: d.id, attempt: d.attempt },
+      ...statusEvents(before, task, ts, d.id),
+    ])
+  }
+
+  if (json) { console.log(JSON.stringify(plan, null, 2)); return }
+  console.log(formatRun(plan))
+  if (plan.stop?.kind === "autonomy") Deno.exit(1)
+}
+
+// tm brief <n> — self-contained brief for the worker on step n
+async function cmdBrief(args: string[]): Promise<void> {
+  const { task, root } = await activeOrExit()
+  const n = stepArg(task, args[0] ?? String(task.activeStep), "Usage: tm brief <n>")
+  const paths = taskPaths(root, task.slug)
+  const details = await loadDetails(root, task)
+  const detail = details.get(n) ?? null
+  const deps = []
+  for (const d of effectiveDeps(n, detail)) {
+    const ev = (await readFile(paths.evidenceMd(d))) ?? ""
+    const evidence = [section(ev, "Notes"), section(ev, "Unverified") && `Unverified: ${section(ev, "Unverified")}`]
+      .filter(Boolean).join(" ")
+    deps.push({ n: d, title: task.steps.find(s => s.n === d)?.title ?? "", evidence })
+  }
+  console.log(buildBrief({
+    task, step: n, detail, spec: await loadSpecFor(root, task),
+    stepNotes: section((await readFile(paths.stepDetailMd(n))) ?? "", "Notes"), deps,
+  }))
+}
+
+// tm ask <n> <question>           (worker) park the step until the user answers
+// tm ask <n> --answer <text>      (coordinator) record the answer; the next tm run starts a new worker with it
+async function cmdAsk(args: string[]): Promise<void> {
+  const { task, root } = await activeOrExit()
+  const n = stepArg(task, args[0], "Usage: tm ask <n> <question>  |  tm ask <n> --answer <text>")
+  const ts = new Date().toISOString()
+  const paths = taskPaths(root, task.slug)
+  const answering = args[1] === "--answer"
+  const text = args.slice(answering ? 2 : 1).join(" ").trim()
+  if (!text) { console.error(answering ? "Usage: tm ask <n> --answer <text>" : "Usage: tm ask <n> <question>"); Deno.exit(1) }
+  const status = task.steps.find(s => s.n === n)!.status
+
+  if (answering) {
+    if (status !== "blocked") { console.error(`Step ${n} has no open question`); Deno.exit(1) }
+    await appendNote(paths.stepDetailMd(n), `A: ${text}`, ts)
+    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.answer", step: n, note: text }])
+    await changeStatus(root, task, n, "pending", ts, "answered")
+    console.log(`✓ Step ${n} answered; the next tm run starts it again with the answer in its brief`)
+    return
+  }
+  await appendNote(paths.stepDetailMd(n), `Q: ${text}`, ts)
+  await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.ask", step: n, note: text }])
+  await changeStatus(root, task, n, "blocked", ts, "question")
+  console.log(`? Step ${n} waits for an answer: ${text}`)
+}
+
+// tm fail <n> <reason> — the worker cannot finish; tm run --retry <n> puts it back
+async function cmdFail(args: string[]): Promise<void> {
+  const { task, root } = await activeOrExit()
+  const n = stepArg(task, args[0], "Usage: tm fail <n> <reason>")
+  const reason = args.slice(1).join(" ").trim()
+  if (!reason) { console.error("Usage: tm fail <n> <reason>"); Deno.exit(1) }
+  const ts = new Date().toISOString()
+  await appendNote(taskPaths(root, task.slug).stepDetailMd(n), `Failed: ${reason}`, ts)
+  await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: reason }])
+  await changeStatus(root, task, n, "failed", ts, "failed")
+  console.log(`✗ Step ${n} failed: ${reason}\n  Retry after a fix: tm run --retry ${n}`)
+}
+
+async function appendNote(path: string, note: string, ts: string): Promise<void> {
+  const existing = (await readFile(path)) ?? ""
+  const sep = existing.includes("## Notes") ? "" : `${existing ? "\n\n" : ""}## Notes`
+  await writeFile(path, existing.trimEnd() + `${sep}\n- ${ts.slice(0, 16)}: ${note}\n`)
 }
 
 // tm next [<task-id>] [--json] — steps that can start now, and why the rest wait
@@ -1778,7 +1937,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status next done accept show step spec switch attach worktree context completion)
+  cmds=(list new status next run brief ask fail done accept show step spec switch attach worktree context completion)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -1799,7 +1958,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next done accept show step spec switch attach worktree context completion"
+  local cmds="list new status next run brief ask fail done accept show step spec switch attach worktree context completion"
   case "\$prev" in
     show|switch|attach|worktree)
       local ids
@@ -2535,6 +2694,10 @@ switch (cmd) {
   case "done":       await cmdDone(rest); break
   case "accept":     await cmdAccept(rest); break
   case "next":       await cmdNext(rest); break
+  case "run":        await cmdRun(rest); break
+  case "brief":      await cmdBrief(rest); break
+  case "ask":        await cmdAsk(rest); break
+  case "fail":       await cmdFail(rest); break
   case "show":       await cmdShow(rest[0]); break
   case "switch":     await cmdSwitch(rest[0]); break
   case "attach":     await cmdAttach(rest[0]); break
@@ -2554,6 +2717,6 @@ switch (cmd) {
   case "analyze":    await cmdAnalyse(rest[0]); break
   default:
     console.error(`Unknown command: ${cmd}`)
-    console.error("Commands: list, new, status, next, done, accept, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
+    console.error("Commands: list, new, status, next, run, brief, ask, fail, done, accept, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
     Deno.exit(1)
 }

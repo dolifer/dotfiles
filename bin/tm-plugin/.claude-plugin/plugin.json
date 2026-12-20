@@ -67,6 +67,12 @@
       "default": "guided",
       "options": ["guided", "auto-step", "auto-task"],
       "description": "guided: you close steps with /tm-done. auto-step: Claude closes a step with evidence (tm done --evidence) and stops. auto-task: Claude also starts the next ready step. A task's spec can override."
+    },
+    "maxParallel": {
+      "title": "Parallel workers",
+      "type": "number",
+      "default": 3,
+      "description": "How many steps tm run starts at once in auto-task mode"
     }
   }
 }

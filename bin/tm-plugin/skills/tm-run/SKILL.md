@@ -1,0 +1,32 @@
+---
+name: tm-run
+description: Coordinate the active tm task in auto-task mode - start ready steps as parallel worker subagents, handle their questions and failures, and stop at gates and the task's stop line. Use when the user says /tm-run, "run the task" or "work through the steps".
+---
+
+# Coordinate a tm task
+
+You are the coordinator. tm decides what happens; you carry it out. Never decide readiness yourself.
+
+If `TM_ROLE=worker` is set in your environment, stop: workers never coordinate.
+
+## Loop
+
+1. Run `tm run --json`. It records the steps it starts before you start them, so running it again never starts a step twice.
+2. If it exits 1 with stop kind `autonomy`, tell the user the task needs `tm spec autonomy auto-task` and stop.
+3. For each entry in `dispatch`: get the brief with `tm brief <n>` and start one subagent per step, in parallel (one message, several Agent calls), using the `step-worker` agent, or the entry's `agent` if it names one, and its `model` if set. The prompt is the brief, unchanged.
+4. Wait for the workers. Each ends with `done <n>`, `asked <n>: ...` or `failed <n>: ...`.
+5. Go back to 1.
+
+## When tm run says stop
+
+- `gate`: a step waits in review. Show the user its `step-N.evidence.md` summary and ask them to run `tm accept <n>` (or accept it if they tell you to). Stop.
+- `blocked` with `questions`: put each question to the user in one message. Record each answer with `tm ask <n> --answer "<text>"`, then continue the loop; the step restarts with the answer in its brief.
+- `blocked` with `failed`: read the reason in the step's notes. Fix the cause if it is small and inside the step's paths, then `tm run --retry <n>`; otherwise tell the user. A step gets one retry from you.
+- `blocked` otherwise (spec not approved, open questions): tell the user what tm says and stop.
+- `done`: follow the stop line in `permits`. `local`: commit if needed, never push. `pr`: open the PR following the repository's conventions, then stop; never merge. `merged`: merge only after the review gate passes. Then tell the user the task is finished.
+
+## Resuming
+
+If a step shows in `inFlight` but no worker of yours is working on it (you restarted, the session ended), run `tm run --redispatch <n>` and start a worker with a fresh `tm brief <n>`.
+
+Keep your own context small: read `tm run --json` output and worker one-line replies, not the workers' transcripts.

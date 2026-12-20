@@ -1,0 +1,127 @@
+// tm-core/coordinator.test.ts — what tm run decides, stop lines, resume, worker briefs
+// Run: deno test bin/tm-plugin/tm-core/coordinator.test.ts
+
+import { assert, assertEquals } from "jsr:@std/assert"
+import {
+  BRIEF_MAX_CHARS, buildBrief, decideRun, dispatches, formatRun, section, stopLinePermits,
+} from "./coordinator.ts"
+import { approveSpec, emptySpec, setStopLine } from "./spec.ts"
+import type { Spec, StepDetail, StepStatus, StopLine, Task, TmEvent } from "./types.ts"
+
+function spec(line: StopLine = "pr"): Spec {
+  const r = approveSpec(setStopLine(emptySpec("TM-1", "t", "Ship the thing"), line), "2026-12-21")
+  if (!r.ok) throw new Error(r.error)
+  return r.spec
+}
+
+function task(statuses: StepStatus[]): Task {
+  return {
+    id: "TM-1", slug: "TM-1-t", title: "t", status: "active", project: "p", projectRoot: "/p",
+    created: "2026-12-21", activeStep: 1, notes: "",
+    steps: statuses.map((status, i) => ({ n: i + 1, title: `s${i + 1}`, status })),
+  }
+}
+
+function details(...ds: Partial<StepDetail>[]): Map<number, StepDetail | null> {
+  return new Map(ds.map((d, i) => [i + 1, { step: i + 1, task: "TM-1", title: `s${i + 1}`, acceptance: [], refs: [], ...d }]))
+}
+
+const auto = { autonomy: "auto-task" as const }
+const parallel = details({ owns: ["a/**"], deps: [] }, { owns: ["b/**"], deps: [] }, { owns: ["c/**"], deps: [] }, { deps: [1, 2, 3] })
+
+Deno.test("[run] stop lines: local never pushes, pr never merges, plan runs nothing", () => {
+  assertEquals(stopLinePermits("local"), { runSteps: true, commit: true, push: false, openPr: false, merge: false })
+  assertEquals(stopLinePermits("pr").merge, false)
+  assertEquals(stopLinePermits("pr").push, true)
+  assertEquals(stopLinePermits("plan").runSteps, false)
+  const p = decideRun(task(["active", "pending"]), details({}, {}), spec("plan"), [], auto)
+  assertEquals([p.dispatch.length, p.stop?.kind], [0, "plan"])
+})
+
+Deno.test("[run] needs auto-task", () => {
+  const p = decideRun(task(["active"]), details({}), spec(), [], { autonomy: "auto-step" })
+  assertEquals([p.dispatch.length, p.stop?.kind], [0, "autonomy"])
+})
+
+Deno.test("[run] starts ready steps up to maxParallel, with dispatch ids", () => {
+  const p = decideRun(task(["active", "pending", "pending", "pending"]), parallel, spec(), [], { ...auto, maxParallel: 2 })
+  assertEquals(p.dispatch.map(d => [d.n, d.id]), [[1, "TM-1-s1-a1"], [2, "TM-1-s2-a1"]])
+  assertEquals(p.stop, undefined)
+})
+
+Deno.test("[run] running steps take slots and are never started again", () => {
+  const ev: TmEvent[] = [{ ts: "t0", task: "TM-1", type: "run.dispatch", step: 1, id: "TM-1-s1-a1", attempt: 1 }]
+  const p = decideRun(task(["running", "pending", "pending", "pending"]), parallel, spec(), ev, { ...auto, maxParallel: 2 })
+  assertEquals(p.dispatch.map(d => d.n), [2])
+  assertEquals(p.inFlight, [{ n: 1, title: "s1", id: "TM-1-s1-a1", since: "t0" }])
+  const full = decideRun(task(["running", "running", "pending", "pending"]), parallel, spec(), ev, { ...auto, maxParallel: 2 })
+  assertEquals([full.dispatch.length, full.stop], [0, undefined])
+})
+
+Deno.test("[run] a step started again after an answer gets the next attempt id", () => {
+  const ev: TmEvent[] = [
+    { ts: "t0", task: "TM-1", type: "run.dispatch", step: 1, id: "TM-1-s1-a1", attempt: 1 },
+    { ts: "t1", task: "TM-1", type: "run.dispatch", step: 1, id: "TM-1-s1-a2", attempt: 2 },
+  ]
+  assertEquals(dispatches(ev).get(1)?.attempt, 2)
+  const p = decideRun(task(["pending"]), details({}), spec(), ev, auto)
+  assertEquals(p.dispatch[0].id, "TM-1-s1-a3")
+})
+
+Deno.test("[run] stops at gates, questions and failures with the command that unblocks", () => {
+  const ev: TmEvent[] = [{ ts: "t", task: "TM-1", type: "step.ask", step: 1, note: "Which port?" }]
+  const asked = decideRun(task(["blocked", "pending"]), details({}, {}), spec(), ev, auto)
+  assertEquals(asked.stop?.kind, "blocked")
+  assertEquals(asked.questions, [{ n: 1, question: "Which port?" }])
+  assert(asked.stop!.reason.includes("tm ask <n> --answer"))
+
+  const gated = decideRun(task(["review", "pending"]), details({ gate: "review" }, {}), spec(), [], auto)
+  assertEquals(gated.stop?.kind, "gate")
+
+  const failed = decideRun(task(["failed", "pending"]), details({}, {}), spec(), [], auto)
+  assert(failed.stop!.reason.includes("tm run --retry"))
+})
+
+Deno.test("[run] done: the stop line says what may happen next", () => {
+  const local = decideRun(task(["done", "done"]), details({}, {}), spec("local"), [], auto)
+  assertEquals(local.stop?.kind, "done")
+  assert(local.stop!.reason.includes("never push"))
+  const pr = decideRun(task(["done", "skipped"]), details({}, {}), spec("pr"), [], auto)
+  assert(pr.stop!.reason.includes("merging is the user's"))
+})
+
+Deno.test("[run] an unapproved spec starts nothing", () => {
+  const p = decideRun(task(["active"]), details({}), emptySpec("TM-1", "t", "goal"), [], auto)
+  assertEquals([p.dispatch.length, p.stop?.kind], [0, "blocked"])
+  assert(formatRun(p).includes("spec not approved"))
+})
+
+Deno.test("[brief] self-contained, finish protocol always present, under 2,000 tokens", () => {
+  const big = "x".repeat(20000)
+  const s: Spec = { ...spec(), constraints: Array(30).fill(big), decisions: Array(30).fill({ date: "2026-12-21", text: big }) }
+  const b = buildBrief({
+    task: task(["done", "running"]), step: 2,
+    detail: { step: 2, task: "TM-1", title: "s2", body: big, acceptance: ["works"], refs: [], owns: ["src/**"], checks: ["deno test"] },
+    spec: s, stepNotes: "- Q: port?\n- A: 8080", deps: [{ n: 1, title: "s1", evidence: big }],
+  })
+  assert(b.length <= BRIEF_MAX_CHARS, `brief is ${b.length} chars`)
+  assert(b.includes("TM_ROLE=worker tm done 2 --evidence -"))
+  assert(b.includes("TM_ROLE=worker tm ask 2"))
+  assert(b.includes("Workers never push"))
+
+  const small = buildBrief({
+    task: task(["done", "running"]), step: 2,
+    detail: { step: 2, task: "TM-1", title: "s2", body: "Add the flag", acceptance: ["flag parses"], refs: [], owns: ["src/**"], checks: ["deno test"] },
+    spec: spec("local"), stepNotes: "- Q: port?\n- A: 8080", deps: [{ n: 1, title: "s1", evidence: "parser lives in src/args.ts" }],
+  })
+  for (const part of ["Ship the thing", "Add the flag", "- flag parses", "Edit only: src/**", "`deno test`", "parser lives in src/args.ts", "A: 8080", "never: push"]) {
+    assert(small.includes(part), `missing: ${part}`)
+  }
+})
+
+Deno.test("[brief] section reads one markdown section", () => {
+  const md = "## Checks\n- a\n\n## Unverified\n(none)\n\n## Notes\nuse the cache\nline 2\n"
+  assertEquals(section(md, "Notes"), "use the cache\nline 2")
+  assertEquals(section(md, "Unverified"), "")
+  assertEquals(section(md, "Missing"), "")
+})
