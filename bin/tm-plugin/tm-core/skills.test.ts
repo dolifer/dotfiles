@@ -727,9 +727,9 @@ Deno.test("[review] stop line pr waits for a read-only review; blocking findings
   assertEquals((await tmIn("{}", "done", "1", "--evidence", "-")).code, 0)
   assertEquals(JSON.parse((await tm("run", "TM-001", "--json")).out).stop.kind, "review", "new head needs a new review")
   assertEquals((await tmIn("{\"findings\":[]}", "reviewer", "verdict", "TM-001", "-")).code, 0)
-  const done = JSON.parse((await tm("run", "TM-001", "--json")).out)
-  assertEquals(done.stop.kind, "done")
-  assertStringIncludes(done.stop.reason, "merging is the user's")
+  const reviewed = JSON.parse((await tm("run", "TM-001", "--json")).out)
+  assertEquals(reviewed.stop.kind, "pr")
+  assertStringIncludes(reviewed.stop.reason, "tm pr open")
   await Deno.remove(root, { recursive: true })
 })
 
@@ -824,5 +824,106 @@ Deno.test("[orca] tm run --via orca: workers, reconnect, questions as gates, fai
   assertEquals(t.steps.map(s => s.status), ["done", "failed"])
 
   await Deno.remove(root, { recursive: true })
+  await Deno.remove(fakeDir, { recursive: true })
+})
+
+// ── [pr] PR tail: open after review, dispositions, one batched push with replies (fake gh) ─
+
+const FAKE_GH = `#!/bin/sh
+echo "$*" >> "$FAKE_GH/log"
+case "$1 $2" in
+  "repo view") echo main ;;
+  "pr create") echo "https://github.com/o/r/pull/7" ;;
+  "pr view") echo '{"state":"OPEN","reviewDecision":"","statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}' ;;
+  "issue create") echo "https://github.com/o/r/issues/9" ;;
+  "api user") echo me ;;
+  *)
+    case "$*" in
+      *"pulls/7/comments?"*) echo '[{"id":11,"user":{"login":"denis"},"body":"rename x","path":"add.sh","line":1}]' ;;
+      *"issues/7/comments?"*) echo '[{"id":22,"user":{"login":"denis"},"body":"docs later?"},{"id":33,"user":{"login":"me"},"body":"note"}]' ;;
+      *"-X POST"*) echo '{}' ;;
+      *) echo "unexpected: $*" >&2; exit 1 ;;
+    esac ;;
+esac
+`
+
+Deno.test("[pr] tm pr: opens after the review, refuses tool names, batches repairs and replies", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+  const origin = await Deno.makeTempDir({ prefix: "origin-" })
+  const fakeDir = await Deno.makeTempDir({ prefix: "fake-gh-" })
+  await Deno.writeTextFile(`${fakeDir}/gh`, FAKE_GH)
+  await Deno.chmod(`${fakeDir}/gh`, 0o755)
+  const g = (cwd: string, ...a: string[]) => new Deno.Command("git", {
+    args: ["-c", "user.name=t", "-c", "user.email=t@example.com", ...a], cwd, stdout: "null", stderr: "null",
+  }).output()
+  await g(origin, "init", "-q", "--bare")
+  await Deno.writeTextFile(`${root}/.gitignore`, ".claude/\n")
+  await g(root, "init", "-q", "-b", "main")
+  await g(root, "add", ".")
+  await g(root, "commit", "-q", "-m", "init")
+  await g(root, "remote", "add", "origin", origin)
+  await g(root, "push", "-q", "origin", "main")
+  await g(root, "checkout", "-q", "-b", "add-script")
+
+  const env = { FAKE_GH: fakeDir, PATH: `${fakeDir}:${Deno.env.get("PATH")}` }
+  const run = async (input: string, ...a: string[]) => {
+    const p = new Deno.Command("deno", {
+      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca",
+        "--allow-net=localhost", new URL("../../tm.ts", import.meta.url).pathname, ...a],
+      stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(env),
+    }).spawn()
+    const w = p.stdin.getWriter()
+    await w.write(new TextEncoder().encode(input))
+    await w.close()
+    const { code, stdout, stderr } = await p.output()
+    return { code, out: new TextDecoder().decode(stdout), err: new TextDecoder().decode(stderr) }
+  }
+  const tm = (...a: string[]) => run("", ...a)
+
+  assertEquals((await run(JSON.stringify({ title: "Add script", body: "add.sh adds two numbers", steps: [{ title: "Write add.sh", owns: ["add.sh"], deps: [] }] }), "new", "--from-stdin")).code, 0)
+  await tm("spec", "autonomy", "auto-task")
+  await tm("spec", "approve")
+  await tm("run", "--json")
+  await Deno.writeTextFile(`${root}/add.sh`, "echo $(( $1 + $2 ))\n")
+  await g(root, "add", "add.sh")
+  await g(root, "commit", "-q", "-m", "add")
+  await run("{}", "done", "1", "--evidence", "-")
+
+  assertEquals((await tm("pr", "open", "TM-001")).code, 1, "no PR before the review")
+  await run("{\"findings\":[]}", "reviewer", "verdict", "TM-001", "-")
+  const refused = await tm("pr", "open", "TM-001", "--title", "Add script (claude)")
+  assertEquals(refused.code, 1)
+  assertStringIncludes(refused.err, "PR title mentions the tool")
+
+  const opened = await tm("pr", "open", "TM-001")
+  assertEquals(opened.code, 0, opened.err)
+  assertStringIncludes(opened.out, "PR opened: https://github.com/o/r/pull/7")
+  const ghLog = await Deno.readTextFile(`${fakeDir}/log`)
+  assertStringIncludes(ghLog, "pr create --title Add script --body-file")
+  assertStringIncludes(ghLog, "--base main --head add-script")
+  assertEquals((await g(origin, "rev-parse", "--verify", "-q", "refs/heads/add-script")).success, true, "branch pushed")
+  assertEquals(JSON.parse((await tm("run", "TM-001", "--json")).out).stop.kind, "done")
+
+  const status = await tm("pr", "status", "TM-001")
+  assertStringIncludes(status.out, "CI passed")
+  assertStringIncludes(status.out, "#11 denis add.sh:1: rename x")
+  assertStringIncludes(status.out, "#22 denis: docs later?")
+  assert(!status.out.includes("#33"), "own comments need no disposition")
+
+  await tm("pr", "dispose", "11", "fix", "renamed", "TM-001")
+  assertEquals((await tm("pr", "push", "TM-001")).code, 1, "no push while a comment has no disposition")
+  await tm("pr", "dispose", "22", "issue", "Document add.sh", "TM-001")
+  const pushed = await tm("pr", "push", "TM-001")
+  assertEquals(pushed.code, 0, pushed.err)
+  assertStringIncludes(pushed.out, "#11: Fixed: renamed")
+  assertStringIncludes(pushed.out, "#22: Follow-up: https://github.com/o/r/issues/9")
+  const after = await Deno.readTextFile(`${fakeDir}/log`)
+  assertStringIncludes(after, "pulls/7/comments/11/replies")
+  assertStringIncludes(after, "issue create --title Document add.sh")
+  assertStringIncludes((await tm("pr", "status", "TM-001")).out, "Next: nothing to do")
+
+  await Deno.remove(root, { recursive: true })
+  await Deno.remove(origin, { recursive: true })
   await Deno.remove(fakeDir, { recursive: true })
 })

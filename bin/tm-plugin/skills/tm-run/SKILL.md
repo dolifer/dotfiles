@@ -24,7 +24,12 @@ If `TM_ROLE=worker` is set in your environment, stop: workers never coordinate.
 - `blocked` with `failed`: read the reason in the step's notes. Fix the cause if it is small and inside the step's paths, then `tm run --retry <n>`; otherwise tell the user. A step gets one retry from you.
 - `blocked` otherwise (spec not approved, open questions): tell the user what tm says and stop.
 - `review`: every step is done and the stop line allows a push, so the change gets a read-only review first. Get the prompt with `tm reviewer brief`. If `reviewAgent` is `claude`, start one `step-reviewer` subagent with it; if `codex` and the `codex` CLI is installed, run Codex read-only with it. Pipe the reviewer's JSON to `tm reviewer verdict -`. Blocking findings reopen the steps that own the files: continue the loop. Findings tm prints as not owned by any step are yours to fix or to put to the user. Never push while tm run says `review`.
-- `done`: follow the stop line in `permits`. `local`: commit if needed, never push. `pr`: open the PR following the repository's conventions, then stop; never merge. `merged`: merge only after the review gate passes. Then tell the user the task is finished.
+- `pr`: everything is done and reviewed. Run `tm pr open` (it pushes the branch and opens the PR with a body built from the spec, the steps and their evidence, mirroring the repo's PR template; it refuses tool names in the branch, title or body). Tell the user the link.
+- `done`: `local`: commit if needed, never push. `pr`: the PR is open; tend it (below), never merge. Then tell the user the task is finished.
+
+## Tending the PR
+
+`tm pr status` shows CI, the review decision and every comment that still needs a disposition, plus the next action. For each comment pick one: `tm pr dispose <id> fix "<what changed>"` (make the change in the owning step's paths and commit), `decline "<reason>"`, or `issue "<follow-up title>"`. When none is left, `tm pr push` pushes all repairs at once and posts one reply per comment (creating follow-up issues). On red CI, fix the cause and `tm pr push`. Never merge, approve, or force-push.
 
 ## With Orca
 

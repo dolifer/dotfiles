@@ -33,6 +33,11 @@ import type { OrcaExec, OrcaState } from "./tm-plugin/tm-core/executors/orca.ts"
 import {
   decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL,
 } from "./tm-plugin/tm-core/coordinator.ts"
+import {
+  buildPrBody, conventionProblems, dispositions, isDispositionKind, openedPr, pendingComments, prNextAction,
+  replyText, summariseChecks,
+} from "./tm-plugin/tm-core/pr.ts"
+import type { CheckRun, Disposition, DispositionKind, PrComment } from "./tm-plugin/tm-core/pr.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
@@ -1016,6 +1021,158 @@ async function cmdReviewer(args: string[]): Promise<void> {
   }
 
   console.error("Usage: tm reviewer brief [--base <ref>]  |  tm reviewer verdict [<file>|-]")
+  Deno.exit(1)
+}
+
+// ── tm pr — the PR tail at stop line pr ──────────────────────────────────────
+
+async function sh(root: string, cmd: string, args: string[]): Promise<{ ok: boolean; out: string; err: string }> {
+  try {
+    const { success, stdout, stderr } = await new Deno.Command(cmd, { args, cwd: root, stdout: "piped", stderr: "piped" }).output()
+    const dec = new TextDecoder()
+    return { ok: success, out: dec.decode(stdout), err: dec.decode(stderr) }
+  } catch (e) {
+    return { ok: false, out: "", err: String(e) }
+  }
+}
+
+function prParts(url: string): { owner: string; repo: string; n: string } | null {
+  const m = url.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/)
+  return m ? { owner: m[1], repo: m[2], n: m[3] } : null
+}
+
+async function prComments(root: string, url: string): Promise<PrComment[]> {
+  const p = prParts(url)!
+  const get = async (path: string) => {
+    const r = await sh(root, "gh", ["api", `repos/${p.owner}/${p.repo}/${path}?per_page=100`])
+    try { return r.ok ? JSON.parse(r.out) as Record<string, unknown>[] : [] } catch { return [] }
+  }
+  const author = (c: Record<string, unknown>) => String((c.user as { login?: string } | undefined)?.login ?? "")
+  return [
+    ...(await get(`pulls/${p.n}/comments`)).filter(c => !c.in_reply_to_id).map(c => ({
+      id: Number(c.id), author: author(c), body: String(c.body ?? ""), kind: "review" as const,
+      ...(c.path ? { path: String(c.path) } : {}), ...(c.line ? { line: Number(c.line) } : {}),
+    })),
+    ...(await get(`issues/${p.n}/comments`)).map(c => ({ id: Number(c.id), author: author(c), body: String(c.body ?? ""), kind: "issue" as const })),
+  ]
+}
+
+// tm pr open [--draft] [--title <t>] [--base <b>] | status [--json] | dispose <id> fix|decline|issue <text> | push
+async function cmdPr(args: string[]): Promise<void> {
+  if (IS_WORKER) { console.error("The PR tail is the coordinator's; a worker cannot run tm pr"); Deno.exit(1) }
+  const [sub, ...rest] = args
+  const opt = (name: string) => { const i = rest.indexOf(name); return i === -1 ? undefined : rest[i + 1] }
+  const { task, root } = await activeOrExit(rest.find(a => /^[A-Z]+-\d+$/.test(a)))
+  const events = await readEvents(root, task.slug)
+  const ts = new Date().toISOString()
+  const cfg = await readTmConfig()
+
+  if (sub === "open") {
+    const spec = await loadSpecFor(root, task)
+    const plan = decideRun(task, await loadDetails(root, task), spec, events, {
+      autonomy: "auto-task", head: await gitHead(root),
+    })
+    if (plan.stop?.kind !== "pr") {
+      console.error(openedPr(events) ? `PR already open: ${openedPr(events)}` : `Not ready for a PR: ${plan.stop?.reason ?? "steps still running"}`)
+      Deno.exit(1)
+    }
+    const branch = (await git(root, "rev-parse", "--abbrev-ref", "HEAD")).out.trim()
+    const base = opt("--base") ?? ((await sh(root, "gh", ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"])).out.trim() || "main")
+    if (!branch || branch === "HEAD" || branch === base) { console.error(`Open the PR from a feature branch, not ${branch || "a detached HEAD"}`); Deno.exit(1) }
+    const evidence = []
+    for (const s of task.steps) {
+      const ev = await readFile(taskPaths(root, task.slug).evidenceMd(s.n))
+      evidence.push({ step: s.n, passed: ev === null ? null : /\npassed: true\n/.test(ev), notes: ev ? section(ev, "Notes") : "" })
+    }
+    const review = (await readFile(`${taskPaths(root, task.slug).dir}/review.md`)) ?? ""
+    const template = (await readFile(`${root}/.github/pull_request_template.md`)) ?? (await readFile(`${root}/.github/PULL_REQUEST_TEMPLATE.md`)) ?? undefined
+    const title = opt("--title") ?? task.title
+    const body = buildPrBody({ task, spec, evidence, reviewFindings: (review.match(/^- \[nit\]/gm) ?? []).length, ...(template ? { template } : {}) })
+    const problems = conventionProblems({ branch, title, body }, cfg.prNoToolNames !== false)
+    if (problems.length) { for (const p of problems) console.error(`✗ ${p}`); Deno.exit(1) }
+
+    const push = await git(root, "push", "-u", "origin", "HEAD")
+    if (!push.ok) { console.error("git push failed"); Deno.exit(1) }
+    const bodyFile = `${taskPaths(root, task.slug).dir}/pr-body.md`
+    await writeFile(bodyFile, body)
+    const created = await sh(root, "gh", ["pr", "create", "--title", title, "--body-file", bodyFile, "--base", base, "--head", branch, ...(rest.includes("--draft") ? ["--draft"] : [])])
+    const url = created.out.match(/https:\/\/\S+\/pull\/\d+/)?.[0]
+    if (!created.ok || !url) { console.error(`gh pr create failed: ${(created.err || created.out).trim()}`); Deno.exit(1) }
+    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "pr.opened", id: url }])
+    console.log(`✓ PR opened: ${url}\n  Merging is yours. Tend it with: tm pr status`)
+    return
+  }
+
+  const url = openedPr(events)
+  if (!url || !prParts(url)) { console.error("No PR opened by tm for this task (tm pr open)"); Deno.exit(1) }
+  const p = prParts(url)!
+
+  if (sub === "status") {
+    const view = await sh(root, "gh", ["pr", "view", url, "--json", "state,reviewDecision,statusCheckRollup"])
+    let info: { state?: string; reviewDecision?: string; statusCheckRollup?: CheckRun[] } = {}
+    try { info = JSON.parse(view.out) } catch { /* gh failed: report what we have */ }
+    const ci = summariseChecks(info.statusCheckRollup ?? [])
+    const self = (await sh(root, "gh", ["api", "user", "--jq", ".login"])).out.trim()
+    const done = dispositions(events)
+    const pending = pendingComments(await prComments(root, url), done, self)
+    const undelivered = [...done.values()].filter(d => !d.replied).length
+    const next = prNextAction(ci, pending, undelivered)
+    if (rest.includes("--json")) {
+      console.log(JSON.stringify({ url, state: info.state, reviewDecision: info.reviewDecision, ci, pending, undelivered, next }, null, 2))
+      return
+    }
+    console.log(`${url} · ${info.state ?? "?"} · review ${info.reviewDecision || "none"} · CI ${ci.state}${ci.failed.length ? ` (${ci.failed.join(", ")})` : ""}`)
+    for (const c of pending) console.log(`  #${c.id} ${c.author}${c.path ? ` ${c.path}${c.line ? `:${c.line}` : ""}` : ""}: ${c.body.replace(/\s+/g, " ").slice(0, 160)}`)
+    console.log(`Next: ${next}`)
+    return
+  }
+
+  if (sub === "dispose") {
+    const [idRaw, kind, ...text] = rest.filter(a => !/^[A-Z]+-\d+$/.test(a))
+    const id = Number(idRaw)
+    if (!id || !isDispositionKind(kind ?? "") || !text.join(" ").trim()) {
+      console.error('Usage: tm pr dispose <comment-id> fix|decline|issue "<what changed | why not | follow-up title>"')
+      Deno.exit(1)
+    }
+    const d: Disposition = { comment: id, kind: kind as DispositionKind, text: text.join(" ").trim() }
+    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "pr.disposition", id: String(id), note: JSON.stringify(d) }])
+    console.log(`✓ #${id}: ${kind}. Replies go out with the next tm pr push.`)
+    return
+  }
+
+  if (sub === "push") {
+    const self = (await sh(root, "gh", ["api", "user", "--jq", ".login"])).out.trim()
+    const comments = await prComments(root, url)
+    const done = dispositions(events)
+    const pending = pendingComments(comments, done, self)
+    if (pending.length) {
+      console.error(`${pending.length} comment(s) have no disposition yet (${pending.map(c => `#${c.id}`).join(", ")}): repairs go out as one batch`)
+      Deno.exit(1)
+    }
+    const push = await git(root, "push")
+    if (!push.ok) { console.error("git push failed"); Deno.exit(1) }
+    for (const d of done.values()) {
+      if (d.replied) continue
+      let issue: string | undefined
+      if (d.kind === "issue") {
+        const r = await sh(root, "gh", ["issue", "create", "--title", d.text, "--body", `Follow-up from ${url} (comment ${d.comment}).`])
+        issue = r.out.match(/https:\/\/\S+\/issues\/\d+/)?.[0]
+        if (!issue) { console.error(`gh issue create failed for #${d.comment}: ${(r.err || r.out).trim()}`); continue }
+      }
+      const text = replyText({ ...d, ...(issue ? { issue } : {}) })
+      const c = comments.find(x => x.id === d.comment)
+      const r = c?.kind === "review"
+        ? await sh(root, "gh", ["api", "-X", "POST", `repos/${p.owner}/${p.repo}/pulls/${p.n}/comments/${d.comment}/replies`, "-f", `body=${text}`])
+        : await sh(root, "gh", ["api", "-X", "POST", `repos/${p.owner}/${p.repo}/issues/${p.n}/comments`, "-f", `body=${c ? `> ${c.body.split("\n")[0].slice(0, 200)}\n\n` : ""}${text}`])
+      if (!r.ok) { console.error(`reply to #${d.comment} failed: ${r.err.trim()}`); continue }
+      await appendEvents(root, task.slug, [{ ts, task: task.id, type: "pr.replied", id: String(d.comment), ...(issue ? { note: issue } : {}) }])
+      console.log(`↩ #${d.comment}: ${text}`)
+    }
+    console.log("✓ Repairs pushed as one batch")
+    return
+  }
+
+  console.error("Usage: tm pr open [--draft] [--title <t>] [--base <b>] | status [--json] | dispose <id> fix|decline|issue <text> | push")
   Deno.exit(1)
 }
 
@@ -2175,7 +2332,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status next run brief ask fail reviewer done accept show step spec switch attach worktree context completion)
+  cmds=(list new status next run brief ask fail reviewer pr done accept show step spec switch attach worktree context completion)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -2196,7 +2353,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next run brief ask fail reviewer done accept show step spec switch attach worktree context completion"
+  local cmds="list new status next run brief ask fail reviewer pr done accept show step spec switch attach worktree context completion"
   case "\$prev" in
     show|switch|attach|worktree)
       local ids
@@ -2937,6 +3094,7 @@ switch (cmd) {
   case "ask":        await cmdAsk(rest); break
   case "fail":       await cmdFail(rest); break
   case "reviewer":   await cmdReviewer(rest); break
+  case "pr":         await cmdPr(rest); break
   case "show":       await cmdShow(rest[0]); break
   case "switch":     await cmdSwitch(rest[0]); break
   case "attach":     await cmdAttach(rest[0]); break
@@ -2956,6 +3114,6 @@ switch (cmd) {
   case "analyze":    await cmdAnalyse(rest[0]); break
   default:
     console.error(`Unknown command: ${cmd}`)
-    console.error("Commands: list, new, status, next, run, brief, ask, fail, reviewer, done, accept, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
+    console.error("Commands: list, new, status, next, run, brief, ask, fail, reviewer, pr, done, accept, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
     Deno.exit(1)
 }

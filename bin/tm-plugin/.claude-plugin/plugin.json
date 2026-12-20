@@ -80,6 +80,12 @@
       "options": ["claude", "codex"],
       "default": "claude",
       "description": "Who reviews the change before the first push: the step-reviewer agent, or Codex if installed"
+    },
+    "prNoToolNames": {
+      "title": "No tool names in PRs",
+      "type": "boolean",
+      "default": true,
+      "description": "tm pr open refuses a branch, title or body that names the tool or carries an attribution line"
     }
   }
 }

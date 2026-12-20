@@ -91,8 +91,12 @@ Deno.test("[run] done: the stop line says what may happen next", () => {
   const verdict = (id: string, note: string): TmEvent => ({ ts: "t", task: "TM-1", type: "review.verdict", id, note })
   const stale = decideRun(task(["done", "done"]), details({}, {}), spec("pr"), [verdict("old", "passed")], { ...auto, head: "abc" })
   assertEquals(stale.stop?.kind, "review", "a verdict for an older head does not count")
-  const pr = decideRun(task(["done", "skipped"]), details({}, {}), spec("pr"), [verdict("abc", "passed")], { ...auto, head: "abc" })
-  assert(pr.stop!.reason.includes("merging is the user's"))
+  const unopened = decideRun(task(["done", "skipped"]), details({}, {}), spec("pr"), [verdict("abc", "passed")], { ...auto, head: "abc" })
+  assertEquals(unopened.stop?.kind, "pr", "reviewed: open the PR next")
+  const opened: TmEvent = { ts: "t", task: "TM-1", type: "pr.opened", id: "https://github.com/o/r/pull/7" }
+  const pr = decideRun(task(["done", "skipped"]), details({}, {}), spec("pr"), [verdict("abc", "passed"), opened], { ...auto, head: "abc" })
+  assertEquals(pr.stop?.kind, "done")
+  assert(pr.stop!.reason.includes("pull/7 is open") && pr.stop!.reason.includes("merging is the user's"))
 })
 
 Deno.test("[run] an unapproved spec starts nothing", () => {

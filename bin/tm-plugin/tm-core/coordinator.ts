@@ -7,6 +7,7 @@
 import type { Autonomy, Spec, StepDetail, StopLine, Task, TmEvent } from "./types.ts"
 import { nextSteps } from "./graph.ts"
 import { reviewPassed } from "./review.ts"
+import { openedPr } from "./pr.ts"
 
 export const DEFAULT_MAX_PARALLEL = 3
 // ~2,000 tokens at ~4 characters a token
@@ -80,7 +81,7 @@ export type Dispatch = {
 
 export type InFlight = { readonly n: number; readonly title: string; readonly id?: string; readonly since?: string }
 
-export type StopKind = "autonomy" | "plan" | "review" | "done" | "gate" | "blocked"
+export type StopKind = "autonomy" | "plan" | "review" | "pr" | "done" | "gate" | "blocked"
 
 export type RunPlan = {
   readonly task: string
@@ -134,10 +135,14 @@ export function decideRun(
   if (next.done && permits.push && !reviewPassed(events, opts.head)) {
     return stopped("review", "all steps done; before the first push a read-only reviewer checks the change: tm reviewer brief")
   }
+  const pr = openedPr(events)
+  if (next.done && permits.openPr && !pr) {
+    return stopped("pr", "all steps done and reviewed; open the PR: tm pr open")
+  }
   if (next.done) {
     const tail = stopLine === "local" ? "stop line local: commit, never push"
-      : stopLine === "pr" ? "stop line pr: open the PR, then stop; merging is the user's"
-      : stopLine === "merged" ? "stop line merged: the PR may merge once review passes"
+      : stopLine === "pr" ? `stop line pr: PR ${pr} is open; tend it with tm pr status, merging is the user's`
+      : stopLine === "merged" ? `stop line merged: PR ${pr} may merge once it is approved and CI passes`
       : "stop line plan"
     return stopped("done", `all steps done; ${tail}`)
   }
