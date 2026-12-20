@@ -3,12 +3,12 @@
 # Install or update the tm Claude Code plugin (bin/tm-plugin) for every session of this user.
 # Run via install.sh or standalone: bash scripts/tm-plugin.sh
 #
-# Claude Code runs a copy of the plugin and refreshes it only when the version in
-# bin/tm-plugin/.claude-plugin/plugin.json changes, so bump that with every change.
+# The marketplace is this clone, and Claude Code reads the plugin straight from it,
+# so changes land in new sessions without bumping the version in plugin.json.
 set -euo pipefail
 
 DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MARKETPLACE="just011f-dotfiles"
+MARKETPLACE="dolifer-dotfiles"
 PLUGIN="tm@${MARKETPLACE}"
 
 if ! command -v claude > /dev/null 2>&1; then

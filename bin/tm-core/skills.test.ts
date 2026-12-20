@@ -288,7 +288,7 @@ Deno.test("[session] serialise → parse round-trip", () => {
   const ref: SessionRef = {
     sessionId: "test-xyz",
     startedAt: "2026-12-19T09:00:00Z",
-    projectRoot: "/Users/denis/projects/dotfiles",
+    projectRoot: "/Users/user/projects/dotfiles",
     steps: [1, 2, 3],
     note: "new",
   }

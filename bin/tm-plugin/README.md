@@ -10,7 +10,7 @@ Step-by-step task tracking with handoffs, session health monitoring, and ADHD-op
 bash ~/.dotfiles/scripts/tm-plugin.sh
 ```
 
-Bump `version` in `.claude-plugin/plugin.json` with every change: Claude Code refreshes its copy only then.
+No version bump is needed after a change: Claude Code reads the plugin straight from the clone, so new sessions pick it up.
 
 The `tm` CLI is compiled separately:
 

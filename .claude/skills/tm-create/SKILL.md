@@ -44,7 +44,7 @@ Invoked as `/tm-create` or when the user says "create a task for this", "make a 
     "Write integration tests for auth flows",
     "Update API docs"
   ],
-  "project": "/Users/denis/projects/paper-net"
+  "project": "/Users/user/projects/paper-net"
 }
 ```
 
