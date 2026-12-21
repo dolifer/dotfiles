@@ -8,7 +8,7 @@ import { eventLine } from "../tm-core/events"
 import {
   parseTask, parseIndex, serialiseTask, serialiseIndex,
   taskPaths, indexEntryFrom, upsertIndexEntry,
-  currentFilePath, globalCurrentPath,
+  currentFilePath, globalCurrentPath, rootCandidates,
   parseStepDetail,
 } from "../tm-core/store"
 
@@ -195,15 +195,12 @@ export async function writeHandoff(write: WriteFn, root: string, slug: string, c
 
 // ── Project root detection ────────────────────────────────────────────────────
 
-export async function findProjectRoot(stat: StatFn, cwd: string): Promise<string> {
-  let dir = cwd
-  while (true) {
-    try {
-      await stat(join(dir, ".claude", "tasks"))
-      return dir
-    } catch { /* not found at this level */ }
-    const parent = dirname(dir)
-    if (parent === dir) return cwd
-    dir = parent
+// The nearest folder with .claude/tasks or .git, else cwd
+export async function findProjectRoot(stat: StatFn, cwd: string, home: string): Promise<string> {
+  for (const dir of rootCandidates(cwd, home)) {
+    for (const marker of [join(dir, ".claude", "tasks"), join(dir, ".git")]) {
+      try { await stat(marker); return dir } catch { /* not at this level */ }
+    }
   }
+  return cwd
 }

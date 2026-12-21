@@ -29,6 +29,7 @@ brew "tlrc"    # tldr: example-first command cheat sheets
 brew "btop"    # process, CPU, memory, disk and network monitor
 brew "dust"    # which folders are eating the disk
 brew "xh"      # friendly HTTP client for quick API calls
+brew "deno"    # builds and tests the tm CLI (scripts/tm-plugin.sh)
 
 # ------------------------------------------------------------------------------
 # Cask

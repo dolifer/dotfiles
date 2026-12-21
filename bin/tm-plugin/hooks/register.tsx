@@ -200,7 +200,7 @@ export const register: Register = (on, options) => {
   on("session.start", async ($, e, next) => {
     const cwd  = await $.session.cwd()
     const home = (await $.env.get("HOME")) ?? ""
-    const root = await findProjectRoot((p) => $.fs.stat(p), cwd)
+    const root = await findProjectRoot((p) => $.fs.stat(p), cwd, home)
     update($, projectRootAtom, () => root)
 
     // /tm-config choices survive restarts: the saved file wins over the plugin options

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Install or update the tm Claude Code plugin (bin/tm-plugin) for every session of this user.
+# Build the tm CLI (bin/tm.ts) into ~/.local/bin/tm, then install or update the tm Claude Code
+# plugin (bin/tm-plugin) for every session of this user. Both, so their commands never drift apart.
 # Run via install.sh or standalone: bash scripts/tm-plugin.sh
 #
 # The marketplace is this clone, and Claude Code reads the plugin straight from it,
@@ -10,6 +11,15 @@ set -euo pipefail
 DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MARKETPLACE="dolifer-dotfiles"
 PLUGIN="tm@${MARKETPLACE}"
+
+if ! command -v deno > /dev/null 2>&1; then
+  echo "deno not found, tm CLI not built (brew install deno)"
+  exit 1
+fi
+
+mkdir -p "$HOME/.local/bin"
+deno compile --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca \
+  --allow-net=localhost --output "$HOME/.local/bin/tm" "$DOTFILES/bin/tm.ts"
 
 if ! command -v claude > /dev/null 2>&1; then
   echo "claude CLI not found, tm plugin skipped"

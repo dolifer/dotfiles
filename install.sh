@@ -415,14 +415,14 @@ EOF
 
 # --- tm plugin for Claude Code ---
 install_tm_plugin() {
-  step "🤖 tm plugin (Claude Code)"
+  step "🤖 tm (CLI and Claude Code plugin)"
 
   if bash "$DOTFILES/scripts/tm-plugin.sh" 2>&1 | indent; then
     ok "Ready ${DIM}(new Claude Code sessions)${RESET}"
-    track "🤖" "tm plugin — ready"
+    track "🤖" "tm — ready"
   else
-    warn "Not installed ${DIM}(see: bash ~/.dotfiles/scripts/tm-plugin.sh)${RESET}"
-    track "⚠️" "tm plugin — failed"
+    warn "Not fully installed ${DIM}(see: bash ~/.dotfiles/scripts/tm-plugin.sh)${RESET}"
+    track "⚠️" "tm — failed"
   fi
 }
 

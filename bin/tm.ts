@@ -12,7 +12,7 @@ import {
   parseComments, serialiseComments, emptyComments,
   makeAnchor, addThread, replyToThread, setThreadStatus, reconcileThreads,
   normaliseText,
-  sessionLogPath, parseSessionLog, serialiseSessionLog, appendSession,
+  sessionLogPath, parseSessionLog, serialiseSessionLog, appendSession, rootCandidates,
 } from "./tm-plugin/tm-core/store.ts"
 import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-plugin/tm-core/types.ts"
 import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
@@ -40,6 +40,7 @@ import {
 import type { CheckRun, Disposition, DispositionKind, PrComment } from "./tm-plugin/tm-core/pr.ts"
 import { planStepCommit } from "./tm-plugin/tm-core/commit.ts"
 import { parse as parseYaml } from "jsr:@std/yaml@1"
+import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
@@ -50,18 +51,14 @@ const HOME       = Deno.env.get("HOME") ?? "/tmp"
 const CWD        = Deno.cwd()
 const SESSION_ID = Deno.env.get("CLAUDE_SESSION_ID") ?? ""  // set by Claude Code harness
 
+// The nearest folder with .claude/tasks or .git, else CWD
 function findProjectRoot(): string {
-  // Walk up from CWD looking for .claude/tasks/index.json
-  let dir = CWD
-  while (true) {
-    try {
-      Deno.statSync(`${dir}/.claude/tasks`)
-      return dir
-    } catch { /* not found */ }
-    const parent = dir.replace(/\/[^/]+$/, "")
-    if (parent === dir) return CWD
-    dir = parent
+  for (const dir of rootCandidates(CWD, HOME)) {
+    for (const marker of [`${dir}/.claude/tasks`, `${dir}/.git`]) {
+      try { Deno.statSync(marker); return dir } catch { /* not at this level */ }
+    }
   }
+  return CWD
 }
 
 async function readFile(path: string): Promise<string | null> {
@@ -117,7 +114,7 @@ async function activeTask(root: string): Promise<{ task: Task; root: string } | 
 async function allTasks(): Promise<Array<IndexEntry & { source: string }>> {
   const root = findProjectRoot()
   const idx = await loadIndex(root)
-  const globalIdx = await loadIndex(HOME + "/.claude")
+  const globalIdx = await loadIndex(HOME)
 
   return [
     ...idx.tasks.map(t => ({ ...t, source: "project" })),
@@ -159,7 +156,7 @@ async function cmdSearch(query: string): Promise<void> {
     const root = entry.projectRoot || findProjectRoot()
     const idx  = await loadIndex(root)
     const e    = idx.tasks.find(t => t.id === entry.id) ??
-                 (await loadIndex(HOME + "/.claude")).tasks.find(t => t.id === entry.id)
+                 (await loadIndex(HOME)).tasks.find(t => t.id === entry.id)
     if (!e) continue
 
     // title / id match
@@ -375,6 +372,7 @@ async function createTask(input: NewInput): Promise<void> {
   }
 
   await saveTask(root, task)
+  await writeCurrent(root, id)
   if (SESSION_ID) await recordSession(root, slug, id, [1], "new")
 
   const paths = taskPaths(root, slug)
@@ -704,7 +702,7 @@ async function readEvents(root: string, slug: string): Promise<TmEvent[]> {
 async function activeOrExit(id?: string): Promise<{ task: Task; root: string }> {
   if (id) {
     const root = findProjectRoot()
-    const entry = (await loadIndex(root)).tasks.find(t => t.id === id || t.slug === id)
+    const entry = (await findEntryAcrossProjects(id))?.entry
     const task = entry ? await loadTask(entry.projectRoot || root, entry.slug) : null
     if (!entry || !task) { console.error(`Task not found: ${id}`); Deno.exit(1) }
     return { task, root: entry.projectRoot || root }
@@ -1252,7 +1250,7 @@ async function cmdNext(args: string[]): Promise<void> {
   let root = findProjectRoot()
   let task: Task | null = null
   if (id) {
-    const entry = (await loadIndex(root)).tasks.find(t => t.id === id || t.slug === id)
+    const entry = (await findEntryAcrossProjects(id))?.entry
     if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
     root = entry.projectRoot || root
     task = await loadTask(root, entry.slug)
@@ -1290,12 +1288,9 @@ async function closeGhIssue(issue: number, root: string): Promise<void> {
 }
 
 async function cmdShow(id: string): Promise<void> {
-  const root = findProjectRoot()
-  const idx = await loadIndex(root)
-  const entry = id
-    ? idx.tasks.find(t => t.id === id || t.slug === id)
-    : idx.tasks.find(t => t.status === "active")
-  if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+  const found = await locate(id)
+  if (!found) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+  const { entry, root } = found
 
   const task = await loadTask(root, entry.slug)
   if (!task) { console.error("task.md not found"); Deno.exit(1) }
@@ -1963,12 +1958,9 @@ async function buildTaskHtml(root: string, slug: string): Promise<{ html: string
 }
 
 async function cmdExport(id: string): Promise<void> {
-  const root = findProjectRoot()
-  const idx  = await loadIndex(root)
-  const entry = id
-    ? idx.tasks.find(t => t.id === id || t.slug === id)
-    : idx.tasks.find(t => t.status === "active")
-  if (!entry) { console.error(`Task not found: ${id ?? "(active)"}`); Deno.exit(1) }
+  const found = await locate(id)
+  if (!found) { console.error(`Task not found: ${id ?? "(active)"}`); Deno.exit(1) }
+  const { entry, root } = found
 
   const { html } = await buildTaskHtml(root, entry.slug)
   const outPath = `${taskPaths(root, entry.slug).dir}/review.html`
@@ -1983,12 +1975,9 @@ async function cmdExport(id: string): Promise<void> {
 // With --write, reads Claude's JSON reply from stdin and persists replies back
 // to comments.json, then re-exports the HTML.
 async function cmdReview(id: string | undefined, write: boolean): Promise<void> {
-  const root = findProjectRoot()
-  const idx  = await loadIndex(root)
-  const entry = id
-    ? idx.tasks.find(t => t.id === id || t.slug === id)
-    : idx.tasks.find(t => t.status === "active")
-  if (!entry) { console.error(`Task not found: ${id ?? "(active)"}`); Deno.exit(1) }
+  const found = await locate(id)
+  if (!found) { console.error(`Task not found: ${id ?? "(active)"}`); Deno.exit(1) }
+  const { entry, root } = found
 
   const task = await loadTask(root, entry.slug)
   if (!task) { console.error("task.md not found"); Deno.exit(1) }
@@ -2051,8 +2040,7 @@ async function cmdStep(args: string[]): Promise<void> {
 
   if (cleanArgs.length >= 2) {
     // tm step TM-001 2
-    const idx = await loadIndex(root)
-    const entry = idx.tasks.find(t => t.id === cleanArgs[0] || t.slug === cleanArgs[0])
+    const entry = (await findEntryAcrossProjects(cleanArgs[0]))?.entry
     if (!entry) { console.error(`Task not found: ${cleanArgs[0]}`); Deno.exit(1) }
     root = entry.projectRoot || root
     task = await loadTask(root, entry.slug)
@@ -2137,8 +2125,7 @@ async function cmdPlan(args: string[]): Promise<void> {
   let root = findProjectRoot()
   let task: Task | null = null
   if (idArg) {
-    const idx = await loadIndex(root)
-    const entry = idx.tasks.find(t => t.id === idArg || t.slug === idArg)
+    const entry = (await findEntryAcrossProjects(idArg))?.entry
     if (!entry) { console.error(`Task not found: ${idArg}`); Deno.exit(1) }
     root = entry.projectRoot || root
     task = await loadTask(root, entry.slug)
@@ -2184,8 +2171,7 @@ async function cmdSpec(args: string[]): Promise<void> {
   let task: Task | null = null
   let rest = args
   if (args[0] && /^[A-Z]+-\d+/.test(args[0])) {
-    const idx = await loadIndex(root)
-    const entry = idx.tasks.find(t => t.id === args[0] || t.slug === args[0])
+    const entry = (await findEntryAcrossProjects(args[0]))?.entry
     if (!entry) { console.error(`Task not found: ${args[0]}`); Deno.exit(1) }
     root = entry.projectRoot || root
     task = await loadTask(root, entry.slug)
@@ -2260,14 +2246,14 @@ async function cmdSpec(args: string[]): Promise<void> {
 
 async function cmdSwitch(id: string): Promise<void> {
   if (!id) { console.error("Usage: tm switch <task-id>"); Deno.exit(1) }
-  const root = findProjectRoot()
-  const idx = await loadIndex(root)
-  const entry = idx.tasks.find(t => t.id === id || t.slug === id)
-  if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+  const found = await findEntryAcrossProjects(id)
+  if (!found) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+  const { entry } = found
+  const root = entry.projectRoot || found.root
 
   // Pause the current active task
   const current = await resolveActiveTask(root)
-  if (current && current.task.id !== id) {
+  if (current && current.root === root && current.task.id !== entry.id) {
     const paused = { ...current.task, status: "paused" as const }
     await saveTask(root, paused)
   }
@@ -2277,6 +2263,7 @@ async function cmdSwitch(id: string): Promise<void> {
   if (!task) { console.error("task.md not found"); Deno.exit(1) }
   const activated = { ...task, status: "active" as const }
   await saveTask(root, activated)
+  await writeCurrent(root, entry.id)
   console.log(`Switched to ${id}: ${task.title}`)
   console.log(`Step ${task.activeStep}/${task.steps.length} active`)
 }
@@ -2315,7 +2302,7 @@ async function resolveActiveTask(root: string): Promise<{ task: Task; root: stri
   }
   const globalId = await readGlobalCurrent()
   if (globalId) {
-    const globalIdx = await loadIndex(`${HOME}/.claude`)
+    const globalIdx = await loadIndex(HOME)
     const entry = globalIdx.tasks.find(t => t.id === globalId)
     if (entry?.projectRoot) {
       const task = await loadTask(entry.projectRoot, entry.slug)
@@ -2323,6 +2310,16 @@ async function resolveActiveTask(root: string): Promise<{ task: Task; root: stri
     }
   }
   return activeTask(root)
+}
+
+// The task named by id, else the active one, with the folder it lives in
+async function locate(id?: string): Promise<{ entry: { id: string; slug: string }; root: string } | null> {
+  if (id) {
+    const found = await findEntryAcrossProjects(id)
+    return found && { entry: found.entry, root: found.entry.projectRoot || found.root }
+  }
+  const active = await resolveActiveTask(findProjectRoot())
+  return active && { entry: active.task, root: active.root }
 }
 
 async function findEntryAcrossProjects(id: string): Promise<{ entry: IndexEntry; root: string } | null> {
@@ -2344,7 +2341,7 @@ async function findEntryAcrossProjects(id: string): Promise<{ entry: IndexEntry;
   } catch { /* ~/projects not listable */ }
 
   // 3. global ~/.claude index
-  const globalIdx = await loadIndex(`${HOME}/.claude`)
+  const globalIdx = await loadIndex(HOME)
   const globalEntry = globalIdx.tasks.find(t => t.id === id || t.slug === id)
   if (globalEntry) {
     const entryRoot = globalEntry.projectRoot?.startsWith("~/")
@@ -2361,9 +2358,9 @@ async function cmdNote(note: string): Promise<void> {
   const root = findProjectRoot()
   const result = await resolveActiveTask(root)
   if (!result) { console.error("No active task"); Deno.exit(1) }
-  const { task } = result
+  const { task, root: taskRoot } = result
 
-  const paths = taskPaths(root, task.slug)
+  const paths = taskPaths(taskRoot, task.slug)
   const stepN = task.activeStep
   const path  = paths.stepDetailMd(stepN)
   const existing = await readFile(path) ?? ""
@@ -2438,9 +2435,9 @@ async function cmdContext(note: string): Promise<void> {
   const root = findProjectRoot()
   const result = await resolveActiveTask(root)
   if (!result) { console.error("No active task"); Deno.exit(1) }
-  const { task } = result
+  const { task, root: taskRoot } = result
 
-  const paths = taskPaths(root, task.slug)
+  const paths = taskPaths(taskRoot, task.slug)
   const file = `${paths.contextDir}/${new Date().toISOString().slice(0, 10)}.md`
   const existing = await readFile(file) ?? ""
   await writeFile(file, existing + `\n- ${note}\n`)
@@ -3058,7 +3055,7 @@ async function cmdAnalyse(id?: string): Promise<void> {
   let taskRoot  = root
   if (!taskEntry) {
     // try global
-    const globalIdx = await loadIndex(HOME + "/.claude")
+    const globalIdx = await loadIndex(HOME)
     const ge = id
       ? globalIdx.tasks.find(t => t.id === id || t.slug === id)
       : globalIdx.tasks.find(t => t.status === "active")
@@ -3200,6 +3197,10 @@ function printAnalysis(a: TaskAnalysis): void {
 
 const [cmd, ...rest] = Deno.args
 
+// Help goes to stdout with exit 0, before any command runs
+const help = cliHelp(Deno.args)
+if (help !== null) { console.log(help); Deno.exit(0) }
+
 switch (cmd) {
   case "list":       await cmdList(rest.includes("--json"), {
                        status: rest.find(a => a.startsWith("--status="))?.split("=")[1],
@@ -3237,6 +3238,6 @@ switch (cmd) {
   case "analyze":    await cmdAnalyse(rest[0]); break
   default:
     console.error(`Unknown command: ${cmd}`)
-    console.error("Commands: list, new, status, next, run, brief, ask, fail, reviewer, pr, done, accept, show, step, plan, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
+    console.error(`Commands: ${Object.keys(COMMANDS).join(", ")}\nRun: tm help`)
     Deno.exit(1)
 }

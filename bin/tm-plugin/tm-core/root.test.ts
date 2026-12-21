@@ -1,0 +1,48 @@
+// tm-core/root.test.ts — a repo's tasks stay in the repo, and the newest task is the current one
+// Run: deno test --allow-all bin/tm-plugin/tm-core/root.test.ts
+
+import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
+import { rootCandidates } from "./store.ts"
+
+const cli = new URL("../../tm.ts", import.meta.url).pathname
+
+Deno.test("[root] the home folder is searched only when you are in it", () => {
+  assertEquals(rootCandidates("/u/me/code/app", "/u/me"), ["/u/me/code/app", "/u/me/code", ])
+  assertEquals(rootCandidates("/u/me", "/u/me"), ["/u/me", "/u"])
+  assertEquals(rootCandidates("/srv/app", "/u/me"), ["/srv/app", "/srv"])
+})
+
+Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", async () => {
+  const home = await Deno.realPath(await Deno.makeTempDir())
+  const repo = `${home}/code/app`
+  await Deno.mkdir(`${repo}/.git`, { recursive: true })
+  const tm = async (cwd: string, args: string[], input = "") => {
+    const child = new Deno.Command(Deno.execPath(), {
+      args: ["run", "--allow-all", cli, ...args], cwd, env: { HOME: home, CLAUDE_SESSION_ID: "", TM_ROLE: "" },
+      stdin: "piped", stdout: "piped", stderr: "piped",
+    }).spawn()
+    const w = child.stdin.getWriter()
+    await w.write(new TextEncoder().encode(input))
+    await w.close()
+    const { success, stdout, stderr } = await child.output()
+    const out = new TextDecoder().decode(stdout) + new TextDecoder().decode(stderr)
+    assert(success, `tm ${args.join(" ")}: ${out}`)
+    return out
+  }
+  const create = (cwd: string, title: string) => tm(cwd, ["new", "--from-stdin"], JSON.stringify({ title, steps: ["one"] }))
+  try {
+    await create(home, "Home task")
+    // a repo without tasks of its own still sees the home task, and notes land beside it
+    assertStringIncludes(await tm(repo, ["status"]), "TM-001 › step 1/1")
+    await tm(repo, ["note", "from the repo"])
+    assertStringIncludes(await tm(repo, ["show"]), "Home task")
+
+    assertStringIncludes(await create(repo, "Repo task"), `Root: ${repo}\n`)
+    await create(repo, "Second repo task")
+    assertStringIncludes(await tm(repo, ["status"]), "TM-002")
+    await tm(repo, ["switch", "TM-001"])
+    assertStringIncludes(await tm(repo, ["show"]), "Repo task")
+  } finally {
+    await Deno.remove(home, { recursive: true })
+  }
+})
