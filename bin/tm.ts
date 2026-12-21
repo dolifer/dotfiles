@@ -17,7 +17,7 @@ import {
 import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-plugin/tm-core/types.ts"
 import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
 import {
-  parseSpec, serialiseSpec, emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine,
+  DEFAULT_STOP_LINE, parseSpec, serialiseSpec, emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine,
   isStopLine, formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy, setAutonomy,
 } from "./tm-plugin/tm-core/spec.ts"
 import { nextSteps, statusAfterEvidence, formatNext } from "./tm-plugin/tm-core/graph.ts"
@@ -38,6 +38,7 @@ import {
   replyText, summariseChecks,
 } from "./tm-plugin/tm-core/pr.ts"
 import type { CheckRun, Disposition, DispositionKind, PrComment } from "./tm-plugin/tm-core/pr.ts"
+import { planStepCommit } from "./tm-plugin/tm-core/commit.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
@@ -528,6 +529,33 @@ async function runCheck(cmd: string, cwd: string): Promise<CheckResult> {
   }
 }
 
+// A step that closes with passing checks commits the files it owns (never pushes), so the
+// review gate and the PR see the change. Parallel workers share one index: retry on its lock.
+async function commitStep(root: string, task: Task, n: number, title: string, owns: readonly string[] | undefined, stopLine: StopLine, ts: string): Promise<void> {
+  const plan = planStepCommit({ enabled: (await readTmConfig()).commitSteps !== false, stopLine, taskId: task.id, step: n, title, owns })
+  if (!plan.commit) { if (plan.reason !== "commitSteps is off") console.log(`  no commit: ${plan.reason}`); return }
+  // Exact changed files, so a glob that matches nothing never fails the add
+  const ls = await git(root, "ls-files", "-z", "-m", "-o", "-d", "--exclude-standard", "--", ...plan.pathspecs)
+  if (!ls.ok) return  // not a git checkout
+  const files = [...new Set(ls.out.split("\0").filter(Boolean))]
+  if (!files.length) { console.log("  no commit: nothing changed in the owned paths"); return }
+  const run = async (...args: string[]) => {
+    for (let i = 0; ; i++) {
+      const { code, stderr } = await new Deno.Command("git", { args, cwd: root, stdout: "null", stderr: "piped" }).output()
+      const err = new TextDecoder().decode(stderr)
+      if (code === 0 || i >= 9 || !err.includes("index.lock")) return { code, err }
+      await new Promise(r => setTimeout(r, 200 + Math.random() * 300))
+    }
+  }
+  const add = await run("add", "-A", "--", ...files)
+  if (add.code !== 0) { console.error(`  no commit: git add failed: ${add.err.trim()}`); return }
+  const c = await run("commit", "-q", "-m", plan.message, "--", ...files)
+  if (c.code !== 0) { console.error(`  no commit: ${c.err.trim()}`); return }
+  const sha = (await gitHead(root))?.slice(0, 12)
+  await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.commit", step: n, id: sha, note: plan.message }])
+  console.log(`  ✓ committed ${sha}: ${plan.message}`)
+}
+
 function setStatus(task: Task, n: number, status: Step["status"]): Task {
   return { ...task, steps: task.steps.map(s => s.n === n ? { ...s, status } : s) }
 }
@@ -594,6 +622,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
     }
     finalStatus = statusAfterEvidence(autonomy, detail?.gate)
     console.log(`✓ ${checks.length} check(s) passed · evidence in step-${stepN}.evidence.md`)
+    await commitStep(root, task, stepN, step.title, detail?.owns, spec?.stopLine ?? DEFAULT_STOP_LINE, ts)
   }
 
   const updated = finalStatus === "done"

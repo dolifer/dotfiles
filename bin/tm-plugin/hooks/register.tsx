@@ -151,6 +151,7 @@ const CONFIG_DEFAULTS = {
   maxParallel:        3,
   reviewAgent:        "claude" as "claude" | "codex",
   prNoToolNames:      true,
+  commitSteps:        true,
 }
 type TmConfig = typeof CONFIG_DEFAULTS
 
@@ -190,6 +191,7 @@ export const register: Register = (on, options) => {
     maxParallel:        Number(options.maxParallel ?? CONFIG_DEFAULTS.maxParallel),
     reviewAgent:        (options.reviewAgent as TmConfig["reviewAgent"]) ?? CONFIG_DEFAULTS.reviewAgent,
     prNoToolNames:      Boolean(options.prNoToolNames ?? CONFIG_DEFAULTS.prNoToolNames),
+    commitSteps:        Boolean(options.commitSteps ?? CONFIG_DEFAULTS.commitSteps),
   }
 
   // ── session.start ─────────────────────────────────────────────────────────
@@ -690,6 +692,7 @@ Propose the full step list (replace or refine existing steps as needed).`
         `  maxParallel        ${cfg.maxParallel}  (steps tm run starts at once)`,
         `  reviewAgent        ${cfg.reviewAgent}  (claude | codex: reviews before the first push)`,
         `  prNoToolNames      ${cfg.prNoToolNames}  (tm pr open refuses tool names and attribution lines)`,
+        `  commitSteps        ${cfg.commitSteps}  (a step that closes with passing checks commits the files it owns)`,
         "",
         `  stored at ~/.claude/tasks/.tm-config.json`,
       ]

@@ -665,6 +665,70 @@ Deno.test("[run] a two-step task runs to stop line local; restarts start nothing
   await Deno.remove(root, { recursive: true })
 })
 
+// ── [commit] a step that closes with passing checks commits only what it owns ─
+
+Deno.test("[commit] tm done commits the step's owned files; other changes stay; markdown evidence works", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+  const g = (...a: string[]) => new Deno.Command("git", {
+    args: ["-c", "user.name=t", "-c", "user.email=t@example.com", ...a], cwd: root, stdout: "piped", stderr: "null",
+  }).output().then(o => new TextDecoder().decode(o.stdout))
+  await Deno.writeTextFile(`${root}/.gitignore`, ".claude/\n")
+  await g("init", "-q", "-b", "main")
+  await g("add", ".")
+  await g("commit", "-q", "-m", "init")
+  await g("config", "user.name", "t")
+  await g("config", "user.email", "t@example.com")
+
+  const tm = (...a: string[]) => runTm(root, "s", ...a)
+  const tmIn = async (input: string, extra: Record<string, string>, ...a: string[]) => {
+    const p = new Deno.Command("deno", {
+      args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca",
+        "--allow-net=localhost", new URL("../../tm.ts", import.meta.url).pathname, ...a],
+      stdin: "piped", stdout: "piped", stderr: "piped", cwd: root, env: tmEnv(extra),
+    }).spawn()
+    const w = p.stdin.getWriter()
+    await w.write(new TextEncoder().encode(input))
+    await w.close()
+    const { code, stdout, stderr } = await p.output()
+    return { code, out: new TextDecoder().decode(stdout), err: new TextDecoder().decode(stderr) }
+  }
+  assertEquals((await tmIn(JSON.stringify({
+    title: "Commits", body: "Two files", spec: { stopLine: "local" },
+    steps: [
+      { title: "Make a", owns: ["src/**"], checks: ["test -f src/a.txt"], acceptance: ["a exists"], deps: [] },
+      { title: "Make b", owns: ["b.txt"], checks: ["test -f b.txt"], acceptance: ["b exists"], deps: [] },
+    ],
+  }), {}, "new", "--from-stdin")).code, 0)
+  await tm("spec", "stop", "local")
+  await tm("spec", "autonomy", "auto-task")
+  await tm("spec", "approve")
+  await tm("run", "--json")
+
+  await Deno.mkdir(`${root}/src`)
+  await Deno.writeTextFile(`${root}/src/a.txt`, "a")
+  await Deno.writeTextFile(`${root}/b.txt`, "b")       // step 2's file, not yet done
+  await Deno.writeTextFile(`${root}/notes.txt`, "x")   // nobody owns it
+  const md = "Made it.\n\n## Acceptance\n- a exists: test -f src/a.txt\n\n## Unverified\n- nothing\n"
+  const done1 = await tmIn(md, { TM_ROLE: "worker" }, "done", "1", "--evidence", "-")
+  assertEquals(done1.code, 0, done1.err)
+  assertStringIncludes(done1.out, "committed")
+  assertEquals((await g("log", "-1", "--format=%s")).trim(), "TM-001 step 1: Make a")
+  assertEquals((await g("show", "--name-only", "--format=", "HEAD")).trim(), "src/a.txt")
+  assertEquals((await g("status", "--porcelain")).trim().split("\n").sort(), ["?? b.txt", "?? notes.txt"])
+
+  const events = (await Deno.readTextFile(`${root}/.claude/tasks/TM-001-commits/events.jsonl`)).trim().split("\n").map(l => JSON.parse(l))
+  assertEquals(events.filter(e => e.type === "step.commit").map(e => e.step), [1])
+
+  // stop line plan never commits
+  await tm("spec", "stop", "plan")
+  const done2 = await tmIn(JSON.stringify({ acceptance: [{ item: "b exists", proof: "test -f" }] }), { TM_ROLE: "worker" }, "done", "2", "--evidence", "-")
+  assertEquals(done2.code, 0, done2.err)
+  assertStringIncludes(done2.out, "no commit: stop line plan")
+  assertEquals((await g("rev-list", "--count", "HEAD")).trim(), "2")
+  await Deno.remove(root, { recursive: true })
+})
+
 // ── [review] gate before the first push: brief, blocking findings reopen steps, verdict per head ─
 
 Deno.test("[review] stop line pr waits for a read-only review; blocking findings reopen the owning step", async () => {

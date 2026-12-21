@@ -137,6 +137,27 @@ Deno.test("[evidence] every acceptance item needs a non-empty proof", () => {
   assertEquals(unprovenItems(["A works", "B works", "C works"], ev), ["B works", "C works"])
 })
 
+Deno.test("[evidence] markdown input: acceptance bullets with proofs, unverified bullets, the rest as notes", () => {
+  const md = [
+    "Ran the suite: 157 passed.",
+    "",
+    "## Acceptance",
+    "- [x] A works: unit test [a] passes",
+    "- B works — tried it by hand",
+    "- step: with a colon in the item: proof here",
+    "- C works",
+    "",
+    "## Unverified",
+    "- Safari",
+  ].join("\n")
+  const ev = parseEvidenceInput(md)
+  assertEquals(ev.notes, "Ran the suite: 157 passed.")
+  assertEquals(ev.unverified, ["Safari"])
+  assertEquals(ev.acceptance?.[0], { item: "A works", proof: "unit test [a] passes" })
+  assertEquals(ev.acceptance?.[1], { item: "B works", proof: "tried it by hand" })
+  assertEquals(unprovenItems(["A works", "B works", "step: with a colon in the item", "C works"], ev), ["C works"])
+})
+
 Deno.test("[evidence] file lists checks with output tails, proofs and gaps", () => {
   const md = serialiseEvidence({
     task: "TM-1", step: 2, date: "2026-12-20T20:00:00Z", passed: false,

@@ -66,14 +66,40 @@ export function parseEvidenceInput(raw: string): EvidenceInput {
       }
     } catch { /* not JSON after all: keep it as notes */ }
   }
-  return { acceptance: [], unverified: [], notes: text }
+  return parseEvidenceMarkdown(text)
+}
+
+// Markdown evidence: "## Acceptance" bullets "- <item>: <proof>", "## Unverified" bullets, the rest is notes
+function parseEvidenceMarkdown(text: string): EvidenceInput {
+  const acceptance: { item: string; proof: string }[] = []
+  const unverified: string[] = []
+  const notes: string[] = []
+  let section = ""
+  for (const line of text.split("\n")) {
+    const h = line.match(/^#{2,3}\s+(.+?)\s*$/)
+    if (h) { section = h[1].toLowerCase(); continue }
+    const b = line.match(/^\s*[-*]\s+(?:\[[ x]\]\s+)?(.+)$/)
+    if (b && section.startsWith("acceptance")) {
+      const cut = b[1].search(/:\s|\s[—–]\s/)
+      acceptance.push(cut === -1
+        ? { item: b[1].trim(), proof: "" }
+        : { item: b[1].slice(0, cut).trim(), proof: b[1].slice(cut).replace(/^(:|\s[—–])\s*/, "").trim() })
+    } else if (b && section.startsWith("unverified")) {
+      unverified.push(b[1].trim())
+    } else if (line.trim()) {
+      notes.push(line)
+    }
+  }
+  return { acceptance, unverified, notes: notes.join("\n") }
 }
 
 // Acceptance items the evidence does not prove (matched by text, case and spacing ignored)
 export function unprovenItems(required: readonly string[], ev: EvidenceInput): string[] {
   const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim()
-  const proven = new Set((ev.acceptance ?? []).filter(a => a.proof.trim()).map(a => norm(a.item)))
-  return required.filter(r => !proven.has(norm(r)))
+  const proofs = (ev.acceptance ?? []).filter(a => a.proof.trim())
+  // An item may itself hold ": " — then the proof line reads "<item>: <proof>" with the cut too early
+  const proves = (r: string) => proofs.some(a => norm(a.item) === norm(r) || norm(`${a.item}: ${a.proof}`).startsWith(norm(r) + ":"))
+  return required.filter(r => !proves(r))
 }
 
 export function serialiseEvidence(e: Evidence): string {

@@ -59,6 +59,10 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
   {"acceptance":[{"item":"tests pass","proof":"deno test: 129 passed"}],"unverified":["Mac compile"],"notes":"..."}
   ```
 
+  Markdown works too: bullets `- <item>: <proof>` under `## Acceptance`, bullets under `## Unverified`, everything else is notes.
+
+- When the checks pass and the stop line allows commits (`local`, `pr`, `merged`), `tm done` commits the files the step owns as `<task> step <n>: <title>`, so the review gate and the PR see the change. It never pushes. A step without `owns` is left for you to commit. Turn it off with `/tm-config commitSteps false`.
+
 - A step with `gate: review` or `human` goes to `review` (`?`) after `tm done` in auto modes, and dependents wait until `tm accept [<n>]`.
 - Every status change, spec approval, answer and evidence lands in `events.jsonl` next to `task.md`, one JSON line each.
 
@@ -137,3 +141,4 @@ Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.opt
 | `maxParallel` | `3` | Steps `tm run` starts at once |
 | `reviewAgent` | `claude` | Reviewer before the first push: `claude` or `codex` |
 | `prNoToolNames` | `true` | `tm pr open` refuses tool names and attribution lines |
+| `commitSteps` | `true` | A step that closes with passing checks commits the files it owns |
