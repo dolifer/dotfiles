@@ -26,6 +26,7 @@ declare module 'claude-code' {
         autonomy:           "guided" | "auto-step" | "auto-task"
         maxParallel:        number
         reviewAgent:        "claude" | "codex"
+        prNoToolNames:      boolean
       }
     }
   }
