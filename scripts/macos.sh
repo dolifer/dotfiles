@@ -76,12 +76,21 @@ defaults write com.apple.finder AppleShowAllFiles -bool true
 # Show all filename extensions
 defaults write NSGlobalDomain AppleShowAllExtensions -bool true
 
-# Always show the path bar at the bottom of Finder windows
+# Always show the path bar at the bottom of Finder windows, and the status bar
 defaults write com.apple.finder ShowPathbar -bool true
+defaults write com.apple.finder ShowStatusBar -bool true
 
-# Use list view by default
+# Show the full POSIX path in the window title
+defaults write com.apple.finder _FXShowPosixPathInTitle -bool true
+
+# List view by default, and for search results
 # Other modes: icnv (icon), clmv (column), glyv (gallery)
 defaults write com.apple.finder FXPreferredViewStyle -string "Nlsv"
+defaults write com.apple.finder FXPreferredSearchViewStyle -string "Nlsv"
+
+# Never write .DS_Store on network or USB volumes: they always open in the list view above
+defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true
+defaults write com.apple.desktopservices DSDontWriteUSBStores -bool true
 
 # Keep folders on top when sorting by name
 defaults write com.apple.finder _FXSortFoldersFirst -bool true
@@ -97,6 +106,11 @@ defaults write NSGlobalDomain com.apple.springing.enabled -bool true
 
 # Remove the spring loading delay for directories
 defaults write NSGlobalDomain com.apple.springing.delay -float 0
+
+# FXPreferredViewStyle only applies to folders without saved view settings: those live in .DS_Store.
+# find exits non-zero on permission-denied dirs under ~/Library, so never let it abort the script.
+find "$HOME" \( -name .git -o -name node_modules -o -name .Trash -o -path "$HOME/Library/CloudStorage" \) -prune \
+  -o -name .DS_Store -type f -print0 2>/dev/null | xargs -0 rm -f 2>/dev/null || true
 
 # ==============================================================================
 # Apply changes

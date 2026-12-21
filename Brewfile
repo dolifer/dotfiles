@@ -39,6 +39,8 @@ cask "ghostty"
 cask "zed"
 cask "bruno"
 cask "fork"
+cask "affine"
+cask "claude-code"
 
 # Orca: runs tm steps as parallel agent workers (tm run --via orca); phone app for remote
 tap "stablyai/orca"
