@@ -41,4 +41,4 @@ Respond with JSON only, no prose:
 - Count total occurrences across the whole session so far, not just the last 5 turns.
 - If nothing was found, return all zeros and `"topFinding": null`.
 - Do not explain findings in prose. JSON only.
-- Do not suggest fixes. The pane badge and `/tm audit` command surface findings to the user.
+- Do not suggest fixes. The pane badge and `/tm-audit` command surface findings to the user.

@@ -30,13 +30,26 @@ deno test --allow-all bin/tm-plugin/tm-core/ bin/tm-rich/
 
 ## What it does
 
-- `/tm new "task name"` — Claude drafts steps, you approve, task starts
-- `/tm done` — marks step complete, writes a handoff doc, advances to next step (guided mode)
-- `/tm next` — steps that can start now, and why the others wait
-- `/tm list` — shows open tasks with step progress bar
-- `/tm status` — current task + step + context usage %
-- `/tm handoff` — write handoff doc manually (decisions, traps, files touched, next-step prompt)
-- `/tm cost` — token usage breakdown
+`/tm` prints the help: what to do next for the active task, how to start one, and every command. A test fails if a registered command or plugin skill is missing from it.
+
+### Start a task
+
+1. `/tm-new <title>` creates the task with an empty draft spec and makes it active (also for the `tm` CLI).
+2. `/tm-plan [notes]` proposes steps (deps, owned files, checks, gates) and open questions. Reply "approve" and Claude saves the plan with `tm plan <id> --from-stdin` (JSON `{steps, goal?, openQuestions?}`). Re-planning replaces the steps while none has gone past active.
+3. `/tm-spec` shows the spec. Set the goal with `/tm-spec goal <text>` if the plan didn't, answer each question with `/tm-spec answer <n> <text>`, then `/tm-spec approve`.
+4. Either go step by step with `/tm-next` and `/tm-done` (guided), or `/tm-spec autonomy auto-task` and `/tm-run` for parallel workers up to the stop line.
+
+From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
+
+### Other commands
+
+- `/tm-status` — current task, step, spec state, context usage %
+- `/tm-next` — steps that can start now, and why the others wait
+- `/tm-done` — marks step complete, writes a handoff doc, advances to next step (guided mode)
+- `/tm-note <text>` — add a note to the active step
+- `/tm-handoff` — write handoff doc manually (decisions, traps, files touched, next-step prompt)
+- `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, switch with a handoff
+- `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
 
 ## Spec and step graph
 
@@ -44,13 +57,13 @@ Every task has a `spec.md` next to `task.md`: Goal, Non-goals, Constraints, Deci
 
 - `tm spec` shows it; `tm spec answer <n> <text>` answers a question: the answer moves to Decisions with today's date and the remaining questions renumber, so the list only holds what is still open.
 - `tm spec approve` is refused while questions are open. Any later change (an answer, a new question, a stop line, a hand edit) puts the spec back to draft.
-- `tm spec ask <text>` and `tm spec stop <line>` add a question and set the stop line. In a session: `/tm-spec` with the same subcommands.
+- `tm spec ask <text>`, `tm spec goal <text>` and `tm spec stop <line>` add a question, set the goal and set the stop line. In a session: `/tm-spec` with the same subcommands, plus `autonomy <level>`.
 
 Steps can carry `deps` (default: the previous step), `owns` (paths it may edit), `checks` (commands that must pass), `gate` (`none`, `review`, `human`), `model` and `agent`. Set them in `tm new --from-stdin` JSON or `tm step <n> --from-stdin`; `tm step <n>` shows them. `/tm-plan` proposes them along with open questions.
 
 ## Autonomy and evidence
 
-`autonomy` decides who closes a step: `guided` (default, you run `/tm done`), `auto-step` (Claude closes it with evidence, then stops) or `auto-task` (Claude also starts the next ready step). Set it with `/tm-config autonomy <level>`, or per task with `tm spec autonomy <level|default>`; the spec wins.
+`autonomy` decides who closes a step: `guided` (default, you run `/tm-done`), `auto-step` (Claude closes it with evidence, then stops) or `auto-task` (Claude also starts the next ready step). Set it with `/tm-config autonomy <level>`, or per task with `tm spec autonomy <level|default>`; the spec wins.
 
 - `tm next [--json]` lists ready steps (deps done, spec approved, no open questions, no `owns` overlap with a running step) and says why the rest wait.
 - `tm done [<n>] --evidence <file|->` re-runs the step's checks in the project root and writes `step-N.evidence.md`. A failing check keeps the step open. In auto modes evidence is required, and every acceptance item needs a proof:

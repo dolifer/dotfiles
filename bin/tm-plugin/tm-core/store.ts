@@ -210,6 +210,19 @@ export function addStep(task: Task, title: string): Task {
   return { ...task, steps: [...task.steps, step] }
 }
 
+// Replace the step list with a fresh plan (from /tm-plan). Refused once any step is past
+// pending/active, so done or running steps are never renumbered under a worker.
+export function replanSteps(task: Task, titles: string[]): { ok: true; task: Task } | { ok: false; error: string } {
+  const clean = titles.map(t => t.trim()).filter(Boolean)
+  if (!clean.length) return { ok: false, error: "the plan has no steps" }
+  const moved = task.steps.find(s => s.status !== "pending" && s.status !== "active")
+  if (moved) {
+    return { ok: false, error: `step ${moved.n} is ${moved.status}; change single steps with tm step <n> --from-stdin instead` }
+  }
+  const steps: Step[] = clean.map((title, i) => ({ n: i + 1, title, status: i === 0 ? "active" : "pending" }))
+  return { ok: true, task: { ...task, steps, activeStep: 1, status: "active" } }
+}
+
 // ── handoff.md parsing / serialisation ───────────────────────────────────────
 
 export function serialiseHandoff(h: Handoff): string {

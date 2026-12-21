@@ -7,7 +7,7 @@ import {
   parseTask, parseIndex, serialiseTask, serialiseIndex,
   taskPaths, globalIndexPath, markStepDone, markStepActive,
   indexEntryFrom, upsertIndexEntry, nextTaskId, makeSlug,
-  addStep, serialiseHandoff, currentFilePath, globalCurrentPath,
+  addStep, replanSteps, serialiseHandoff, currentFilePath, globalCurrentPath,
   serialiseStepDetail, parseStepDetail,
   parseComments, serialiseComments, emptyComments,
   makeAnchor, addThread, replyToThread, setThreadStatus, reconcileThreads,
@@ -18,7 +18,7 @@ import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments
 import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
 import {
   DEFAULT_STOP_LINE, parseSpec, serialiseSpec, emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine,
-  isStopLine, formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy, setAutonomy,
+  isStopLine, formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy, setAutonomy, setGoal,
 } from "./tm-plugin/tm-core/spec.ts"
 import { nextSteps, statusAfterEvidence, formatNext } from "./tm-plugin/tm-core/graph.ts"
 import {
@@ -318,6 +318,28 @@ function stepGraphFields(s: Partial<GraphFields>): GraphFields {
   }
 }
 
+// Write step-N.md for each rich step; a plain-string step gets none (an old one is removed)
+async function writeStepDetails(root: string, slug: string, id: string, steps: readonly NewStepInput[], previous = 0): Promise<void> {
+  const paths = taskPaths(root, slug)
+  for (const [i, s] of steps.entries()) {
+    if (typeof s === "string") {
+      if (i < previous) await Deno.remove(paths.stepDetailMd(i + 1)).catch(() => {})
+      continue
+    }
+    const detail: StepDetail = {
+      step: i + 1,
+      task: id,
+      title: s.title,
+      body: s.body,
+      acceptance: s.acceptance ?? [],
+      refs: s.refs ?? [],
+      ...stepGraphFields(s),
+    }
+    await writeFile(paths.stepDetailMd(i + 1), serialiseStepDetail(detail))
+  }
+  for (let n = steps.length + 1; n <= previous; n++) await Deno.remove(paths.stepDetailMd(n)).catch(() => {})
+}
+
 async function createTask(input: NewInput): Promise<void> {
   // resolve project root
   let root: string
@@ -355,21 +377,8 @@ async function createTask(input: NewInput): Promise<void> {
   await saveTask(root, task)
   if (SESSION_ID) await recordSession(root, slug, id, [1], "new")
 
-  // write step-N.md for any rich steps
   const paths = taskPaths(root, slug)
-  for (const [i, s] of input.steps.entries()) {
-    if (typeof s === "string") continue
-    const detail: StepDetail = {
-      step: i + 1,
-      task: id,
-      title: s.title,
-      body: s.body,
-      acceptance: s.acceptance ?? [],
-      refs: s.refs ?? [],
-      ...stepGraphFields(s),
-    }
-    await writeFile(paths.stepDetailMd(i + 1), serialiseStepDetail(detail))
-  }
+  await writeStepDetails(root, slug, id, input.steps)
 
   // every new task starts with a draft spec
   const sp = input.spec ?? {}
@@ -2115,6 +2124,52 @@ async function cmdStep(args: string[]): Promise<void> {
   if (!detail) console.log("\n(no detail — write with: tm step [id] N --from-stdin)")
 }
 
+// ── tm plan ───────────────────────────────────────────────────────────────────
+// tm plan [<task-id>] --from-stdin   write an approved /tm-plan: JSON
+//   { "steps": [ "title" | { title, body?, acceptance?, deps?, owns?, checks?, gate?, model?, agent? } ],
+//     "goal"?: "...", "openQuestions"?: ["..."] }
+// Replaces the step list while no step has gone past active; the goal is set only if the spec has none.
+
+async function cmdPlan(args: string[]): Promise<void> {
+  const usage = "Usage: tm plan [<task-id>] --from-stdin   (JSON: {steps, goal?, openQuestions?})"
+  if (!args.includes("--from-stdin")) { console.error(usage); Deno.exit(1) }
+  const idArg = args.find(a => a !== "--from-stdin")
+  let root = findProjectRoot()
+  let task: Task | null = null
+  if (idArg) {
+    const idx = await loadIndex(root)
+    const entry = idx.tasks.find(t => t.id === idArg || t.slug === idArg)
+    if (!entry) { console.error(`Task not found: ${idArg}`); Deno.exit(1) }
+    root = entry.projectRoot || root
+    task = await loadTask(root, entry.slug)
+  } else {
+    const result = await resolveActiveTask(root)
+    if (result) { task = result.task; root = result.root }
+  }
+  if (!task) { console.error("No active task. Start one with /tm-new <title> or tm new."); Deno.exit(1) }
+
+  const raw = new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
+  let input: { steps?: NewStepInput[]; goal?: string; openQuestions?: string[] }
+  try { input = JSON.parse(raw) } catch { console.error(`--from-stdin: expected JSON. ${usage}`); Deno.exit(1) }
+  const r = replanSteps(task, (input.steps ?? []).map(stepTitle))
+  if (!r.ok) { console.error(`Not planned: ${r.error}`); Deno.exit(1) }
+
+  await saveTask(root, r.task)
+  await writeStepDetails(root, task.slug, task.id, input.steps!, task.steps.length)
+
+  const specPath = taskPaths(root, task.slug).specMd
+  let spec = parseSpec(await readFile(specPath) ?? "") ?? emptySpec(task.id, task.title, task.notes)
+  if (input.goal?.trim() && !spec.goal.trim()) spec = setGoal(spec, input.goal)
+  for (const q of input.openQuestions ?? []) if (q.trim() && !spec.openQuestions.includes(q.trim())) spec = addQuestion(spec, q)
+  await writeFile(specPath, serialiseSpec(spec))
+  await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "task.planned", note: `${r.task.steps.length} steps` }])
+
+  console.log(`✓ ${task.id}: ${r.task.steps.length} steps planned`)
+  for (const s of r.task.steps) console.log(`  ${s.status === "active" ? "▶" : "○"} ${s.n}. ${s.title}`)
+  console.log(`  ${formatSpecStatus(spec)}`)
+  console.log(`\nNext: /tm-spec to review the spec${spec.openQuestions.length ? ", answer each question with /tm-spec answer <n> <text>" : ""}${spec.goal.trim() ? "" : ", set the goal with /tm-spec goal <text>"}, then /tm-spec approve`)
+}
+
 // ── tm spec ───────────────────────────────────────────────────────────────────
 // tm spec [<task-id>]                     show the spec
 // tm spec [<task-id>] approve             approve (refused while questions are open)
@@ -2122,6 +2177,7 @@ async function cmdStep(args: string[]): Promise<void> {
 // tm spec [<task-id>] ask <text>          add an open question
 // tm spec [<task-id>] stop <line>         set the stop line: plan | local | pr | merged
 // tm spec [<task-id>] autonomy <level>    guided | auto-step | auto-task | default (follow /tm-config)
+// tm spec [<task-id>] goal <text>         set the goal
 
 async function cmdSpec(args: string[]): Promise<void> {
   let root = findProjectRoot()
@@ -2184,6 +2240,12 @@ async function cmdSpec(args: string[]): Promise<void> {
       await save(setStopLine(spec, line as StopLine), `Stop line set to ${line}`)
       return
     }
+    case "goal": {
+      const g = more.join(" ").trim()
+      if (!g) fail("Usage: tm spec goal <text>")
+      await save(setGoal(spec, g), "Goal set")
+      return
+    }
     case "autonomy": {
       const level = more[0] ?? ""
       if (level === "default") { await save(setAutonomy(spec, undefined), "Autonomy follows /tm-config again"); return }
@@ -2192,7 +2254,7 @@ async function cmdSpec(args: string[]): Promise<void> {
       return
     }
     default:
-      fail("Usage: tm spec [<id>] [show|approve|answer <n> <text>|ask <text>|stop <line>|autonomy <level>]")
+      fail("Usage: tm spec [<id>] [show|approve|goal <text>|answer <n> <text>|ask <text>|stop <line>|autonomy <level>]")
   }
 }
 
@@ -2392,7 +2454,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status next run brief ask fail reviewer pr done accept show step spec switch attach worktree context completion)
+  cmds=(list new status next run brief ask fail reviewer pr done accept show step plan spec switch attach worktree context completion)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -2413,7 +2475,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next run brief ask fail reviewer pr done accept show step spec switch attach worktree context completion"
+  local cmds="list new status next run brief ask fail reviewer pr done accept show step plan spec switch attach worktree context completion"
   case "\$prev" in
     show|switch|attach|worktree)
       local ids
@@ -3163,6 +3225,7 @@ switch (cmd) {
   case "note":       await cmdNote(rest.join(" ")); break
   case "step":       await cmdStep(rest); break
   case "spec":       await cmdSpec(rest); break
+  case "plan":       await cmdPlan(rest); break
   case "completion": cmdCompletion(rest[0]); break
   case undefined:
   case "":           await cmdList(false); break
@@ -3174,6 +3237,6 @@ switch (cmd) {
   case "analyze":    await cmdAnalyse(rest[0]); break
   default:
     console.error(`Unknown command: ${cmd}`)
-    console.error("Commands: list, new, status, next, run, brief, ask, fail, reviewer, pr, done, accept, show, step, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
+    console.error("Commands: list, new, status, next, run, brief, ask, fail, reviewer, pr, done, accept, show, step, plan, spec, switch, attach, worktree, context, note, search, export, review, serve, token, analyse, completion")
     Deno.exit(1)
 }
