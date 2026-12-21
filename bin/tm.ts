@@ -40,6 +40,12 @@ import {
 import type { CheckRun, Disposition, DispositionKind, PrComment } from "./tm-plugin/tm-core/pr.ts"
 import { planStepCommit } from "./tm-plugin/tm-core/commit.ts"
 import { parse as parseYaml } from "jsr:@std/yaml@1"
+import { CONFIG_DEFAULTS, formatConfig, setConfig } from "./tm-plugin/tm-core/config.ts"
+import type { TmConfig } from "./tm-plugin/tm-core/config.ts"
+import { PLAN_SYSTEM, planRequest } from "./tm-plugin/tm-core/plan.ts"
+import { stubHandoff } from "./tm-plugin/tm-core/handoff.ts"
+import { transcriptCalls, contextTokens } from "./tm-plugin/tm-core/session.ts"
+import { auditCalls, formatAudit } from "./tm-plugin/tm-core/audit.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
@@ -49,7 +55,7 @@ import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
 
 const HOME       = Deno.env.get("HOME") ?? "/tmp"
 const CWD        = Deno.cwd()
-const SESSION_ID = Deno.env.get("CLAUDE_SESSION_ID") ?? ""  // set by Claude Code harness
+const SESSION_ID = Deno.env.get("CLAUDE_SESSION_ID") || Deno.env.get("CLAUDE_CODE_SESSION_ID") || ""  // set by Claude Code harness
 
 // The nearest folder with .claude/tasks or .git, else CWD
 function findProjectRoot(): string {
@@ -365,7 +371,7 @@ async function createTask(input: NewInput): Promise<void> {
     project: idx.project,
     projectRoot: root,
     created: new Date().toISOString().slice(0, 10),
-    activeStep: 1,
+    activeStep: steps.length ? 1 : 0,
     steps,
     ...(input.ghIssue ? { ghIssue: input.ghIssue } : {}),
     notes: input.body ?? "",
@@ -400,6 +406,7 @@ async function createTask(input: NewInput): Promise<void> {
   }
   console.log(`  ${formatSpecStatus(spec)}`)
   console.log(`\nRoot: ${root}`)
+  if (!steps.length) console.log("Next: tm plan")
 }
 
 async function cmdNew(args: string[]): Promise<void> {
@@ -484,8 +491,6 @@ async function cmdNew(args: string[]): Promise<void> {
   }
 
   if (!body && bodyLines.length) body = bodyLines.join("\n").trim()
-  if (!steps.length) { console.error("No steps — task not created."); Deno.exit(1) }
-
   await createTask({ title: titleFlag, body: body || undefined, steps, ghIssue })
 }
 
@@ -650,6 +655,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
     await commitStep(root, task, stepN, step.title, detail?.owns, spec?.stopLine ?? DEFAULT_STOP_LINE, ts)
   }
 
+  if (autonomy === "guided") await writeHandoff(root, task, stepN)
   const updated = finalStatus === "done"
     ? markStepDone(task, stepN, ts.slice(0, 10))
     : setStatus(task, stepN, "review")
@@ -2120,8 +2126,8 @@ async function cmdStep(args: string[]): Promise<void> {
 
 async function cmdPlan(args: string[]): Promise<void> {
   const usage = "Usage: tm plan [<task-id>] --from-stdin   (JSON: {steps, goal?, openQuestions?})"
-  if (!args.includes("--from-stdin")) { console.error(usage); Deno.exit(1) }
-  const idArg = args.find(a => a !== "--from-stdin")
+  const save = args.includes("--from-stdin")
+  const idArg = args.find(a => /^[A-Z]+-\d+/.test(a))
   let root = findProjectRoot()
   let task: Task | null = null
   if (idArg) {
@@ -2134,6 +2140,12 @@ async function cmdPlan(args: string[]): Promise<void> {
     if (result) { task = result.task; root = result.root }
   }
   if (!task) { console.error("No active task. Start one with /tm-new <title> or tm new."); Deno.exit(1) }
+
+  if (!save) {
+    console.log(`${PLAN_SYSTEM}\n\n${planRequest(task.id, task.title, task.steps, args.filter(a => a !== idArg).join(" "))}`)
+    console.log(`\n---\nShow the user this plan. Once they approve, save it: tm plan ${task.id} --from-stdin  (JSON {"steps": [{title, body, deps, owns, checks, gate}], "goal": "...", "openQuestions": ["..."]})`)
+    return
+  }
 
   const raw = new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
   let input: { steps?: NewStepInput[]; goal?: string; openQuestions?: string[] }
@@ -2255,6 +2267,7 @@ async function cmdSwitch(id: string): Promise<void> {
   const current = await resolveActiveTask(root)
   if (current && current.root === root && current.task.id !== entry.id) {
     const paused = { ...current.task, status: "paused" as const }
+    await writeHandoff(root, current.task, current.task.activeStep)
     await saveTask(root, paused)
   }
 
@@ -2266,6 +2279,59 @@ async function cmdSwitch(id: string): Promise<void> {
   await writeCurrent(root, entry.id)
   console.log(`Switched to ${id}: ${task.title}`)
   console.log(`Step ${task.activeStep}/${task.steps.length} active`)
+}
+
+// ── tm handoff / config / audit / cost ──────────────────────────────────────
+
+async function writeHandoff(root: string, task: Task, stepN: number): Promise<void> {
+  await writeFile(taskPaths(root, task.slug).handoffMd, stubHandoff(task.id, task.slug, stepN))
+}
+
+async function cmdHandoff(): Promise<void> {
+  const { task, root } = await activeOrExit()
+  await writeHandoff(root, task, task.activeStep)
+  console.log(`Handoff written to ${taskPaths(root, task.slug).handoffMd}`)
+}
+
+// Shows the defaults plus what tm config saved; plugin.json userConfig seeds are not visible here
+async function cmdConfig(args: string[]): Promise<void> {
+  const saved = await readTmConfig()
+  const cfg = { ...CONFIG_DEFAULTS, ...saved } as TmConfig
+  if (!args.length) { console.log(formatConfig(cfg, "tm config")); return }
+  const [key, ...rest] = args
+  const raw = rest.join(" ")
+  if (!raw) { console.error("Usage: tm config <key> <value>"); Deno.exit(1) }
+  if (IS_WORKER) { console.error("A worker cannot change tm config"); Deno.exit(1) }
+  const set = setConfig(cfg, key, raw)
+  if (!set.ok) { console.error(set.error); Deno.exit(1) }
+  await writeFile(`${HOME}/.claude/tasks/.tm-config.json`, JSON.stringify({ ...saved, [key]: set.value }, null, 2))
+  console.log(`✓ ${key} = ${set.value}  (new Claude Code sessions pick it up)`)
+}
+
+// The transcript of --session <id>, else of the session running this command
+async function transcriptOrExit(args: string[]): Promise<Record<string, unknown>[]> {
+  const i = args.indexOf("--session")
+  const id = i === -1 ? SESSION_ID : args[i + 1]
+  if (!id) { console.error("No session: run this inside Claude Code, or pass --session <id>"); Deno.exit(1) }
+  const projects = `${HOME}/.claude/projects`
+  try {
+    for await (const dir of Deno.readDir(projects)) {
+      const raw = await readFile(`${projects}/${dir.name}/${id}.jsonl`)
+      if (raw !== null) return parseJsonl(raw)
+    }
+  } catch { /* no transcripts yet */ }
+  console.error(`No transcript found for session ${id}`)
+  Deno.exit(1)
+}
+
+async function cmdAudit(args: string[]): Promise<void> {
+  const calls = transcriptCalls(await transcriptOrExit(args))
+  console.log(formatAudit(auditCalls(calls), calls.length))
+}
+
+async function cmdCost(args: string[]): Promise<void> {
+  const tokens = contextTokens(await transcriptOrExit(args))
+  console.log(`Context: ${tokens?.toLocaleString("en-US") ?? "?"} tokens`)
 }
 
 // ── .current helpers ──────────────────────────────────────────────────────────
@@ -2451,7 +2517,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status next run brief ask fail reviewer pr done accept show step plan spec switch attach worktree context completion)
+  cmds=(list new status next run brief ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -2472,7 +2538,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next run brief ask fail reviewer pr done accept show step plan spec switch attach worktree context completion"
+  local cmds="list new status next run brief ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help"
   case "\$prev" in
     show|switch|attach|worktree)
       local ids
@@ -3227,6 +3293,10 @@ switch (cmd) {
   case "step":       await cmdStep(rest); break
   case "spec":       await cmdSpec(rest); break
   case "plan":       await cmdPlan(rest); break
+  case "handoff":    await cmdHandoff(); break
+  case "config":     await cmdConfig(rest); break
+  case "audit":      await cmdAudit(rest); break
+  case "cost":       await cmdCost(rest); break
   case "completion": cmdCompletion(rest[0]); break
   case undefined:
   case "":           await cmdList(false); break

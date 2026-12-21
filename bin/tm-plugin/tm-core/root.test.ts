@@ -18,7 +18,7 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
   await Deno.mkdir(`${repo}/.git`, { recursive: true })
   const tm = async (cwd: string, args: string[], input = "") => {
     const child = new Deno.Command(Deno.execPath(), {
-      args: ["run", "--allow-all", cli, ...args], cwd, env: { HOME: home, CLAUDE_SESSION_ID: "", TM_ROLE: "" },
+      args: ["run", "--allow-all", cli, ...args], cwd, env: { HOME: home, CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", TM_ROLE: "" },
       stdin: "piped", stdout: "piped", stderr: "piped",
     }).spawn()
     const w = child.stdin.getWriter()
@@ -42,6 +42,15 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
     assertStringIncludes(await tm(repo, ["status"]), "TM-002")
     await tm(repo, ["switch", "TM-001"])
     assertStringIncludes(await tm(repo, ["show"]), "Repo task")
+
+    // the CLI forms of /tm-new, /tm-plan, /tm-done, /tm-handoff and /tm-config
+    assertStringIncludes(await tm(repo, ["new", "Empty one"]), "Next: tm plan")
+    assertStringIncludes(await tm(repo, ["plan", "keep", "it", "small"]), "Extra context: keep it small")
+    await tm(repo, ["plan", "--from-stdin"], JSON.stringify({ steps: ["a", "b"] }))
+    await tm(repo, ["done"])
+    assertStringIncludes(await tm(repo, ["handoff"]), "handoff.md")
+    await tm(repo, ["config", "maxParallel", "5"])
+    assertStringIncludes(await tm(repo, ["config"]), "maxParallel        5")
   } finally {
     await Deno.remove(home, { recursive: true })
   }

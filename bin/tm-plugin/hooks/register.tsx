@@ -11,11 +11,14 @@ import {
 } from "../tm-core/spec"
 import { helpText } from "../tm-core/help"
 import { nextSteps, formatNext } from "../tm-core/graph"
-import { AUTONOMY_LEVELS } from "../tm-core/types"
 import { statusEvents } from "../tm-core/events"
-import { markStepDone, serialiseHandoff, nextTaskId, makeSlug } from "../tm-core/store"
+import { markStepDone, nextTaskId, makeSlug } from "../tm-core/store"
 import { auditCalls, formatAudit } from "../tm-core/audit"
 import type { AuditCall } from "../tm-core/audit"
+import { CONFIG_DEFAULTS, formatConfig, setConfig } from "../tm-core/config"
+import type { TmConfig } from "../tm-core/config"
+import { PLAN_SYSTEM, planRequest } from "../tm-core/plan"
+import { stubHandoff } from "../tm-core/handoff"
 import type { Task, StepDetail, Spec, StopLine, Autonomy } from "../tm-core/types"
 
 // ── State atoms ───────────────────────────────────────────────────────────────
@@ -57,6 +60,10 @@ const WORK_RULES = `## Work rules (token budget)
 2. Read each file once. Read the whole file, or the parts you need, a single time and work from that. Read again only after the file changed (your own Edit already confirms the change; don't re-read to check it).
 3. Never move a file by printing it: no base64, \`cat\` of a binary, or \`head -c\` chunks to copy bytes between machines. Use a copy tool (scp, gh, git push/fetch, a staging or upload tool) or write it to disk.
 4. Keep command output small: filter with grep/head/--jq before it reaches the transcript.`
+
+// Agents cannot invoke the slash commands, so tell them the shell form exists
+const CLI_RULE = `## tm commands
+The /tm-* slash commands only work when the user types them. Run the same thing yourself in the shell: /tm-<name> is \`tm <name>\` (/tm-plan is \`tm plan\`, /tm-run is \`tm run\`). \`tm help\` lists them.`
 
 // ── Task context for prompt injection ────────────────────────────────────────
 
@@ -129,32 +136,8 @@ async function doWriteHandoff(
   $: EngineInterface,
   root: string, slug: string, id: string, stepN: number,
 ): Promise<void> {
-  const handoff = {
-    task: id, step: stepN, updated: new Date().toISOString().slice(0, 10),
-    decisions: [], traps: [], filesTouched: [],
-    nextStepPrompt: `Resume ${id} step ${stepN + 1}.\nRead: .claude/tasks/${slug}/task.md\nRead: .claude/tasks/${slug}/handoff.md`,
-  }
-  await writeHandoff((p, d) => $.fs.write(p, d), root, slug, serialiseHandoff(handoff))
+  await writeHandoff((p, d) => $.fs.write(p, d), root, slug, stubHandoff(id, slug, stepN))
 }
-
-const CONFIG_DEFAULTS = {
-  adhdMode:           "on"     as "on" | "off",
-  workRules:          "on"     as "on" | "off",
-  warnAt:             70,
-  proposeAt:          85,
-  blockAt:            95,
-  autoAdvance:        false,
-  stopOnStepComplete: true,
-  stepModel:          "sonnet" as "haiku" | "sonnet" | "opus",
-  auditMode:          "badge"  as "silent" | "badge" | "full",
-  ghIssues:           false,
-  autonomy:           "guided" as Autonomy,
-  maxParallel:        3,
-  reviewAgent:        "claude" as "claude" | "codex",
-  prNoToolNames:      true,
-  commitSteps:        true,
-}
-type TmConfig = typeof CONFIG_DEFAULTS
 
 const configAtom = atom({ plugin: "tm", key: "config" } as const, CONFIG_DEFAULTS)
 
@@ -264,6 +247,8 @@ export const register: Register = (on, options) => {
         if (task) sections.push({ id: "tm:task-context", text: taskContext(task, detail, spec, auto), scope: "session" })
       }
     }
+
+    sections.push({ id: "tm:cli", text: CLI_RULE, scope: "session" })
 
     const { adhdMode, workRules } = await read($, configAtom)
     if (adhdMode !== "off") sections.push({ id: "tm:adhd-rules", text: ADHD_RULES, scope: "session" })
@@ -619,40 +604,11 @@ export const register: Register = (on, options) => {
 
     const task = slug ? await loadTask((p) => $.fs.read(p), root, slug) : null
 
-    const existingSteps = task?.steps.length
-      ? task.steps.map(s => `${s.n}. [${s.status}] ${s.title}`).join("\n")
-      : "(none yet)"
-
-    const SYSTEM = `You plan or refine the steps for a task. Output a numbered step list in this exact format:
-
-Steps for: <task title>
-
-1. <step title> — <1-line description of what done looks like>
-   deps: <step numbers this needs first, or "none">
-   owns: <paths or globs this step edits>
-   checks: <commands that prove it works, in backticks>
-   gate: <none | review | human>
-2. ...
-
-Open questions:
-1. <decision only the user can make, or "none">
-
-Then:
-Estimated complexity: <X steps, ~Y hours>
-Highest-risk step: <N> — <reason>
-
-Rules: 3–10 steps. Imperative titles (3–8 words). "Done looks like" is concrete and testable. Order by dependency. Steps whose owns overlap must depend on each other. Use gate human only for irreversible or taste decisions. Open questions list only what the user must decide (secrets, spending, irreversible steps, product choices); never questions you can answer from the repo. Choose the smallest plan that meets the goal. Flag the highest-risk step.`
-
-    const USER = `Task: ${targetId}${title ? ` — ${title}` : ""}
-Existing steps:
-${existingSteps}
-${e.args ? `\nExtra context: ${e.args}` : ""}
-
-Propose the full step list (replace or refine existing steps as needed).`
+    const USER = planRequest(targetId, title, task?.steps ?? [], e.args ?? "")
 
     $.ui.toast("step-planner running…", { key: "tm-plan", place: "bar" })
 
-    const r = await $.model.complete({ model: "sonnet", system: SYSTEM, prompt: USER })
+    const r = await $.model.complete({ model: "sonnet", system: PLAN_SYSTEM, prompt: USER })
 
     if (!r.isAnswered) return { text: `step-planner failed: ${r.reason}` }
 
@@ -687,50 +643,19 @@ Propose the full step list (replace or refine existing steps as needed).`
     const cfg  = await read($, configAtom)
 
     // /tm-config — show all
-    if (args.length === 0) {
-      const lines = [
-        "tm config  (edit: /tm-config <key> <value>)",
-        "",
-        `  adhdMode           ${cfg.adhdMode}`,
-        `  workRules          ${cfg.workRules}`,
-        `  warnAt             ${cfg.warnAt}%`,
-        `  proposeAt          ${cfg.proposeAt}%`,
-        `  blockAt            ${cfg.blockAt}%`,
-        `  autoAdvance        ${cfg.autoAdvance}`,
-        `  stopOnStepComplete ${cfg.stopOnStepComplete}`,
-        `  stepModel          ${cfg.stepModel}`,
-        `  auditMode          ${cfg.auditMode}`,
-        `  ghIssues           ${cfg.ghIssues}`,
-        `  autonomy           ${cfg.autonomy}  (guided | auto-step | auto-task; a task's spec can override)`,
-        `  maxParallel        ${cfg.maxParallel}  (steps tm run starts at once)`,
-        `  reviewAgent        ${cfg.reviewAgent}  (claude | codex: reviews before the first push)`,
-        `  prNoToolNames      ${cfg.prNoToolNames}  (tm pr open refuses tool names and attribution lines)`,
-        `  commitSteps        ${cfg.commitSteps}  (a step that closes with passing checks commits the files it owns)`,
-        "",
-        `  stored at ~/.claude/tasks/.tm-config.json`,
-      ]
-      return { text: lines.join("\n") }
-    }
+    if (args.length === 0) return { text: formatConfig(cfg, "/tm-config") }
 
     // /tm-config <key> <value>
     const [key, ...rest] = args
     const raw = rest.join(" ")
     if (!raw) return { text: `Usage: /tm-config <key> <value>\nKeys: ${Object.keys(CONFIG_DEFAULTS).join(", ")}` }
 
-    const validKeys = Object.keys(CONFIG_DEFAULTS)
-    if (!validKeys.includes(key)) return { text: `Unknown key: ${key}\nValid: ${validKeys.join(", ")}` }
-
-    // coerce value to the right type
-    const defVal = CONFIG_DEFAULTS[key as keyof TmConfig]
-    let newVal: string | number | boolean = raw
-    if (typeof defVal === "number")  newVal = Number(raw)
-    if (typeof defVal === "boolean") newVal = raw === "true" || raw === "1" || raw === "on"
-    if (key === "autonomy" && !isAutonomy(raw)) return { text: `autonomy must be one of: ${AUTONOMY_LEVELS.join(", ")}` }
-
-    const updated = { ...cfg, [key as keyof TmConfig]: newVal } as TmConfig
+    const set = setConfig(cfg, key, raw)
+    if (!set.ok) return { text: set.error }
+    const updated = set.cfg
     update($, configAtom, () => updated)
     await saveConfig($, home, updated)
-    return { text: `✓ ${key} = ${newVal}  (saved to ~/.claude/tasks/.tm-config.json)` }
+    return { text: `✓ ${key} = ${set.value}  (saved to ~/.claude/tasks/.tm-config.json)` }
   })
 
   // ── /tm-spec ──────────────────────────────────────────────────────────────

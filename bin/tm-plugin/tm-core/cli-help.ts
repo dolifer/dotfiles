@@ -3,7 +3,7 @@
 // command → [arguments, what it does]. cli-help.test.ts checks this matches the switch in bin/tm.ts.
 export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   list:       ["[--json] [--status=<s>] [--query=<q>]", "all tasks with progress (default command)"],
-  new:        ['"<title>" [--body <text>] [--gh <n>] | --from-stdin', "create a task"],
+  new:        ['"<title>" [--body <text>] [--gh <n>] | --from-stdin', "create a task (steps optional: plan them with tm plan)"],
   status:     ["", "active task, step and spec"],
   next:       ["[<task-id>] [--json]", "steps that can start now, and why the rest wait"],
   run:        ["[<task-id>] [--json] [--max <n>] [--retry <n>] [--redispatch <n>] [--via orca [--once] [--timeout <min>]]", "coordinator's next move"],
@@ -16,8 +16,12 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   accept:     ["[<n>]", "accept a step waiting in review"],
   show:       ["[<task-id>]", "task with all steps"],
   step:       ["[<task-id>] <n> [--from-stdin]", "show or write one step's detail"],
-  plan:       ["[<task-id>] --from-stdin", "write the step list"],
+  plan:       ["[<task-id>] [notes] | [<task-id>] --from-stdin", "print the planning brief, or save the step list"],
   spec:       ["[<task-id>] [show|approve|goal <text>|answer <n> <text>|ask <text>|stop <line>|autonomy <level>]", "read or change the spec"],
+  handoff:    ["", "write the handoff doc for the current step"],
+  config:     ["[<key> <value>]", "show or set settings"],
+  audit:      ["[--session <id>]", "wasteful tool calls in this session"],
+  cost:       ["[--session <id>]", "context tokens used by this session"],
   switch:     ["<task-id>", "pause the active task and activate another"],
   attach:     ["<task-id>", "work on a task from another session or repo"],
   worktree:   ["<task-id>", "create a git worktree for a task"],

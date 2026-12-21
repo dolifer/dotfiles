@@ -37,3 +37,12 @@ Deno.test("[cli-help] tm exits 0 on help and 1 on an unknown command", async () 
   for (const args of [["--help"], ["/?"], ["done", "--help"]]) assert((await run(...args)).success, args.join(" "))
   assertEquals((await run("bogus")).code, 1)
 })
+
+Deno.test("[cli-help] every slash command and plugin skill has a CLI form", () => {
+  const pluginDir = new URL("..", import.meta.url).pathname
+  const hooks = Deno.readTextFileSync(`${pluginDir}hooks/register.tsx`)
+  const slash = [...hooks.matchAll(/command\.register\(\{\s*name:\s*"tm-([^"]+)"/g)].map(m => m[1])
+  const skills = [...Deno.readDirSync(`${pluginDir}skills`)].map(e => e.name.replace(/^tm-/, ""))
+  assert(slash.length > 10, "found the registered commands")
+  assertEquals([...slash, ...skills].filter(n => !(n in COMMANDS)), [])
+})

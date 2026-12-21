@@ -12,7 +12,7 @@ bash ~/.dotfiles/scripts/tm-plugin.sh
 
 No version bump is needed after a change: Claude Code reads the plugin straight from the clone, so new sessions pick it up.
 
-The same script builds the `tm` CLI into `~/.local/bin/tm` with Deno (in the Brewfile), so `dot install` keeps both current. `tm help` lists the commands; `tm <command> --help` shows one.
+The same script builds the `tm` CLI into `~/.local/bin/tm` with Deno (in the Brewfile), so `dot install` keeps both current. `tm help` lists the commands; `tm <command> --help` shows one. Every `/tm-<name>` command also exists as `tm <name>`, for agents (they cannot run slash commands); a test fails if one is missing.
 
 ## Layout
 
