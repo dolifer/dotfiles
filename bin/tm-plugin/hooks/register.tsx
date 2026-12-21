@@ -7,8 +7,9 @@ import {
 } from "../tm-plugin/adapter"
 import {
   emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine, isStopLine,
-  formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy,
+  formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy, setGoal, setAutonomy, specState,
 } from "../tm-core/spec"
+import { helpText } from "../tm-core/help"
 import { nextSteps, formatNext } from "../tm-core/graph"
 import { AUTONOMY_LEVELS } from "../tm-core/types"
 import { statusEvents } from "../tm-core/events"
@@ -103,7 +104,7 @@ function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null,
   if (task.notes) lines.push("", `Task description: ${task.notes}`)
 
   if (autonomy === "guided") {
-    lines.push("", "When this step is complete, tell the user to run `/tm done`.")
+    lines.push("", "When this step is complete, tell the user to run `/tm-done`.")
   } else {
     lines.push(
       "",
@@ -220,7 +221,7 @@ export const register: Register = (on, options) => {
       await $.ui.toast(`${task.id} · ${task.activeStep}/${task.steps.length} · ${sTitle}`, { place: "bar", key: "tm-active" })
     }
 
-    await $.command.register({ name: "tm",          description: "Task manager help" })
+    await $.command.register({ name: "tm",          description: "Task manager help: how to start a task, all commands" })
     await $.command.register({ name: "tm-list",    description: "List open tasks" })
     await $.command.register({ name: "tm-new",     description: "Create a new task — /tm-new <title>" })
     await $.command.register({ name: "tm-done",    description: "Mark active step done and write handoff" })
@@ -229,12 +230,12 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "tm-handoff", description: "Write handoff doc for current step" })
     await $.command.register({ name: "tm-attach",  description: "Attach this session to a task — /tm-attach <id>" })
     await $.command.register({ name: "tm-switch",  description: "Switch active task (writes handoff, compacts session)" })
-    await $.command.register({ name: "tm-plan",    description: "Propose or update steps for the active task (Sonnet)" })
+    await $.command.register({ name: "tm-plan",    description: "Propose steps and open questions for the active task (Sonnet)" })
     await $.command.register({ name: "tm-audit",   description: "Show session audit findings" })
     await $.command.register({ name: "tm-cost",    description: "Show token/cost breakdown" })
     await $.command.register({ name: "tm-config",  description: "Show or set tm config — /tm-config [key] [value]" })
     await $.command.register({ name: "tm-note",    description: "Append a note to the active step — /tm-note <text>" })
-    await $.command.register({ name: "tm-spec",    description: "Spec: show, approve, answer <n> <text>, ask <text>, stop <line>" })
+    await $.command.register({ name: "tm-spec",    description: "Spec: show, approve, goal <text>, answer <n> <text>, ask <text>, stop <line>, autonomy <level>" })
 
     const result = await next(e)
     // auto-title session from active task
@@ -294,7 +295,7 @@ export const register: Register = (on, options) => {
           const _stepN = await read($, activeStepN)
           if (_slug && _id) await doWriteHandoff($, _root, _slug, _id, _stepN)
           await $.session.compact({ instructions: "task handoff written — resume active task" })
-          return { drop: "Handoff written. Session compacted. Start fresh with /tm status." }
+          return { drop: "Handoff written. Session compacted. Start fresh with /tm-status." }
         }
         update($, healthDeferred, () => true)
         return next(e)
@@ -318,7 +319,7 @@ export const register: Register = (on, options) => {
 
     if (pct >= blockAt) {
       update($, healthBlocked, () => true)
-      $.ui.toast(`Context at ${pct}% — next prompt blocked. Run /tm handoff first.`, { key: "tm-health", place: "bar" })
+      $.ui.toast(`Context at ${pct}% — next prompt blocked. Run /tm-handoff first.`, { key: "tm-health", place: "bar" })
     } else if (pct >= proposeAt && !isBlocked) {
       const answer = await $.ui.ask(`Context at ${pct}% — write handoff now?`, ["Write handoff", "Later"])
       if (answer === "Write handoff") {
@@ -337,8 +338,18 @@ export const register: Register = (on, options) => {
 
   // ── /tm dispatcher ────────────────────────────────────────────────────────
 
-  on("command.run", { command: "tm" }, async (_$, _e) => {
-    return { text: "tm commands:\n  /tm-list        — list all tasks\n  /tm-status      — active task + step\n  /tm-done        — mark step done (guided mode; auto modes use tm done --evidence)\n  /tm-next        — steps ready now, and why others wait\n  /tm-run         — coordinate the task in auto-task mode (parallel workers)\n  /tm-handoff     — write handoff doc\n  /tm-switch <id> — switch active task\n  /tm-spec        — show, approve, answer <n> <text>, ask <text>, stop <line>\n  /tm-audit       — session efficiency report\n  /tm-cost        — context usage" }
+  on("command.run", { command: "tm" }, async ($, _e) => {
+    const taskId = await read($, activeTaskId)
+    if (!taskId) return { text: helpText() }
+    const root = await read($, projectRootAtom)
+    const slug = await read($, activeTaskSlug)
+    const spec = slug ? await loadSpec((p) => $.fs.read(p), root, slug) : null
+    return { text: helpText({
+      taskId,
+      taskTitle: await read($, activeTaskTitle),
+      steps: await read($, totalStepsN),
+      specStatus: spec ? specState(spec) : undefined,
+    }) }
   })
 
   // ── /tm list ──────────────────────────────────────────────────────────────
@@ -346,7 +357,7 @@ export const register: Register = (on, options) => {
   on("command.run", { command: "tm-list" }, async ($, _e) => {
     const root = await read($, projectRootAtom)
     const idx  = await loadIndex((p) => $.fs.read(p), root)
-    if (!idx.tasks.length) return { text: "No tasks. Use /tm new <name> to create one." }
+    if (!idx.tasks.length) return { text: "No tasks. Use /tm-new <title> to create one." }
     const lines = idx.tasks.map(t => {
       const marker = t.status === "active" ? "▶" : t.status === "done" ? "✓" : "○"
       const bar = "█".repeat(Math.round((t.activeStep / t.totalSteps) * 5)) +
@@ -386,8 +397,10 @@ export const register: Register = (on, options) => {
     update($, activeStepN,     () => 0)
     update($, totalStepsN,     () => 0)
     update($, stepTitle,       () => "")
+    // .current makes it the active task for the tm CLI too (tm plan, tm run)
+    await writeCurrent((p, d) => $.fs.write(p, d), root, id)
 
-    return { text: `Created ${id}: ${title} (draft spec, stop line pr)\n\nNext: /tm-plan to propose steps and open questions, then fill the goal in .claude/tasks/${slug}/spec.md and /tm-spec approve` }
+    return { text: `Created ${id}: ${title} (draft spec, stop line pr)\n\nNext: /tm-plan to propose the steps and open questions (add notes after it to steer the plan).` }
   })
 
   // ── /tm status ────────────────────────────────────────────────────────────
@@ -399,7 +412,7 @@ export const register: Register = (on, options) => {
     const total  = await read($, totalStepsN)
     const stitle = await read($, stepTitle)
     const pct    = await read($, contextPct)
-    if (!id) return { text: "No active task. Use /tm new <name>." }
+    if (!id) return { text: "No active task. Use /tm-new <title>." }
     const root = await read($, projectRootAtom)
     const slug = await read($, activeTaskSlug)
     const spec = slug ? await loadSpec((p) => $.fs.read(p), root, slug) : null
@@ -483,12 +496,12 @@ export const register: Register = (on, options) => {
 
   on("command.run", { command: "tm-switch" }, async ($, e) => {
     const targetId = e.args?.trim()
-    if (!targetId) return { text: "Usage: /tm switch <task-id>" }
+    if (!targetId) return { text: "Usage: /tm-switch <task-id>" }
 
     const root = await read($, projectRootAtom)
     const idx  = await loadIndex((p) => $.fs.read(p), root)
     const entry = idx.tasks.find(t => t.id === targetId || t.slug === targetId)
-    if (!entry) return { text: `Task not found: ${targetId}. Run /tm list to see tasks.` }
+    if (!entry) return { text: `Task not found: ${targetId}. Run /tm-list to see tasks.` }
 
     const currentId = await read($, activeTaskId)
     if (currentId === entry.id) return { text: `${entry.id} is already active.` }
@@ -643,7 +656,7 @@ Propose the full step list (replace or refine existing steps as needed).`
 
     if (!r.isAnswered) return { text: `step-planner failed: ${r.reason}` }
 
-    return { text: `${r.text}\n\n---\nApprove? Reply with the steps you want and I'll write them to ${slug ?? "task.md"} (step fields via \`tm step <n> --from-stdin\`, open questions via \`/tm-spec ask\`).` }
+    return { text: `${r.text}\n\n---\nReply "approve" (or say what to change). Claude then saves it with \`tm plan ${targetId} --from-stdin\`: JSON {"steps": [{title, body, deps, owns, checks, gate}], "goal": "...", "openQuestions": ["..."]}. Then /tm-spec to review and approve.` }
   })
 
   // ── /tm audit ─────────────────────────────────────────────────────────────
@@ -755,11 +768,20 @@ Propose the full step list (replace or refine existing steps as needed).`
       const q = rest.join(" ")
       return q ? save(addQuestion(spec, q), `Question ${spec.openQuestions.length + 1} added`) : { text: "Usage: /tm-spec ask <question>" }
     }
+    if (sub === "goal") {
+      const g = rest.join(" ")
+      return g ? save(setGoal(spec, g), "Goal set") : { text: "Usage: /tm-spec goal <text>" }
+    }
+    if (sub === "autonomy") {
+      const level = rest[0] ?? ""
+      if (level === "default") return save(setAutonomy(spec, undefined), "Autonomy follows /tm-config again")
+      return isAutonomy(level) ? save(setAutonomy(spec, level), `Autonomy for ${id} set to ${level}`) : { text: "Usage: /tm-spec autonomy guided|auto-step|auto-task|default" }
+    }
     if (sub === "stop") {
       const line = rest[0] ?? ""
       return isStopLine(line) ? save(setStopLine(spec, line as StopLine), `Stop line set to ${line}`) : { text: "Usage: /tm-spec stop plan|local|pr|merged" }
     }
-    return { text: "Usage: /tm-spec [approve | answer <n> <text> | ask <text> | stop <line>]" }
+    return { text: "Usage: /tm-spec [approve | goal <text> | answer <n> <text> | ask <text> | stop <line> | autonomy <level>]" }
   })
 
   // ── /tm-note ──────────────────────────────────────────────────────────────

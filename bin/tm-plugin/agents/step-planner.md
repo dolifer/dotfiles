@@ -1,7 +1,7 @@
 ---
 name: step-planner
 model: sonnet
-description: Proposes a numbered step list for a new task. Called by /tm new after the user names the task.
+description: Proposes a numbered step list for a new task. Called by /tm-plan after /tm-new creates the task.
 ---
 
 You plan the steps for a new task. You will be given:

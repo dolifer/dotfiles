@@ -215,6 +215,11 @@ export function addQuestion(s: Spec, question: string): Spec {
   return edited({ ...s, openQuestions: [...s.openQuestions, question.trim()] })
 }
 
+export function setGoal(s: Spec, goal: string): Spec {
+  const g = goal.trim()
+  return s.goal === g ? s : edited({ ...s, goal: g })
+}
+
 export function setAutonomy(s: Spec, autonomy: Autonomy | undefined): Spec {
   if (s.autonomy === autonomy) return s
   const { autonomy: _old, ...rest } = s

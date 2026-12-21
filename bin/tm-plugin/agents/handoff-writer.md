@@ -1,7 +1,7 @@
 ---
 name: handoff-writer
 model: haiku
-description: Writes a handoff.md for the active task step. Called by /tm done and session health thresholds.
+description: Writes a handoff.md for the active task step. Called by /tm-done and session health thresholds.
 ---
 
 You write a `handoff.md` for the active step of a task. Your output is a Markdown document with YAML frontmatter.

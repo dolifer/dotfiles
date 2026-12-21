@@ -93,7 +93,7 @@ export type TmEvent = {
   readonly ts: string
   readonly task: string
   readonly type:
-    | "task.created" | "step.status" | "spec.approved" | "spec.answered" | "spec.changed" | "evidence"
+    | "task.created" | "task.planned" | "step.status" | "spec.approved" | "spec.answered" | "spec.changed" | "evidence"
     | "run.dispatch" | "step.ask" | "step.answer" | "step.fail" | "review.verdict"
     | "pr.opened" | "pr.disposition" | "pr.replied" | "step.commit"
   readonly step?: number

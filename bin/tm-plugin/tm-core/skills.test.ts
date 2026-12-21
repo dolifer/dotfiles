@@ -80,6 +80,57 @@ async function runTm(root: string, sessionId = "test-session-abc", ...args: stri
   }
 }
 
+// ── [plan] /tm-plan approval: tm plan --from-stdin ──────────────────────────
+
+async function runTmStdin(root: string, stdin: string, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const proc = new Deno.Command("deno", {
+    args: [
+      "run", "--allow-read", "--allow-write", "--allow-env",
+      "--allow-run=gh,git,fzf,mmdc,npx,security,sh,orca", "--allow-net=localhost",
+      new URL("../../tm.ts", import.meta.url).pathname, ...args,
+    ],
+    stdin: "piped", stdout: "piped", stderr: "piped",
+    env: tmEnv({ CLAUDE_SESSION_ID: "test-session-plan" }), cwd: root,
+  }).spawn()
+  const w = proc.stdin.getWriter()
+  await w.write(new TextEncoder().encode(stdin))
+  await w.close()
+  const { code, stdout, stderr } = await proc.output()
+  return { code, out: new TextDecoder().decode(stdout), err: new TextDecoder().decode(stderr) }
+}
+
+Deno.test("[plan] tm plan --from-stdin writes the approved plan onto an existing task", async () => {
+  const root = await tmpDir()
+  await initProject(root)
+  const made = await runTmStdin(root, JSON.stringify({ title: "Help", steps: ["Placeholder", "Old step two"] }), "new", "--from-stdin")
+  assertEquals(made.code, 0, made.err)
+  const entry = parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))!.tasks[0]
+  const dir = `${root}/.claude/tasks/${entry.slug}`
+  await Deno.writeTextFile(`${dir}/step-2.md`, "stale detail")
+
+  const plan = {
+    steps: [{ title: "Write help", owns: ["help.ts"], checks: ["deno test"], gate: "review" }, "Ship it"],
+    goal: "People can start a task from /tm",
+    openQuestions: ["Keep the old aliases?"],
+  }
+  const r = await runTmStdin(root, JSON.stringify(plan), "plan", entry.id, "--from-stdin")
+  assertEquals(r.code, 0, r.err)
+  assertStringIncludes(r.out, "2 steps planned")
+
+  const task = parseTask(await Deno.readTextFile(`${dir}/task.md`))!
+  assertEquals(task.steps.map(s => s.title), ["Write help", "Ship it"])
+  assertEquals(parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))!.tasks[0].totalSteps, 2)
+  assertStringIncludes(await Deno.readTextFile(`${dir}/step-1.md`), "help.ts")
+  assertEquals(await Deno.stat(`${dir}/step-2.md`).then(() => true, () => false), false, "plain-string step drops the old detail")
+  const spec = await Deno.readTextFile(`${dir}/spec.md`)
+  assertStringIncludes(spec, "People can start a task from /tm")
+  assertStringIncludes(spec, "Keep the old aliases?")
+
+  const bad = await runTmStdin(root, "{}", "plan", entry.id, "--from-stdin")
+  assertEquals(bad.code, 1)
+  assertStringIncludes(bad.err, "no steps")
+})
+
 // ── [create] tm-create skill: tm new --from-stdin ────────────────────────────
 
 Deno.test("[create] creates task from JSON stdin", async () => {
