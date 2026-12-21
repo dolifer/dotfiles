@@ -39,9 +39,15 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
 
     assertStringIncludes(await create(repo, "Repo task"), `Root: ${repo}\n`)
     await create(repo, "Second repo task")
-    assertStringIncludes(await tm(repo, ["status"]), "TM-002")
-    await tm(repo, ["switch", "TM-001"])
+    assertStringIncludes(await tm(repo, ["status"]), "TM-003")
+    await tm(repo, ["switch", "TM-002"])
     assertStringIncludes(await tm(repo, ["show"]), "Repo task")
+
+    // another worktree sees the repo's task by id, and attach makes it current there
+    const other = `${home}/orca/workspaces/app/eel`
+    await Deno.mkdir(`${other}/.git`, { recursive: true })
+    await tm(other, ["attach", "TM-002"])
+    assertStringIncludes(await tm(other, ["status"]), "TM-002 ›")
 
     // the CLI forms of /tm-new, /tm-plan, /tm-done, /tm-handoff and /tm-config
     assertStringIncludes(await tm(repo, ["new", "Empty one"]), "Next: tm plan")

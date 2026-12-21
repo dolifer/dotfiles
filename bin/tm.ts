@@ -6,7 +6,7 @@
 import {
   parseTask, parseIndex, serialiseTask, serialiseIndex,
   taskPaths, globalIndexPath, markStepDone, markStepActive,
-  indexEntryFrom, upsertIndexEntry, nextTaskId, makeSlug,
+  indexEntryFrom, upsertIndexEntry, makeSlug,
   addStep, replanSteps, serialiseHandoff, currentFilePath, globalCurrentPath,
   serialiseStepDetail, parseStepDetail,
   parseComments, serialiseComments, emptyComments,
@@ -46,6 +46,8 @@ import { PLAN_SYSTEM, planRequest } from "./tm-plugin/tm-core/plan.ts"
 import { stubHandoff } from "./tm-plugin/tm-core/handoff.ts"
 import { transcriptCalls, contextTokens } from "./tm-plugin/tm-core/session.ts"
 import { auditCalls, formatAudit } from "./tm-plugin/tm-core/audit.ts"
+import { allocateId, findTask, registryPath, currentRef } from "./tm-plugin/tm-core/registry.ts"
+import type { Io } from "./tm-plugin/tm-core/registry.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
@@ -125,7 +127,7 @@ async function allTasks(): Promise<Array<IndexEntry & { source: string }>> {
   return [
     ...idx.tasks.map(t => ({ ...t, source: "project" })),
     ...globalIdx.tasks
-      .filter(t => !idx.tasks.find(e => e.id === t.id))
+      .filter(t => !idx.tasks.find(e => e.id === t.id && e.projectRoot === t.projectRoot))
       .map(t => ({ ...t, source: "global" })),
   ]
 }
@@ -355,7 +357,7 @@ async function createTask(input: NewInput): Promise<void> {
   }
 
   const idx  = await loadIndex(root)
-  const id   = nextTaskId(idx)
+  const id   = await newTaskId(root)
   const slug = makeSlug(id, input.title)
 
   const steps: Step[] = input.steps.map((s, i) => ({
@@ -2364,6 +2366,10 @@ async function resolveActiveTask(root: string): Promise<{ task: Task; root: stri
       const taskRoot = entry.projectRoot || root
       const task = await loadTask(taskRoot, entry.slug)
       if (task) return { task, root: taskRoot }
+    } else {
+      const r = await findTask(io, HOME, root, localId)
+      const task = r.ok ? await loadTask(r.root, r.entry.slug) : null
+      if (r.ok && task) return { task, root: r.root }
     }
   }
   const globalId = await readGlobalCurrent()
@@ -2388,34 +2394,22 @@ async function locate(id?: string): Promise<{ entry: { id: string; slug: string 
   return active && { entry: active.task, root: active.root }
 }
 
+const io: Io = {
+  read: (p) => Deno.readTextFile(p),
+  dirs: async (p) => (await Array.fromAsync(Deno.readDir(p))).filter(e => e.isDirectory).map(e => e.name),
+}
+
+async function newTaskId(root: string): Promise<string> {
+  const { id, registry } = await allocateId(io, HOME, root)
+  await writeFile(registryPath(HOME), registry)
+  return id
+}
+
+// A task in any folder. Stops the command when the id fits several.
 async function findEntryAcrossProjects(id: string): Promise<{ entry: IndexEntry; root: string } | null> {
-  // 1. current project root (cwd walk-up)
-  const cwdRoot = findProjectRoot()
-  const cwdIdx = await loadIndex(cwdRoot)
-  const cwdEntry = cwdIdx.tasks.find(t => t.id === id || t.slug === id)
-  if (cwdEntry) return { entry: cwdEntry, root: cwdRoot }
-
-  // 2. ~/projects/* — same scan as the plugin uses
-  try {
-    for (const entry of Deno.readDirSync(`${HOME}/projects`)) {
-      if (!entry.isDirectory) continue
-      const projRoot = `${HOME}/projects/${entry.name}`
-      const idx = await loadIndex(projRoot)
-      const found = idx.tasks.find(t => t.id === id || t.slug === id)
-      if (found) return { entry: found, root: projRoot }
-    }
-  } catch { /* ~/projects not listable */ }
-
-  // 3. global ~/.claude index
-  const globalIdx = await loadIndex(HOME)
-  const globalEntry = globalIdx.tasks.find(t => t.id === id || t.slug === id)
-  if (globalEntry) {
-    const entryRoot = globalEntry.projectRoot?.startsWith("~/")
-      ? `${HOME}${globalEntry.projectRoot.slice(1)}`
-      : globalEntry.projectRoot ?? HOME
-    return { entry: globalEntry, root: entryRoot }
-  }
-
+  const r = await findTask(io, HOME, findProjectRoot(), id)
+  if (r.ok) return r
+  if (r.error) { console.error(r.error); Deno.exit(1) }
   return null
 }
 
@@ -2443,7 +2437,9 @@ async function cmdAttach(id: string): Promise<void> {
   if (!result) { console.error(`Task not found: ${id}`); Deno.exit(1) }
   const { entry, root } = result
 
+  const here = findProjectRoot()
   await writeCurrent(root, entry.id)
+  if (here !== root) await writeCurrent(here, currentRef(here, HOME, root, entry.id))
   await writeGlobalCurrent(entry.id)
   console.log(`Attached to ${entry.id}: ${entry.title}`)
   console.log(`Step ${entry.activeStep}/${entry.totalSteps} active`)
@@ -2921,7 +2917,8 @@ async function cmdServe(): Promise<void> {
   }
 
   async function findTaskEntry(id: string): Promise<{ entry: IndexEntry; root: string } | null> {
-    return findEntryAcrossProjects(id)
+    const r = await findTask(io, HOME, root, id)
+    return r.ok ? r : null
   }
 
   async function handler(req: Request): Promise<Response> {
@@ -3010,7 +3007,7 @@ async function cmdServe(): Promise<void> {
         return new Response("title and steps required", { status: 400, headers: cors })
       }
       const idx = await loadIndex(root)
-      const id = nextTaskId(idx)
+      const id = await newTaskId(root)
       const slug = makeSlug(id, input.title)
       const steps: Step[] = input.steps.map((s, i) => ({
         n: i + 1, title: s, status: (i === 0 ? "active" : "pending") as Step["status"],

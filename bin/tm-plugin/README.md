@@ -14,6 +14,8 @@ No version bump is needed after a change: Claude Code reads the plugin straight 
 
 The same script builds the `tm` CLI into `~/.local/bin/tm` with Deno (in the Brewfile), so `dot install` keeps both current. `tm help` lists the commands; `tm <command> --help` shows one. Every `/tm-<name>` command also exists as `tm <name>`, for agents (they cannot run slash commands); a test fails if one is missing.
 
+Task ids are unique across folders (`~/.claude/tasks/registry.json` keeps the last one), so `tm show TM-007` or `tm attach TM-007` works from any repo or worktree. Older duplicates resolve to the task here, else the only unfinished one; otherwise `tm` lists them and you name one as `<folder>:TM-001` (`home:TM-001` for the home folder).
+
 ## Layout
 
 There is one copy of the shared code: `bin/tm-plugin/tm-core/` (task store, types, audit, session analyser). The plugin loads it from its own folder, and the CLI (`bin/tm.ts`) imports it from there too. Don't add a second copy outside the plugin folder; a test fails if one appears or if a hook imports from outside the plugin.

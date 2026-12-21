@@ -11,6 +11,8 @@ import {
   currentFilePath, globalCurrentPath, rootCandidates,
   parseStepDetail,
 } from "../tm-core/store"
+import { findTask } from "../tm-core/registry"
+import type { Io } from "../tm-core/registry"
 
 export type { Task, Index, IndexEntry, TaskPaths, StepDetail }
 export { taskPaths, indexEntryFrom, upsertIndexEntry }
@@ -98,7 +100,7 @@ export async function writeGlobalCurrent(write: WriteFn, home: string, taskId: s
 
 // Resolve active task: .current → index active → null
 export async function resolveActiveTask(
-  read: ReadFn, root: string, home: string,
+  read: ReadFn, root: string, home: string, dirs: Io["dirs"],
 ): Promise<Task | null> {
   const resolveRoot = (r: string | undefined) =>
     r ? expandTilde(r, home) || root : root
@@ -110,6 +112,10 @@ export async function resolveActiveTask(
     const entry = idx.tasks.find(t => t.id === localId || t.slug === localId)
     if (entry) {
       const task = await loadTask(read, resolveRoot(entry.projectRoot), entry.slug)
+      if (task) return task
+    } else {
+      const r = await findTask({ read, dirs }, home, root, localId)
+      const task = r.ok ? await loadTask(read, r.root, r.entry.slug) : null
       if (task) return task
     }
   }

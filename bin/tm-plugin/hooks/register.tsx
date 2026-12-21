@@ -12,12 +12,13 @@ import {
 import { helpText } from "../tm-core/help"
 import { nextSteps, formatNext } from "../tm-core/graph"
 import { statusEvents } from "../tm-core/events"
-import { markStepDone, nextTaskId, makeSlug } from "../tm-core/store"
+import { markStepDone, makeSlug } from "../tm-core/store"
 import { auditCalls, formatAudit } from "../tm-core/audit"
 import type { AuditCall } from "../tm-core/audit"
 import { CONFIG_DEFAULTS, formatConfig, setConfig } from "../tm-core/config"
 import type { TmConfig } from "../tm-core/config"
 import { PLAN_SYSTEM, planRequest } from "../tm-core/plan"
+import { allocateId, findTask, registryPath, currentRef } from "../tm-core/registry"
 import { stubHandoff } from "../tm-core/handoff"
 import type { Task, StepDetail, Spec, StopLine, Autonomy } from "../tm-core/types"
 
@@ -30,6 +31,7 @@ const activeStepN     = atom({ plugin: "tm", key: "activeStep" } as const,      
 const totalStepsN     = atom({ plugin: "tm", key: "totalSteps" } as const,      0)
 const stepTitle       = atom({ plugin: "tm", key: "stepTitle" } as const,       "")
 const projectRootAtom = atom({ plugin: "tm", key: "projectRoot" } as const,     "")
+const hereRootAtom    = atom({ plugin: "tm", key: "hereRoot" } as const,        "")
 const contextPct      = atom({ plugin: "tm", key: "contextPct" } as const,      0)
 const healthBlocked   = atom({ plugin: "tm", key: "healthBlocked" } as const,   false)
 const healthDeferred  = atom({ plugin: "tm", key: "healthDeferredOnce" } as const, false)
@@ -128,6 +130,10 @@ function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null,
   return lines.join("\n")
 }
 
+// Names of the folders inside path, for looking tasks up across repos and worktrees
+const folders = async ($: EngineInterface, path: string) =>
+  (await $.fs.list(path)).filter(e => e.kind === "dir").map(e => e.name)
+
 // ── Register ──────────────────────────────────────────────────────────────────
 
 // ── Shared helpers (call these instead of $.command.run from inside hooks) ────
@@ -185,13 +191,15 @@ export const register: Register = (on, options) => {
     const home = (await $.env.get("HOME")) ?? ""
     const root = await findProjectRoot((p) => $.fs.stat(p), cwd, home)
     update($, projectRootAtom, () => root)
+    update($, hereRootAtom, () => root)
 
     // /tm-config choices survive restarts: the saved file wins over the plugin options
     const fileCfg = await loadConfig((p) => $.fs.read(p), home)
     update($, configAtom, () => ({ ...seed, ...fileCfg }))
 
-    const task = await resolveActiveTask((p) => $.fs.read(p), root, home)
+    const task = await resolveActiveTask((p) => $.fs.read(p), root, home, (p) => folders($, p))
     if (task) {
+      update($, projectRootAtom, () => task.projectRoot?.startsWith("~/") ? home + task.projectRoot.slice(1) : task.projectRoot || root)
       update($, activeTaskId,    () => task.id)
       update($, activeTaskSlug,  () => task.slug)
       update($, activeTaskTitle, () => task.title)
@@ -358,9 +366,12 @@ export const register: Register = (on, options) => {
     const title = e.args?.trim()
     if (!title) return { text: "Usage: /tm-new <task title>" }
 
-    const root = await read($, projectRootAtom)
+    const root = await read($, hereRootAtom)
+    const home = (await $.env.get("HOME")) ?? ""
     const idx  = await loadIndex((p) => $.fs.read(p), root)
-    const id   = nextTaskId(idx)
+    const { id, registry } = await allocateId({ read: (p) => $.fs.read(p), dirs: (p) => folders($, p) }, home, root)
+    await $.fs.write(registryPath(home), registry)
+    update($, projectRootAtom, () => root)
     const slug = makeSlug(id, title)
 
     const task: Task = {
@@ -525,46 +536,14 @@ export const register: Register = (on, options) => {
     if (!targetId) return { text: "Usage: /tm-attach <task-id>" }
 
     const home = (await $.env.get("HOME")) ?? ""
-    const root = (await read($, projectRootAtom)) || ""
-
-    // Search all known index locations — $.fs.read works across the filesystem
-    const indexPaths: string[] = []
-    if (root) indexPaths.push(`${root}/.claude/tasks/index.json`)
-    indexPaths.push(`${home}/.claude/tasks/index.json`)
-
-    // scan ~/projects/* for task indexes via $.fs.list
-    const projectsDir = `${home}/projects`
-    try {
-      const entries = await $.fs.list(projectsDir)
-      for (const entry of entries) {
-        if (entry.kind === "dir") {
-          indexPaths.push(`${projectsDir}/${entry.name}/.claude/tasks/index.json`)
-        }
-      }
-    } catch { /* ~/projects doesn't exist or isn't listable */ }
-
-    let entry: import("../tm-core/types").IndexEntry | undefined
-    let entryRoot = root || home
-
-    for (const idxPath of indexPaths) {
-      try {
-        const raw = await $.fs.read(idxPath)
-        const idx = JSON.parse(raw)
-        const found = idx.tasks?.find((t: {id:string,slug:string}) =>
-          t.id === targetId || t.slug === targetId)
-        if (found) {
-          entry = found
-          // derive root from index path
-          entryRoot = idxPath.replace("/.claude/tasks/index.json", "")
-          break
-        }
-      } catch { /* index doesn't exist at this path */ }
-    }
-
-    if (!entry) return { text: `Task not found: ${targetId}\nSearched: ${indexPaths.join(", ")}` }
+    const here = await read($, hereRootAtom)
+    const found = await findTask({ read: (p) => $.fs.read(p), dirs: (p) => folders($, p) }, home, here, targetId)
+    if (!found.ok) return { text: found.error ?? `Task not found: ${targetId}` }
+    const { entry, root: entryRoot } = found
 
     // write .current in the task's project root + global
     await writeCurrent((p, d) => $.fs.write(p, d), entryRoot, entry.id)
+    if (here !== entryRoot) await writeCurrent((p, d) => $.fs.write(p, d), here, currentRef(here, home, entryRoot, entry.id))
     await writeGlobalCurrent((p, d) => $.fs.write(p, d), home, entry.id)
     // also update projectRootAtom so subsequent commands work
     update($, projectRootAtom, () => entryRoot)

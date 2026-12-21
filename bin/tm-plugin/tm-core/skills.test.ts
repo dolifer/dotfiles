@@ -47,6 +47,8 @@ async function tmpDir(): Promise<string> {
 }
 
 async function initProject(root: string): Promise<void> {
+  // ids are unique across folders: forget earlier tests so each project starts at TM-001
+  await Deno.remove(`${TEST_HOME}/.claude/tasks/registry.json`).catch(() => {})
   await Deno.mkdir(`${root}/.claude/tasks`, { recursive: true })
   const idx: Index = {
     version: 1,
