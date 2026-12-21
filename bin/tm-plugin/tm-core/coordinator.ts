@@ -140,7 +140,7 @@ export function decideRun(
     return stopped("pr", "all steps done and reviewed; open the PR: tm pr open")
   }
   if (next.done) {
-    const tail = stopLine === "local" ? "stop line local: commit, never push"
+    const tail = stopLine === "local" ? "stop line local: steps are committed, never pushed"
       : stopLine === "pr" ? `stop line pr: PR ${pr} is open; tend it with tm pr status, merging is the user's`
       : stopLine === "merged" ? `stop line merged: PR ${pr} may merge once it is approved and CI passes`
       : "stop line plan"
@@ -241,7 +241,7 @@ export function buildBrief(input: BriefInput): string {
     "",
     "",   // blank line before the heading: the context above is joined without a trailing newline
     "## Finish",
-    `1. Run the checks yourself until they pass. Stop line ${spec?.stopLine ?? "pr"}: ${permitsLine({ ...permits, push: false, openPr: false, merge: false })}. Workers never push, open PRs or merge; the coordinator does that.`,
+    `1. Run the checks yourself until they pass. Don't commit: ${permits.commit ? "tm done commits the files you own once the checks pass" : `stop line ${spec?.stopLine ?? "pr"} allows no commit`}. Workers never push, open PRs or merge; the coordinator does that.`,
     `2. Pipe evidence to \`${tm} done ${step} --evidence -\`: {"acceptance":[{"item":"<criterion>","proof":"<output, file:line or test>"}],"unverified":["..."],"notes":"what the next step should know"}. tm re-runs the checks; on a failure fix it and run done again.`,
     `3. A decision only the user can make: \`${tm} ask ${step} "<question>"\`, then stop.`,
     `4. Cannot finish: \`${tm} fail ${step} "<reason>"\`, then stop.`,

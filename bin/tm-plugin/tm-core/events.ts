@@ -44,36 +44,99 @@ export function statusEvents(before: Task, after: Task, ts: string, note?: strin
 
 // ── evidence ─────────────────────────────────────────────────────────────────
 
-// What a worker hands to `tm done --evidence`: JSON, or free markdown kept as notes
+// What a worker hands to `tm done --evidence`: JSON, YAML or markdown with the same fields.
+// Sources are what the proofs point at: files (path or path:line), URLs, artifact links.
 export type EvidenceInput = {
   readonly acceptance?: readonly { readonly item: string; readonly proof: string }[]
   readonly unverified?: readonly string[]
+  readonly sources?: readonly string[]
   readonly notes?: string
 }
 
-export function parseEvidenceInput(raw: string): EvidenceInput {
+export type EvidenceFormat = "json" | "yaml" | "markdown"
+
+// The format from a file name, else from the text itself
+export function evidenceFormat(text: string, fileName?: string): EvidenceFormat {
+  const ext = fileName?.toLowerCase().match(/\.([a-z]+)$/)?.[1]
+  if (ext === "json") return "json"
+  if (ext === "yaml" || ext === "yml") return "yaml"
+  if (ext === "md" || ext === "markdown") return "markdown"
+  const t = text.trim()
+  if (t.startsWith("{")) return "json"
+  if (/^(---\s*\n)?(acceptance|unverified|sources|notes)\s*:/m.test(t) && !/^#{1,3}\s/m.test(t)) return "yaml"
+  return "markdown"
+}
+
+// yaml: a YAML parser, passed in so tm-core stays dependency-free
+export function parseEvidenceInput(raw: string, opts: { fileName?: string; yaml?: (text: string) => unknown } = {}): EvidenceInput {
   const text = raw.trim()
-  if (text.startsWith("{")) {
+  const format = evidenceFormat(text, opts.fileName)
+  if (format === "json" || (format === "yaml" && opts.yaml)) {
     try {
-      const j = JSON.parse(text)
-      return {
-        acceptance: Array.isArray(j.acceptance)
-          ? j.acceptance.filter((a: unknown) => a && typeof a === "object")
-            .map((a: { item?: unknown; proof?: unknown }) => ({ item: String(a.item ?? ""), proof: String(a.proof ?? "") }))
-          : [],
-        unverified: Array.isArray(j.unverified) ? j.unverified.map(String) : [],
-        notes: typeof j.notes === "string" ? j.notes : "",
-      }
-    } catch { /* not JSON after all: keep it as notes */ }
+      const j = format === "json" ? JSON.parse(text) : opts.yaml!(text)
+      if (j && typeof j === "object" && !Array.isArray(j)) return evidenceFromObject(j as Record<string, unknown>)
+    } catch { /* not parseable after all: read it as markdown */ }
   }
-  return { acceptance: [], unverified: [], notes: text }
+  return parseEvidenceMarkdown(text)
+}
+
+function evidenceFromObject(j: Record<string, unknown>): EvidenceInput {
+  const list = (v: unknown) => Array.isArray(v) ? v.filter(x => x !== null && x !== undefined).map(String) : []
+  return {
+    acceptance: Array.isArray(j.acceptance)
+      ? j.acceptance.filter((a: unknown) => a && typeof a === "object")
+        .map((a: { item?: unknown; proof?: unknown }) => ({ item: String(a.item ?? ""), proof: String(a.proof ?? "") }))
+      : [],
+    unverified: list(j.unverified),
+    sources: list(j.sources),
+    notes: typeof j.notes === "string" ? j.notes : "",
+  }
+}
+
+// Local sources that do not exist. URLs and artifact links (anything with a scheme) are not checked;
+// "path:12" and "path#L12" check the path.
+export function missingSources(sources: readonly string[] | undefined, exists: (path: string) => boolean): string[] {
+  return (sources ?? []).filter(src => {
+    const s = src.trim().replace(/^`|`$/g, "")
+    if (!s || /^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return false
+    return !exists(s.replace(/#L?\d+(-L?\d+)?$/, "").replace(/:\d+(-\d+)?$/, ""))
+  })
+}
+
+// Markdown evidence: "## Acceptance" bullets "- <item>: <proof>", "## Unverified" and "## Sources" bullets, the rest is notes
+function parseEvidenceMarkdown(text: string): EvidenceInput {
+  const acceptance: { item: string; proof: string }[] = []
+  const unverified: string[] = []
+  const sources: string[] = []
+  const notes: string[] = []
+  let section = ""
+  for (const line of text.split("\n")) {
+    const h = line.match(/^#{2,3}\s+(.+?)\s*$/)
+    if (h) { section = h[1].toLowerCase(); continue }
+    const b = line.match(/^\s*[-*]\s+(?:\[[ x]\]\s+)?(.+)$/)
+    if (b && section.startsWith("acceptance")) {
+      const cut = b[1].search(/:\s|\s[—–]\s/)
+      acceptance.push(cut === -1
+        ? { item: b[1].trim(), proof: "" }
+        : { item: b[1].slice(0, cut).trim(), proof: b[1].slice(cut).replace(/^(:|\s[—–])\s*/, "").trim() })
+    } else if (b && section.startsWith("unverified")) {
+      unverified.push(b[1].trim())
+    } else if (b && /^(sources|references|refs)\b/.test(section)) {
+      sources.push(b[1].trim())
+    } else if (line.trim()) {
+      notes.push(line)
+    }
+  }
+  return { acceptance, unverified, sources, notes: notes.join("\n") }
 }
 
 // Acceptance items the evidence does not prove (matched by text, case and spacing ignored)
 export function unprovenItems(required: readonly string[], ev: EvidenceInput): string[] {
   const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim()
-  const proven = new Set((ev.acceptance ?? []).filter(a => a.proof.trim()).map(a => norm(a.item)))
-  return required.filter(r => !proven.has(norm(r)))
+  const proofs = (ev.acceptance ?? []).filter(a => a.proof.trim())
+  // An item may itself hold ": " — then the proof line reads "<item>: <proof>" with the cut too early
+  const proves = (r: string) => proofs.some(a => norm(a.item) === norm(r) || norm(`${a.item}: ${a.proof}`).startsWith(norm(r) + ":"))
+  return required.filter(r => !proves(r))
 }
 
 export function serialiseEvidence(e: Evidence): string {
@@ -98,6 +161,7 @@ export function serialiseEvidence(e: Evidence): string {
   lines.push("", "## Unverified")
   if (!e.unverified.length) lines.push("(none)")
   for (const u of e.unverified) lines.push(`- ${u}`)
+  if (e.sources?.length) lines.push("", "## Sources", ...e.sources.map(src => `- ${src}`))
   if (e.notes.trim()) lines.push("", "## Notes", e.notes.trim())
   lines.push("")
   return lines.join("\n")

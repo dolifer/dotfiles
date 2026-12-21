@@ -124,7 +124,7 @@ Deno.test("[brief] self-contained, finish protocol always present, under 2,000 t
     detail: { step: 2, task: "TM-1", title: "s2", body: "Add the flag", acceptance: ["flag parses"], refs: [], owns: ["src/**"], checks: ["deno test"] },
     spec: spec("local"), stepNotes: "- Q: port?\n- A: 8080", deps: [{ n: 1, title: "s1", evidence: "parser lives in src/args.ts" }],
   })
-  for (const part of ["Ship the thing", "Add the flag", "- flag parses", "Edit only: src/**", "`deno test`", "parser lives in src/args.ts", "A: 8080", "never: push"]) {
+  for (const part of ["Ship the thing", "Add the flag", "- flag parses", "Edit only: src/**", "`deno test`", "parser lives in src/args.ts", "A: 8080", "Don't commit: tm done commits"]) {
     assert(small.includes(part), `missing: ${part}`)
   }
 })

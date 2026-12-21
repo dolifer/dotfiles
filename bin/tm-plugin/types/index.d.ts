@@ -27,6 +27,7 @@ declare module 'claude-code' {
         maxParallel:        number
         reviewAgent:        "claude" | "codex"
         prNoToolNames:      boolean
+        commitSteps:        boolean
       }
     }
   }

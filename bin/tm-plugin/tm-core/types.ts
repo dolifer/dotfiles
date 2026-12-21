@@ -84,6 +84,7 @@ export type Evidence = {
   readonly checks: readonly CheckResult[]
   readonly acceptance: readonly { readonly item: string; readonly proof: string }[]
   readonly unverified: readonly string[]
+  readonly sources?: readonly string[]   // files (path, path:line), URLs, artifact links the proofs point at
   readonly notes: string
 }
 
@@ -94,9 +95,9 @@ export type TmEvent = {
   readonly type:
     | "task.created" | "step.status" | "spec.approved" | "spec.answered" | "spec.changed" | "evidence"
     | "run.dispatch" | "step.ask" | "step.answer" | "step.fail" | "review.verdict"
-    | "pr.opened" | "pr.disposition" | "pr.replied"
+    | "pr.opened" | "pr.disposition" | "pr.replied" | "step.commit"
   readonly step?: number
-  readonly id?: string          // run.dispatch: worker dispatch id; review.verdict: the head it reviewed
+  readonly id?: string          // run.dispatch: worker dispatch id; review.verdict: the head it reviewed; step.commit: the commit
   readonly attempt?: number     // run.dispatch: 1 for the first worker on a step
   readonly from?: StepStatus
   readonly to?: StepStatus
