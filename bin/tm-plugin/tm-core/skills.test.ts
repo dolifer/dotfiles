@@ -744,8 +744,8 @@ case "$1 $2" in
   "terminal create") ok '{"handle":"term_1"}' ;;
   "orchestration run-create") ok '{"runId":"run_1"}' ;;
   "orchestration task-create") ok "{\\"taskId\\":\\"task_$n\\"}" ;;
-  "orchestration worker-start") ok "{\\"dispatchId\\":\\"ctx_$n\\"}" ;;
-  "orchestration gate-create") ok '{"gateId":"gate_1"}' ;;
+  "orchestration worker-start") if [ -f "$FAKE_ORCA/start-fail" ]; then rm "$FAKE_ORCA/start-fail"; echo '{"ok":false,"error":{"code":"bad_option"}}'; else ok "{\\"dispatchId\\":\\"ctx_$n\\"}"; fi ;;
+  "orchestration gate-create") if [ -f "$FAKE_ORCA/gate-busy" ]; then rm "$FAKE_ORCA/gate-busy"; echo '{"ok":false,"error":{"code":"task_not_startable"}}'; else ok '{"gateId":"gate_1"}'; fi ;;
   "orchestration gate-list") if [ -f "$FAKE_ORCA/gates.json" ]; then cat "$FAKE_ORCA/gates.json"; else ok '{"gates":[]}'; fi ;;
   "orchestration check") if [ -f "$FAKE_ORCA/check.json" ]; then cat "$FAKE_ORCA/check.json"; rm "$FAKE_ORCA/check.json"; else ok '{"messages":[]}'; fi ;;
   *) echo '{"ok":false,"error":{"code":"unknown_command"}}' ;;
@@ -787,23 +787,36 @@ Deno.test("[orca] tm run --via orca: workers, reconnect, questions as gates, fai
   await tm("spec", "autonomy", "auto-task")
   await tm("spec", "approve")
 
+  // a refused worker-start leaves no step running without a worker
+  await Deno.writeTextFile(`${fakeDir}/start-fail`, "")
+  const failed = await tm("run", "--via", "orca", "--once")
+  assertEquals(failed.code, 1)
+  assertStringIncludes(failed.err, "bad_option")
+  assert(!failed.err.includes("orca open"), "Orca answered, so no hint to start it")
+  const rolledBack = parseTask(await Deno.readTextFile(`${dir}/task.md`))!
+  assert(!rolledBack.steps.some(s => s.status === "running" && !(s.n === 2)), "step 1 is back to pending")
+
   const first = await tm("run", "--via", "orca", "--once")
   assertEquals(first.code, 0, first.err)
   assertStringIncludes(first.out, "Orca run run_1 · caller term_1")
   let calls = await log()
-  assertEquals(calls.filter(c => c.startsWith("orchestration worker-start")).length, 2)
+  assertEquals(calls.filter(c => c.startsWith("orchestration worker-start")).length, 3, "one refused, then both steps started")
   assert(calls.some(c => c.includes("worker-start") && c.includes("--worktree current") && c.includes("--from term_1")))
   assertStringIncludes(await Deno.readTextFile(`${dir}/orca-step-1.md`), "TM_ROLE=worker tm done 1 --evidence -")
 
   await tm("run", "--via", "orca", "--once")
   calls = await log()
-  assertEquals(calls.filter(c => c.startsWith("orchestration worker-start")).length, 2, "reconnecting starts nothing twice")
+  assertEquals(calls.filter(c => c.startsWith("orchestration worker-start")).length, 3, "reconnecting starts nothing twice")
   assertEquals(calls.filter(c => c.startsWith("orchestration run-create")).length, 1)
 
   // step 1 finishes; step 2 asks, the question becomes an Orca gate, the answer comes back from Orca
   await Deno.writeTextFile(`${root}/a.txt`, "")
   assertEquals((await worker("{}", "done", "1", "--evidence", "-")).code, 0)
   assertEquals((await worker("", "ask", "2", "Which name?")).code, 0)
+  await Deno.writeTextFile(`${fakeDir}/gate-busy`, "")
+  const busy = await tm("run", "--via", "orca", "--once")
+  assertEquals(busy.code, 0, busy.err)
+  assert(!busy.out.includes("Orca gate"), "the worker is still active: no gate yet, no crash")
   assertStringIncludes((await tm("run", "--via", "orca", "--once")).out, "Orca gate gate_1")
   await Deno.writeTextFile(`${fakeDir}/gates.json`, JSON.stringify({ ok: true, result: { gates: [{ id: "gate_1", taskId: "x", status: "resolved", resolution: "b.txt" }] } }))
   const answered = await tm("run", "--via", "orca", "--once")
