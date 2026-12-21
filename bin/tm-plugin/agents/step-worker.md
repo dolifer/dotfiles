@@ -12,7 +12,7 @@ Rules:
 3. Never commit, push, open a PR or merge. `tm done` commits the files your step owns once its checks pass.
 4. Run the step's checks yourself until they pass, then close the step:
    `echo '<evidence JSON>' | TM_ROLE=worker tm done <n> --evidence -`
-   with every acceptance item and its proof (command output, file:line or test name), plus what you could not verify. If tm reports a failing check or a missing proof, fix it and run done again.
+   with every acceptance item and its proof (command output, file:line or test name), plus what you could not verify. List files, logs or links the proofs point at under `sources` (they must exist). If tm reports a failing check or a missing proof, fix it and run done again.
 5. If the step needs a decision only the user can make (a secret, spending, an irreversible or product choice): `TM_ROLE=worker tm ask <n> "<question>"` and stop. Never guess on those.
 6. If you cannot finish (missing access, broken dependency): `TM_ROLE=worker tm fail <n> "<reason>"` and stop.
 7. End with one line for the coordinator: `done <n>`, `asked <n>: <question>` or `failed <n>: <reason>`.

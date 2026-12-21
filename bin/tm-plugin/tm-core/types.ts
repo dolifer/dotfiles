@@ -84,6 +84,7 @@ export type Evidence = {
   readonly checks: readonly CheckResult[]
   readonly acceptance: readonly { readonly item: string; readonly proof: string }[]
   readonly unverified: readonly string[]
+  readonly sources?: readonly string[]   // files (path, path:line), URLs, artifact links the proofs point at
   readonly notes: string
 }
 

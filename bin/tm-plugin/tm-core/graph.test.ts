@@ -4,7 +4,7 @@
 import { assert, assertEquals } from "jsr:@std/assert"
 import { nextSteps, ownsOverlap, statusAfterEvidence, formatNext } from "./graph.ts"
 import {
-  eventLine, parseEvents, replayStatuses, statusEvents, parseEvidenceInput, unprovenItems,
+  eventLine, parseEvents, replayStatuses, statusEvents, parseEvidenceInput, unprovenItems, evidenceFormat, missingSources,
   serialiseEvidence, tailLines,
 } from "./events.ts"
 import { approveSpec, emptySpec, effectiveAutonomy, parseSpec, serialiseSpec, setAutonomy, specState } from "./spec.ts"
@@ -156,6 +156,28 @@ Deno.test("[evidence] markdown input: acceptance bullets with proofs, unverified
   assertEquals(ev.acceptance?.[0], { item: "A works", proof: "unit test [a] passes" })
   assertEquals(ev.acceptance?.[1], { item: "B works", proof: "tried it by hand" })
   assertEquals(unprovenItems(["A works", "B works", "step: with a colon in the item", "C works"], ev), ["C works"])
+})
+
+Deno.test("[evidence] format from the file name, else the text; YAML through an injected parser", () => {
+  assertEquals(evidenceFormat("x", "ev.yml"), "yaml")
+  assertEquals(evidenceFormat("x", "ev.md"), "markdown")
+  assertEquals(evidenceFormat('{"a":1}'), "json")
+  assertEquals(evidenceFormat("acceptance:\n  - item: a\n    proof: b\n"), "yaml")
+  assertEquals(evidenceFormat("## Acceptance\n- notes: x"), "markdown")
+  const fakeYaml = (_: string) => ({ acceptance: [{ item: "A works", proof: "ran it" }], sources: ["src/a.ts:12", "https://example.com/run/1"] })
+  const y = parseEvidenceInput("acceptance:\n  - item: A works\n", { yaml: fakeYaml })
+  assertEquals(y.acceptance, [{ item: "A works", proof: "ran it" }])
+  assertEquals(y.sources, ["src/a.ts:12", "https://example.com/run/1"])
+  // without a YAML parser the text is still kept, as markdown notes
+  assertEquals(parseEvidenceInput("acceptance: x").notes, "acceptance: x")
+})
+
+Deno.test("[evidence] sources: local paths must exist (line and anchor suffixes ignored); URLs are not checked", () => {
+  const md = parseEvidenceInput("## Sources\n- src/a.ts:12\n- `logs/run.txt`\n- docs/x.md#L3-L9\n- https://claude.ai/artifact/abc\n- gone.ts")
+  assertEquals(md.sources?.length, 5)
+  const have = new Set(["src/a.ts", "logs/run.txt", "docs/x.md"])
+  assertEquals(missingSources(md.sources, p => have.has(p)), ["gone.ts"])
+  assertEquals(missingSources(undefined, () => false), [])
 })
 
 Deno.test("[evidence] file lists checks with output tails, proofs and gaps", () => {

@@ -667,7 +667,7 @@ Deno.test("[run] a two-step task runs to stop line local; restarts start nothing
 
 // ── [commit] a step that closes with passing checks commits only what it owns ─
 
-Deno.test("[commit] tm done commits the step's owned files; other changes stay; markdown evidence works", async () => {
+Deno.test("[commit] tm done commits the step's owned files; other changes stay; markdown, YAML and sources in evidence", async () => {
   const root = await tmpDir()
   await initProject(root)
   const g = (...a: string[]) => new Deno.Command("git", {
@@ -720,12 +720,18 @@ Deno.test("[commit] tm done commits the step's owned files; other changes stay; 
   const events = (await Deno.readTextFile(`${root}/.claude/tasks/TM-001-commits/events.jsonl`)).trim().split("\n").map(l => JSON.parse(l))
   assertEquals(events.filter(e => e.type === "step.commit").map(e => e.step), [1])
 
+  // a cited source that does not exist keeps the step open; YAML evidence is read
+  const ghost = await tmIn("acceptance:\n  - item: b exists\n    proof: test -f b.txt\nsources:\n  - b.txt\n  - missing.log\n", { TM_ROLE: "worker" }, "done", "2", "--evidence", "-")
+  assertEquals(ghost.code, 1)
+  assertStringIncludes(ghost.err, "missing.log")
+
   // stop line plan never commits
   await tm("spec", "stop", "plan")
-  const done2 = await tmIn(JSON.stringify({ acceptance: [{ item: "b exists", proof: "test -f" }] }), { TM_ROLE: "worker" }, "done", "2", "--evidence", "-")
+  const done2 = await tmIn("acceptance:\n  - item: b exists\n    proof: test -f b.txt\nsources:\n  - b.txt:1\n", { TM_ROLE: "worker" }, "done", "2", "--evidence", "-")
   assertEquals(done2.code, 0, done2.err)
   assertStringIncludes(done2.out, "no commit: stop line plan")
   assertEquals((await g("rev-list", "--count", "HEAD")).trim(), "2")
+  assertStringIncludes(await Deno.readTextFile(`${root}/.claude/tasks/TM-001-commits/step-2.evidence.md`), "## Sources\n- b.txt:1")
   await Deno.remove(root, { recursive: true })
 })
 

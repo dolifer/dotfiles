@@ -56,10 +56,12 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 - `tm done [<n>] --evidence <file|->` re-runs the step's checks in the project root and writes `step-N.evidence.md`. A failing check keeps the step open. In auto modes evidence is required, and every acceptance item needs a proof:
 
   ```json
-  {"acceptance":[{"item":"tests pass","proof":"deno test: 129 passed"}],"unverified":["Mac compile"],"notes":"..."}
+  {"acceptance":[{"item":"tests pass","proof":"deno test: 129 passed"}],"unverified":["Mac compile"],"sources":["test.log","src/a.ts:12"],"notes":"..."}
   ```
 
-  Markdown works too: bullets `- <item>: <proof>` under `## Acceptance`, bullets under `## Unverified`, everything else is notes.
+  YAML (same fields) and markdown work too. In markdown, write bullets `- <item>: <proof>` under `## Acceptance` and bullets under `## Unverified` and `## Sources`; everything else is notes. The format comes from the file extension (`.json`, `.yaml`/`.yml`, `.md`), else from the text.
+
+  `sources` lists what the proofs point at: files (`src/a.ts`, `src/a.ts:12`, `docs/x.md#L3`), logs, code, URLs or artifact links. Local paths must exist under the project root, or the step stays open; URLs are not checked. Any other text file (a log, a script, a screenshot) goes in as a source, not as the evidence itself.
 
 - When the checks pass and the stop line allows commits (`local`, `pr`, `merged`), `tm done` commits the files the step owns as `<task> step <n>: <title>`, so the review gate and the PR see the change. It never pushes. A step without `owns` is left for you to commit. Turn it off with `/tm-config commitSteps false`.
 
