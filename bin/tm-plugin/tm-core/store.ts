@@ -21,6 +21,17 @@ export function taskPaths(projectRoot: string, slug: string): TaskPaths {
   }
 }
 
+// Folders to search for the project root, nearest first. The home folder is left out unless
+// you are in it: ~/.claude/tasks holds the home tasks, and would swallow every repo below it.
+export function rootCandidates(cwd: string, home: string): string[] {
+  const out: string[] = []
+  for (let dir = cwd; dir && dir !== "/"; dir = dir.slice(0, dir.lastIndexOf("/"))) {
+    if (dir === home && dir !== cwd) break
+    out.push(dir)
+  }
+  return out
+}
+
 export function globalIndexPath(home: string): string {
   return `${home}/.claude/tasks/index.json`
 }

@@ -1,0 +1,66 @@
+// tm-core/cli-help.ts — help for the `tm` CLI (help.ts is the text of the /tm slash command)
+
+// command → [arguments, what it does]. cli-help.test.ts checks this matches the switch in bin/tm.ts.
+export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
+  list:       ["[--json] [--status=<s>] [--query=<q>]", "all tasks with progress (default command)"],
+  new:        ['"<title>" [--body <text>] [--gh <n>] | --from-stdin', "create a task"],
+  status:     ["", "active task, step and spec"],
+  next:       ["[<task-id>] [--json]", "steps that can start now, and why the rest wait"],
+  run:        ["[<task-id>] [--json] [--max <n>] [--retry <n>] [--redispatch <n>] [--via orca [--once] [--timeout <min>]]", "coordinator's next move"],
+  brief:      ["[<n>]", "brief for the worker on step n"],
+  ask:        ["<n> <question> | <n> --answer <text>", "ask or answer a step question"],
+  fail:       ["<n> <reason>", "mark a step failed"],
+  reviewer:   ["brief [--base <ref>] | verdict [<file>|-]", "review gate before the first push"],
+  pr:         ["open [--draft] [--title <t>] [--base <b>] | status [--json] | dispose <id> fix|decline|issue <text> | push", "open and tend the PR"],
+  done:       ["[<n>] [--evidence <file|->]", "close a step"],
+  accept:     ["[<n>]", "accept a step waiting in review"],
+  show:       ["[<task-id>]", "task with all steps"],
+  step:       ["[<task-id>] <n> [--from-stdin]", "show or write one step's detail"],
+  plan:       ["[<task-id>] --from-stdin", "write the step list"],
+  spec:       ["[<task-id>] [show|approve|goal <text>|answer <n> <text>|ask <text>|stop <line>|autonomy <level>]", "read or change the spec"],
+  switch:     ["<task-id>", "pause the active task and activate another"],
+  attach:     ["<task-id>", "work on a task from another session or repo"],
+  worktree:   ["<task-id>", "create a git worktree for a task"],
+  context:    ['"<note>"', "add a note to the task's context"],
+  note:       ['"<note>"', "add a note to the active step"],
+  search:     ["<query>", "find tasks by id, title or step text"],
+  export:     ["[<task-id>]", "export a task to HTML"],
+  review:     ["[<task-id>] [--write]", "answer open review comments"],
+  serve:      ["", "local dashboard on port 7373"],
+  token:      ["", "print the serve token"],
+  analyse:    ["[<task-id>]", "session efficiency report (also: analyze)"],
+  completion: ["zsh|bash|fish", "shell completion script"],
+  help:       ["[<command>]", "this help (also: --help, -h, -?, '/?')"],
+}
+
+const ALIASES: Readonly<Record<string, string>> = { analyze: "analyse" }
+const HELP_FLAGS = new Set(["--help", "-h", "-help", "-?", "/?", "/help"])
+
+function lookup(name: string): string | undefined {
+  const key = ALIASES[name] ?? name
+  return Object.hasOwn(COMMANDS, key) ? key : undefined
+}
+
+function commandHelp(name: string): string {
+  const [args, what] = COMMANDS[name]
+  return `Usage: tm ${name}${args ? ` ${args}` : ""}\n  ${what}`
+}
+
+function overview(): string {
+  const rows = Object.entries(COMMANDS).map(([name, [, what]]) => `  ${name.padEnd(12)}${what}`)
+  return ["tm — task manager", "Usage: tm <command> [args]   (tm help <command> for its arguments)", "", ...rows].join("\n")
+}
+
+// The help to print for these CLI args, or null when they ask for no help.
+// A help flag anywhere after a command wins, so `tm done --help` never closes a step.
+// The bare word "help" counts only first: `tm note help` is a note.
+export function cliHelp(argv: readonly string[]): string | null {
+  const [cmd, ...rest] = argv
+  if (cmd === undefined) return null
+  if (cmd === "help" || HELP_FLAGS.has(cmd)) {
+    const topic = rest.map(lookup).find(t => t !== undefined)
+    return topic ? commandHelp(topic) : overview()
+  }
+  const name = lookup(cmd)
+  return name && rest.some(a => HELP_FLAGS.has(a)) ? commandHelp(name) : null
+}

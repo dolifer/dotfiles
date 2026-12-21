@@ -1,0 +1,39 @@
+// tm-core/cli-help.test.ts — every help spelling works, and the help lists every CLI command
+// Run: deno test --allow-read --allow-run bin/tm-plugin/tm-core/cli-help.test.ts
+
+import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
+import { cliHelp, COMMANDS } from "./cli-help.ts"
+
+const cli = new URL("../../tm.ts", import.meta.url).pathname
+
+Deno.test("[cli-help] lists exactly the commands tm.ts handles", () => {
+  const main = Deno.readTextFileSync(cli).split("// ── Main")[1]
+  const handled = [...main.matchAll(/case "(\w+)":/g)].map(m => m[1]).filter(n => n !== "analyze")
+  assertEquals([...handled, "help"].sort(), Object.keys(COMMANDS).sort())
+})
+
+Deno.test("[cli-help] every common spelling prints the overview", () => {
+  for (const flag of ["help", "--help", "-h", "-help", "-?", "/?", "/help"]) {
+    assertStringIncludes(cliHelp([flag]) ?? "", "Usage: tm <command>")
+  }
+})
+
+Deno.test("[cli-help] a command's help, in either order", () => {
+  for (const argv of [["done", "--help"], ["done", "2", "-h"], ["help", "done"], ["--help", "done"]]) {
+    assertStringIncludes(cliHelp(argv) ?? "", "Usage: tm done")
+  }
+  assertStringIncludes(cliHelp(["analyze", "-h"]) ?? "", "Usage: tm analyse")
+})
+
+Deno.test("[cli-help] ordinary arguments and unknown commands are not help", () => {
+  for (const argv of [[], ["status"], ["note", "help"], ["search", "help"], ["bogus", "--help"]]) {
+    assertEquals(cliHelp(argv), null)
+  }
+})
+
+Deno.test("[cli-help] tm exits 0 on help and 1 on an unknown command", async () => {
+  const run = (...args: string[]) =>
+    new Deno.Command(Deno.execPath(), { args: ["run", "--allow-env", "--allow-read", cli, ...args] }).output()
+  for (const args of [["--help"], ["/?"], ["done", "--help"]]) assert((await run(...args)).success, args.join(" "))
+  assertEquals((await run("bogus")).code, 1)
+})
