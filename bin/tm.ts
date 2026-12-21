@@ -557,6 +557,15 @@ async function commitStep(root: string, task: Task, n: number, title: string, ow
   console.log(`  ✓ committed ${sha}: ${plan.message}`)
 }
 
+// After a step closes: the next active step, or (when steps run in parallel and none is active)
+// what is still open. Never names the step that just closed.
+function whatsNext(task: Task, closed: number): string {
+  const next = task.steps.find(s => s.n === task.activeStep)
+  if (next && next.n !== closed && (next.status === "active" || next.status === "pending")) return `→ step ${next.n}: ${next.title}`
+  const open = task.steps.filter(s => s.status !== "done" && s.status !== "skipped")
+  return `· still open: ${open.map(s => `${s.n} (${s.status})`).join(", ")}`
+}
+
 function setStatus(task: Task, n: number, status: Step["status"]): Task {
   return { ...task, steps: task.steps.map(s => s.n === n ? { ...s, status } : s) }
 }
@@ -647,8 +656,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
     console.log(`✓ ${task.id} complete — all ${task.steps.length} steps done`)
     if (task.ghIssue) await closeGhIssue(task.ghIssue, root)
   } else {
-    const next = updated.steps.find(s => s.n === updated.activeStep)
-    console.log(`✓ Step ${stepN} done → step ${updated.activeStep}: ${next?.title ?? "?"}`)
+    console.log(`✓ Step ${stepN} done ${whatsNext(updated, stepN)}`)
   }
 }
 
@@ -669,10 +677,9 @@ async function cmdAccept(args: string[]): Promise<void> {
   const updated = markStepDone(task, n, ts.slice(0, 10))
   await saveTask(root, updated)
   await appendEvents(root, task.slug, statusEvents(task, updated, ts, "accepted"))
-  const next = updated.steps.find(s => s.n === updated.activeStep)
   console.log(updated.status === "done"
     ? `✓ Step ${n} accepted · ${task.id} complete`
-    : `✓ Step ${n} accepted → step ${updated.activeStep}: ${next?.title ?? "?"}`)
+    : `✓ Step ${n} accepted ${whatsNext(updated, n)}`)
 }
 
 // ── tm run / tm brief / tm ask / tm fail ─────────────────────────────────────

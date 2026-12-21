@@ -713,6 +713,7 @@ Deno.test("[commit] tm done commits the step's owned files; other changes stay; 
   const done1 = await tmIn(md, { TM_ROLE: "worker" }, "done", "1", "--evidence", "-")
   assertEquals(done1.code, 0, done1.err)
   assertStringIncludes(done1.out, "committed")
+  assertStringIncludes(done1.out, "Step 1 done · still open: 2 (running)", "never names the closed step as next")
   assertEquals((await g("log", "-1", "--format=%s")).trim(), "TM-001 step 1: Make a")
   assertEquals((await g("show", "--name-only", "--format=", "HEAD")).trim(), "src/a.txt")
   assertEquals((await g("status", "--porcelain")).trim().split("\n").sort(), ["?? b.txt", "?? notes.txt"])
