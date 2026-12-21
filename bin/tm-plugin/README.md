@@ -77,7 +77,8 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 `tm run --via orca` is the same coordinator with [Orca](https://orca.dev) workers instead of subagents (Orca 1.4 or later, in the Brewfile; the app must be running: `orca open`). No Orca account is needed on the Mac.
 
 - One Orca Run per task, one Orca Task and worker per step attempt. Workers start in the current checkout (`--worktree current`): steps own disjoint paths, and tm's task folder lives there. The brief is the worker's spec, plus how to report back through Orca.
-- A worker's `tm ask` becomes an Orca decision gate, so the question reaches the Orca phone app. Resolve it there (or `tm ask <n> --answer`), and the step starts again with the answer.
+- A worker's `tm ask` becomes an Orca decision gate, so the question reaches the Orca phone app. Resolve it there (or `tm ask <n> --answer`), and the step starts again with the answer. Orca opens the gate only once the asking worker has settled, so it can show up a few seconds after the question. From a shell, `orca orchestration gate-resolve` needs `--from` set to the caller terminal in `orca.json`.
+- A step whose worker could not be started goes back to pending; a step tm shows running with no Orca worker for its current attempt is started on the next pass.
 - The loop waits on Orca's `worker_done` messages, records a worker that failed without telling tm, and ends at a gate, the stop line or `--timeout <minutes>` (default 60). `--once` does a single pass.
 - Orca ids (caller terminal, run, tasks, dispatches, gates) are kept in `orca.json` next to `task.md`, so running it again reconnects and starts nothing twice. Every Orca call lives in `tm-core/executors/orca.ts`.
 - Outside an Orca terminal, tm creates a caller terminal for the project (`orca terminal create`); inside one it uses `ORCA_TERMINAL_HANDLE`.

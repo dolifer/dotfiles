@@ -3,7 +3,7 @@
 
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert"
 import {
-  EMPTY_ORCA_STATE, OrcaError, clearGate, dispatchStep, ensureRun, ensureTerminal, openGate, orca,
+  EMPTY_ORCA_STATE, OrcaError, clearGate, dispatchStep, ensureRun, ensureTerminal, looksUnreachable, openGate, orca,
   parseOrcaState, resolvedGates, serialiseOrcaState, stepOfMessage,
 } from "./orca.ts"
 import type { OrcaExec, OrcaState } from "./orca.ts"
@@ -48,10 +48,12 @@ Deno.test("[orca] a step attempt gets one task and one worker, in the current ch
   assertEquals(s.steps["2"], { taskId: "task_1", dispatchId: "ctx_1", tmDispatch: "TM-1-s2-a1" })
   assertEquals(f.calls.length, 2, "the same attempt is not started twice")
   const start = f.calls[1]
-  assert(start.join(" ").includes("--task task_1 --agent claude --worktree current --name tm-1-s2-a1"))
+  assert(start.join(" ").includes("--task task_1 --agent claude --worktree current --from term_1"))
+  assert(!start.includes("--name"), "Orca refuses --name for the current worktree")
   assert(specs[0].includes("--type worker_done --outcome succeeded"))
-  await dispatchStep(f.exec, s, { ...d, tmDispatch: "TM-1-s2-a2" }, () => Promise.resolve("/tmp/spec.md"))
+  await dispatchStep(f.exec, s, { ...d, tmDispatch: "TM-1-s2-a2", worktree: "new-child" }, () => Promise.resolve("/tmp/spec.md"))
   assertEquals(f.calls.filter(c => c[1] === "task-create").length, 2, "a new attempt gets a new task")
+  assert(f.calls[f.calls.length - 1].join(" ").includes("--worktree new-child --name tm-1-s2-a2"))
 })
 
 Deno.test("[orca] questions become gates; resolved gates come back as answers", async () => {
@@ -64,7 +66,18 @@ Deno.test("[orca] questions become gates; resolved gates come back as answers", 
   s = await openGate(f.exec, s, 2, "Which port?")
   assertEquals(f.calls.filter(c => c[1] === "gate-create").length, 1)
   assertEquals([...(await resolvedGates(f.exec, s)).entries()], [[2, "8080"]])
+  assert(f.calls.find(c => c[1] === "gate-list")!.includes("--full"), "resolution text needs --full")
   assertEquals(clearGate(s, 2).steps["2"].gateId, undefined)
   assertEquals(stepOfMessage(s, { id: "m", type: "worker_done", payload: { dispatchId: "ctx_1" } }), 2)
   assertEquals(stepOfMessage(s, { id: "m", type: "worker_done", payload: { taskId: "task_9" } }), undefined)
+})
+
+Deno.test("[orca] a gate refused while the asking worker is active is retried later; hints only when unreachable", async () => {
+  const busy: OrcaExec = () => Promise.resolve({ code: 1, stderr: "", stdout: JSON.stringify({ ok: false, error: { code: "task_not_startable", message: "cannot open a gate while supervised Dispatch is active" } }) })
+  const s: OrcaState = { terminal: "term_1", runId: "run_1", steps: { "2": { taskId: "task_1" } } }
+  assertEquals(await openGate(busy, s, 2, "q"), s)
+  const other: OrcaExec = () => Promise.resolve({ code: 1, stderr: "", stdout: JSON.stringify({ ok: false, error: { code: "bad_args" } }) })
+  await assertRejects(() => openGate(other, s, 2, "q"), OrcaError, "bad_args")
+  assert(looksUnreachable("orca not found: NotFound"))
+  assert(!looksUnreachable("orca orchestration worker-start: selector_not_found"))
 })

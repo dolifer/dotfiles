@@ -20,6 +20,11 @@ export const EMPTY_ORCA_STATE: OrcaState = { steps: {} }
 
 export class OrcaError extends Error {}
 
+// Worth suggesting `orca open` only when Orca could not be reached, not when it refused a request
+export function looksUnreachable(message: string): boolean {
+  return /not found|not running|ECONNREFUSED|connect|socket|exit 127|no such file/i.test(message)
+}
+
 export function parseOrcaState(raw: string | null): OrcaState {
   if (!raw) return EMPTY_ORCA_STATE
   try {
@@ -106,9 +111,12 @@ export async function dispatchStep(exec: OrcaExec, state: OrcaState, d: Dispatch
   const task = prev?.tmDispatch === d.tmDispatch && prev.taskId
     ? { taskId: prev.taskId }
     : await orca<{ taskId: string }>(exec, orch("task-create", "--spec-file", specFile, "--task-title", `${d.step}. ${d.title}`, "--run", state.runId!, "--from", state.terminal!))
+  const worktree = d.worktree ?? "current"
   const worker = await orca<{ dispatchId: string }>(exec, orch(
     "worker-start", "--task", task.taskId, "--agent", d.agent && /^(claude|codex)$/.test(d.agent) ? d.agent : "claude",
-    "--worktree", d.worktree ?? "current", "--name", d.tmDispatch.toLowerCase(),
+    "--worktree", worktree,
+    // Orca takes a name only when it creates the worktree
+    ...(worktree === "new-child" || worktree === "new-top-level" ? ["--name", d.tmDispatch.toLowerCase()] : []),
     ...(d.model ? ["--model", d.model] : []), "--from", state.terminal!,
   ))
   return { ...state, steps: { ...state.steps, [String(d.step)]: { taskId: task.taskId, dispatchId: worker.dispatchId, tmDispatch: d.tmDispatch } } }
@@ -139,12 +147,19 @@ export function stepOfMessage(state: OrcaState, m: OrcaMessage): number | undefi
   return undefined
 }
 
-// A tm question becomes an Orca decision gate, so it shows up in the Orca phone app
+// A tm question becomes an Orca decision gate, so it shows up in the Orca phone app.
+// Orca refuses a gate while the asking worker is still active (task_not_startable): the state comes
+// back unchanged and the caller tries again on its next pass, once the worker has settled.
 export async function openGate(exec: OrcaExec, state: OrcaState, step: number, question: string): Promise<OrcaState> {
   const s = state.steps[String(step)]
   if (!s || s.gateId) return state
-  const g = await orca<{ gateId: string }>(exec, orch("gate-create", "--task", s.taskId, "--question", question, "--from", state.terminal!))
-  return { ...state, steps: { ...state.steps, [String(step)]: { ...s, gateId: g.gateId } } }
+  try {
+    const g = await orca<{ gateId: string }>(exec, orch("gate-create", "--task", s.taskId, "--question", question, "--from", state.terminal!))
+    return { ...state, steps: { ...state.steps, [String(step)]: { ...s, gateId: g.gateId } } }
+  } catch (e) {
+    if (e instanceof OrcaError && /task_not_startable/.test(e.message)) return state
+    throw e
+  }
 }
 
 export type Gate = { readonly id: string; readonly taskId: string; readonly status: string; readonly resolution?: string }
@@ -153,7 +168,8 @@ export type Gate = { readonly id: string; readonly taskId: string; readonly stat
 export async function resolvedGates(exec: OrcaExec, state: OrcaState): Promise<Map<number, string>> {
   const open = Object.entries(state.steps).filter(([, s]) => s.gateId)
   if (!open.length) return new Map()
-  const r = await orca<{ gates?: Gate[] }>(exec, orch("gate-list", "--run", state.runId!, "--from", state.terminal!))
+  // --full: the plain answer leaves out the resolution text
+  const r = await orca<{ gates?: Gate[] }>(exec, orch("gate-list", "--run", state.runId!, "--full", "--from", state.terminal!))
   const out = new Map<number, string>()
   for (const [n, s] of open) {
     const g = (r.gates ?? []).find(x => x.id === s.gateId)

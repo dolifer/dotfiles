@@ -26,7 +26,7 @@ import {
 } from "./tm-plugin/tm-core/events.ts"
 import type { RunPlan } from "./tm-plugin/tm-core/coordinator.ts"
 import {
-  EMPTY_ORCA_STATE, OrcaError, clearGate, dispatchStep, ensureRepo, ensureRun, ensureTerminal, openGate, parseOrcaState,
+  EMPTY_ORCA_STATE, OrcaError, clearGate, looksUnreachable, dispatchStep, ensureRepo, ensureRun, ensureTerminal, openGate, parseOrcaState,
   resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers,
 } from "./tm-plugin/tm-core/executors/orca.ts"
 import type { OrcaExec, OrcaState } from "./tm-plugin/tm-core/executors/orca.ts"
@@ -791,26 +791,41 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
       const pass = await runPass(await reload(), root, cfg, maxParallel)
       task = pass.task
       const plan = pass.plan
-      for (const d of plan.dispatch) {
-        state = await dispatchStep(exec, state, {
-          step: d.n, title: d.title, brief: await briefFor(task, root, d.n), tmDispatch: d.id,
-          ...(d.agent ? { agent: d.agent } : {}), ...(d.model ? { model: d.model } : {}),
-        }, async (text) => { const p = `${dir}/orca-step-${d.n}.md`; await writeFile(p, text); return p })
+      // steps tm shows running whose current attempt has no Orca worker yet (a dispatch that failed
+      // half-way, or a run that stopped between tm and Orca) are started now, never twice
+      const latest = dispatches(await readEvents(root, task.slug))
+      const orphans = plan.inFlight
+        .filter(f => f.id && state.steps[String(f.n)]?.tmDispatch !== f.id)
+        .map(f => ({ n: f.n, title: f.title, id: f.id!, attempt: latest.get(f.n)?.attempt ?? 1 }))
+      for (const d of [...plan.dispatch, ...orphans]) {
+        try {
+          state = await dispatchStep(exec, state, {
+            step: d.n, title: d.title, brief: await briefFor(task, root, d.n), tmDispatch: d.id,
+            ...("agent" in d && d.agent ? { agent: d.agent } : {}), ...("model" in d && d.model ? { model: d.model } : {}),
+          }, async (text) => { const p = `${dir}/orca-step-${d.n}.md`; await writeFile(p, text); return p })
+        } catch (e) {
+          // no worker behind it: put the step back so the next pass can start it
+          task = await changeStatus(root, await reload(), d.n, "pending", new Date().toISOString(), "orca dispatch failed")
+          throw e
+        }
         await save()
         console.log(`▶ step ${d.n} → Orca worker ${state.steps[String(d.n)].dispatchId} [${d.id}]`)
       }
+      let gatesWaiting = 0
       for (const q of plan.questions) {
         if (!state.steps[String(q.n)] || state.steps[String(q.n)].gateId) continue
         state = await openGate(exec, state, q.n, q.question || `Step ${q.n} needs a decision`)
         await save()
-        console.log(`? step ${q.n} asks (Orca gate ${state.steps[String(q.n)].gateId}, answer in Orca or with tm ask ${q.n} --answer): ${q.question}`)
+        const gate = state.steps[String(q.n)].gateId
+        if (gate) console.log(`? step ${q.n} asks (Orca gate ${gate}, answer in Orca or with tm ask ${q.n} --answer): ${q.question}`)
+        else gatesWaiting++          // the asking worker has not settled yet
       }
 
       const shown = formatRun(plan)
       if (shown !== lastShown) { console.log(shown); lastShown = shown }
       if (once) return
 
-      const gatesOpen = Object.values(state.steps).some(s => s.gateId)
+      const gatesOpen = gatesWaiting > 0 || Object.values(state.steps).some(s => s.gateId)
       if (!plan.dispatch.length && !plan.inFlight.length && !gatesOpen) {
         if (plan.stop?.kind === "autonomy") Deno.exit(1)
         return
@@ -820,7 +835,7 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
         return
       }
       if (!plan.inFlight.length && !plan.dispatch.length) {
-        await new Promise(r => setTimeout(r, 15_000))     // only gates open: wait for the user's answer
+        await new Promise(r => setTimeout(r, gatesWaiting ? 5_000 : 15_000))     // only gates: wait for the worker to settle, or the user's answer
         continue
       }
       const messages = await waitForWorkers(exec, state, Math.min(10 * 60_000, timeoutMs))
@@ -844,7 +859,7 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
     await save()
     if (!(e instanceof OrcaError)) throw e
     console.error(e.message)
-    console.error("Is Orca running? Try: orca open && orca status")
+    if (looksUnreachable(e.message)) console.error("Is Orca running? Try: orca open && orca status")
     Deno.exit(1)
   }
 }
