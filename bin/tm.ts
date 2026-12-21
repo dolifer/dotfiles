@@ -47,6 +47,8 @@ import { stubHandoff } from "./tm-plugin/tm-core/handoff.ts"
 import { transcriptCalls, contextTokens } from "./tm-plugin/tm-core/session.ts"
 import { auditCalls, formatAudit } from "./tm-plugin/tm-core/audit.ts"
 import { allocateId, findTask, registryPath, currentRef } from "./tm-plugin/tm-core/registry.ts"
+import { resolveCurrent, setCurrent } from "./tm-plugin/tm-core/current.ts"
+import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import type { Io } from "./tm-plugin/tm-core/registry.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
@@ -380,7 +382,7 @@ async function createTask(input: NewInput): Promise<void> {
   }
 
   await saveTask(root, task)
-  await writeCurrent(root, id)
+  await setActive(id, () => writeCurrent(root, id))
   if (SESSION_ID) await recordSession(root, slug, id, [1], "new")
 
   const paths = taskPaths(root, slug)
@@ -2278,7 +2280,7 @@ async function cmdSwitch(id: string): Promise<void> {
   if (!task) { console.error("task.md not found"); Deno.exit(1) }
   const activated = { ...task, status: "active" as const }
   await saveTask(root, activated)
-  await writeCurrent(root, entry.id)
+  await setActive(entry.id, () => writeCurrent(root, entry.id))
   console.log(`Switched to ${id}: ${task.title}`)
   console.log(`Step ${task.activeStep}/${task.steps.length} active`)
 }
@@ -2356,32 +2358,56 @@ async function writeGlobalCurrent(taskId: string): Promise<void> {
   await writeFile(globalCurrentPath(HOME), taskId + "\n")
 }
 
-// Resolve active task: .current → index active → null
+const pointerIo: PointerIo = {
+  read: (p) => Deno.readTextFile(p),
+  write: async (p, d) => { await Deno.mkdir(p.replace(/\/[^/]+$/, ""), { recursive: true }); await Deno.writeTextFile(p, d) },
+  rename: (a, b) => Deno.rename(a, b),
+  list: async (dir) => {
+    const out: { name: string; mtimeMs: number }[] = []
+    for await (const e of Deno.readDir(dir)) if (e.isFile) out.push({ name: e.name, mtimeMs: (await Deno.stat(`${dir}/${e.name}`)).mtime?.getTime() ?? Date.now() })
+    return out
+  },
+  remove: (p) => Deno.remove(p),
+}
+
+// This session's pointer when it has an id, else the shared .current files
+const setActive = (taskId: string, legacy: () => Promise<void>) =>
+  setCurrent({ io: pointerIo, home: HOME, sessionId: SESSION_ID, taskId, legacy })
+
+// Resolve active task: session pointer → .current (only if the session has no pointer) → global .current → index active → null
 async function resolveActiveTask(root: string): Promise<{ task: Task; root: string } | null> {
-  const localId = await readCurrent(root)
-  if (localId) {
+  const byRef = async (id: string) => {
     const idx = await loadIndex(root)
-    const entry = idx.tasks.find(t => t.id === localId || t.slug === localId)
+    const entry = idx.tasks.find(t => t.id === id || t.slug === id)
     if (entry) {
       const taskRoot = entry.projectRoot || root
       const task = await loadTask(taskRoot, entry.slug)
-      if (task) return { task, root: taskRoot }
-    } else {
-      const r = await findTask(io, HOME, root, localId)
-      const task = r.ok ? await loadTask(r.root, r.entry.slug) : null
-      if (r.ok && task) return { task, root: r.root }
+      return task ? { task, root: taskRoot } : null
     }
+    const r = await findTask(io, HOME, root, id)
+    const task = r.ok ? await loadTask(r.root, r.entry.slug) : null
+    return r.ok && task ? { task, root: r.root } : null
   }
-  const globalId = await readGlobalCurrent()
-  if (globalId) {
-    const globalIdx = await loadIndex(HOME)
-    const entry = globalIdx.tasks.find(t => t.id === globalId)
-    if (entry?.projectRoot) {
-      const task = await loadTask(entry.projectRoot, entry.slug)
-      if (task) return { task, root: entry.projectRoot }
-    }
-  }
-  return activeTask(root)
+  return resolveCurrent({
+    io: pointerIo, home: HOME, sessionId: SESSION_ID,
+    byId: async (id) => { const f = await byRef(id); return f && f.task.status !== "done" ? f : null },
+    legacy: async () => {
+      const localId = await readCurrent(root)
+      const local = localId ? await byRef(localId) : null
+      if (local) return local
+      const globalId = await readGlobalCurrent()
+      if (globalId) {
+        const globalIdx = await loadIndex(HOME)
+        const entry = globalIdx.tasks.find(t => t.id === globalId)
+        if (entry?.projectRoot) {
+          const task = await loadTask(entry.projectRoot, entry.slug)
+          if (task) return { task, root: entry.projectRoot }
+        }
+      }
+      return null
+    },
+    fallback: () => activeTask(root),
+  })
 }
 
 // The task named by id, else the active one, with the folder it lives in
@@ -2438,9 +2464,12 @@ async function cmdAttach(id: string): Promise<void> {
   const { entry, root } = result
 
   const here = findProjectRoot()
-  await writeCurrent(root, entry.id)
-  if (here !== root) await writeCurrent(here, currentRef(here, HOME, root, entry.id))
-  await writeGlobalCurrent(entry.id)
+  const ref = here !== root ? currentRef(here, HOME, root, entry.id) : entry.id
+  await setActive(ref, async () => {
+    await writeCurrent(root, entry.id)
+    if (here !== root) await writeCurrent(here, ref)
+    await writeGlobalCurrent(entry.id)
+  })
   console.log(`Attached to ${entry.id}: ${entry.title}`)
   console.log(`Step ${entry.activeStep}/${entry.totalSteps} active`)
 }
@@ -2477,8 +2506,10 @@ async function cmdWorktree(id: string): Promise<void> {
   }
 
   // write .current in the new worktree
-  await writeCurrent(worktree, entry.id)
-  await writeGlobalCurrent(entry.id)
+  await setActive(entry.id, async () => {
+    await writeCurrent(worktree, entry.id)
+    await writeGlobalCurrent(entry.id)
+  })
 
   // update index entry with worktree path
   const updated = { ...idx, tasks: idx.tasks.map(t =>

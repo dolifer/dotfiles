@@ -16,6 +16,8 @@ The same script builds the `tm` CLI into `~/.local/bin/tm` with Deno (in the Bre
 
 Task ids are unique across folders (`~/.claude/tasks/registry.json` keeps the last one), so `tm show TM-007` or `tm attach TM-007` works from any repo or worktree. Older duplicates resolve to the task here, else the only unfinished one; otherwise `tm` lists them and you name one as `<folder>:TM-001` (`home:TM-001` for the home folder).
 
+Which task is current: each session has its own pointer, `~/.claude/tasks/.sessions/<session id>` (id from `CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`), written by `new`, `attach`, `switch`, `worktree` and `/tm-new`. Two sessions in one repo no longer overwrite each other. Order: the session's pointer; only if it has none, the repo's `.current`, then `~/.claude/tasks/.current`; then the task marked active in the index. A pointer to a missing or done task goes straight to the index. Without a session id (a plain terminal) the shared `.current` files are written and read as before. The CLI deletes pointers older than 30 days when it writes one.
+
 ## Layout
 
 There is one copy of the shared code: `bin/tm-plugin/tm-core/` (task store, types, audit, session analyser). The plugin loads it from its own folder, and the CLI (`bin/tm.ts`) imports it from there too. Don't add a second copy outside the plugin folder; a test fails if one appears or if a hook imports from outside the plugin.
