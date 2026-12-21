@@ -12,6 +12,7 @@ import {
   parseStepDetail,
 } from "../tm-core/store"
 import { findTask } from "../tm-core/registry"
+import { resolveCurrent, setCurrent } from "../tm-core/current"
 import type { Io } from "../tm-core/registry"
 
 export type { Task, Index, IndexEntry, TaskPaths, StepDetail }
@@ -98,42 +99,44 @@ export async function writeGlobalCurrent(write: WriteFn, home: string, taskId: s
   await write(globalCurrentPath(home), taskId + "\n")
 }
 
-// Resolve active task: .current → index active → null
+// Resolve active task: session pointer → .current (only if the session has no pointer) → global .current → index active
 export async function resolveActiveTask(
-  read: ReadFn, root: string, home: string, dirs: Io["dirs"],
+  read: ReadFn, root: string, home: string, dirs: Io["dirs"], sessionId?: string | null,
 ): Promise<Task | null> {
   const resolveRoot = (r: string | undefined) =>
     r ? expandTilde(r, home) || root : root
 
-  // 1. project .current
-  const localId = await readCurrent(read, root)
-  if (localId) {
+  const byRef = async (id: string): Promise<Task | null> => {
     const idx = await loadIndex(read, root)
-    const entry = idx.tasks.find(t => t.id === localId || t.slug === localId)
-    if (entry) {
-      const task = await loadTask(read, resolveRoot(entry.projectRoot), entry.slug)
-      if (task) return task
-    } else {
-      const r = await findTask({ read, dirs }, home, root, localId)
-      const task = r.ok ? await loadTask(read, r.root, r.entry.slug) : null
-      if (task) return task
-    }
+    const entry = idx.tasks.find(t => t.id === id || t.slug === id)
+    if (entry) return loadTask(read, resolveRoot(entry.projectRoot), entry.slug)
+    const r = await findTask({ read, dirs }, home, root, id)
+    return r.ok ? loadTask(read, r.root, r.entry.slug) : null
   }
 
-  // 2. global .current (cross-repo)
-  const globalId = await readGlobalCurrent(read, home)
-  if (globalId) {
-    const globalIdx = await loadIndex(read, home)
-    const entry = globalIdx.tasks.find(t => t.id === globalId || t.slug === globalId)
-    if (entry) {
-      const task = await loadTask(read, resolveRoot(entry.projectRoot), entry.slug)
-      if (task) return task
-    }
-  }
-
-  // 3. first active task in project index (legacy fallback)
-  return activeTask(read, root)
+  return resolveCurrent<Task>({
+    io: { read, write: async () => {} }, home, sessionId,
+    byId: async (id) => { const t = await byRef(id); return t && t.status !== "done" ? t : null },
+    legacy: async () => {
+      const localId = await readCurrent(read, root)
+      const local = localId ? await byRef(localId) : null
+      if (local) return local
+      const globalId = await readGlobalCurrent(read, home)
+      if (globalId) {
+        const globalIdx = await loadIndex(read, home)
+        const entry = globalIdx.tasks.find(t => t.id === globalId || t.slug === globalId)
+        if (entry) return loadTask(read, resolveRoot(entry.projectRoot), entry.slug)
+      }
+      return null
+    },
+    fallback: () => activeTask(read, root),
+  })
 }
+
+// Write this session's pointer when it has an id, else the shared .current files
+export const setActive = (
+  write: WriteFn, home: string, sessionId: string | null | undefined, taskId: string, legacy: () => Promise<void>,
+) => setCurrent({ io: { read: async () => "", write }, home, sessionId, taskId, legacy })
 
 // ── Step detail ──────────────────────────────────────────────────────────────
 

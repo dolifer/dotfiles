@@ -2,7 +2,7 @@ import type { Register, EngineInterface } from "claude-code"
 import { atom, read, update } from "claude-code"
 import {
   loadIndex, loadTask, saveTask, activeTask, findProjectRoot,
-  writeHandoff, resolveActiveTask, writeCurrent, writeGlobalCurrent,
+  writeHandoff, resolveActiveTask, writeCurrent, writeGlobalCurrent, setActive,
   loadStepDetail, loadStepDetails, appendStepNote, loadSpec, saveSpec, appendEvents,
 } from "../tm-plugin/adapter"
 import {
@@ -134,6 +134,10 @@ function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null,
 const folders = async ($: EngineInterface, path: string) =>
   (await $.fs.list(path)).filter(e => e.kind === "dir").map(e => e.name)
 
+// This session's id from the environment (the engine's own id is not documented); empty means shared files
+const sessionId = async ($: EngineInterface) =>
+  (await $.env.get("CLAUDE_CODE_SESSION_ID")) || (await $.env.get("CLAUDE_SESSION_ID")) || ""
+
 // ── Register ──────────────────────────────────────────────────────────────────
 
 // ── Shared helpers (call these instead of $.command.run from inside hooks) ────
@@ -197,7 +201,7 @@ export const register: Register = (on, options) => {
     const fileCfg = await loadConfig((p) => $.fs.read(p), home)
     update($, configAtom, () => ({ ...seed, ...fileCfg }))
 
-    const task = await resolveActiveTask((p) => $.fs.read(p), root, home, (p) => folders($, p))
+    const task = await resolveActiveTask((p) => $.fs.read(p), root, home, (p) => folders($, p), await sessionId($))
     if (task) {
       update($, projectRootAtom, () => task.projectRoot?.startsWith("~/") ? home + task.projectRoot.slice(1) : task.projectRoot || root)
       update($, activeTaskId,    () => task.id)
@@ -394,7 +398,8 @@ export const register: Register = (on, options) => {
     update($, totalStepsN,     () => 0)
     update($, stepTitle,       () => "")
     // .current makes it the active task for the tm CLI too (tm plan, tm run)
-    await writeCurrent((p, d) => $.fs.write(p, d), root, id)
+    await setActive((p, d) => $.fs.write(p, d), (await $.env.get("HOME")) ?? "", await sessionId($), id,
+      () => writeCurrent((p, d) => $.fs.write(p, d), root, id))
 
     return { text: `Created ${id}: ${title} (draft spec, stop line pr)\n\nNext: /tm-plan to propose the steps and open questions (add notes after it to steer the plan).` }
   })
@@ -542,9 +547,12 @@ export const register: Register = (on, options) => {
     const { entry, root: entryRoot } = found
 
     // write .current in the task's project root + global
-    await writeCurrent((p, d) => $.fs.write(p, d), entryRoot, entry.id)
-    if (here !== entryRoot) await writeCurrent((p, d) => $.fs.write(p, d), here, currentRef(here, home, entryRoot, entry.id))
-    await writeGlobalCurrent((p, d) => $.fs.write(p, d), home, entry.id)
+    const ref = here !== entryRoot ? currentRef(here, home, entryRoot, entry.id) : entry.id
+    await setActive((p, d) => $.fs.write(p, d), home, await sessionId($), ref, async () => {
+      await writeCurrent((p, d) => $.fs.write(p, d), entryRoot, entry.id)
+      if (here !== entryRoot) await writeCurrent((p, d) => $.fs.write(p, d), here, ref)
+      await writeGlobalCurrent((p, d) => $.fs.write(p, d), home, entry.id)
+    })
     // also update projectRootAtom so subsequent commands work
     update($, projectRootAtom, () => entryRoot)
 
