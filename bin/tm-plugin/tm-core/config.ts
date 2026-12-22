@@ -6,6 +6,14 @@ import { isAutonomy } from "./spec.ts"
 import { DEFAULT_PROVIDERS, DEFAULT_ROUTING, STEP_KINDS, formatRoute, parseProviders, parseRouteSetting, tableRoute } from "./routing.ts"
 import type { Route } from "./routing.ts"
 
+const STRING_OPTIONS: Partial<Record<keyof TmConfig, readonly string[]>> = {
+  adhdMode: ["on", "off"],
+  workRules: ["on", "off"],
+  stepModel: ["haiku", "sonnet", "opus"],
+  auditMode: ["silent", "badge", "full"],
+  reviewAgent: ["claude", "codex"],
+}
+
 export const CONFIG_DEFAULTS = {
   adhdMode:           "on"     as "on" | "off",
   workRules:          "on"     as "on" | "off",
@@ -26,6 +34,19 @@ export const CONFIG_DEFAULTS = {
   routing:            { ...DEFAULT_ROUTING } as Record<string, Route>,
 }
 export type TmConfig = typeof CONFIG_DEFAULTS
+
+// Build the plugin seed from the same key/default registry used by the CLI.
+export function configFromPluginOptions(options: Readonly<Record<string, unknown>>): TmConfig {
+  let cfg: TmConfig = { ...CONFIG_DEFAULTS }
+  for (const [key, fallback] of Object.entries(CONFIG_DEFAULTS)) {
+    const option = options[key]
+    if (option === undefined || option === null || typeof fallback === "object") continue
+    const result = setConfig(cfg, key, String(option))
+    if (!result.ok) throw new Error(`Invalid plugin option ${key}: ${result.error}`)
+    cfg = result.cfg
+  }
+  return cfg
+}
 
 export function formatConfig(cfg: TmConfig, edit: string): string {
   return [
@@ -72,9 +93,25 @@ export function setConfig(cfg: TmConfig, key: string, raw: string): { ok: true; 
   }
   const def = CONFIG_DEFAULTS[key as keyof TmConfig]
   let value: string | number | boolean = raw
-  if (typeof def === "number") value = Number(raw)
-  if (typeof def === "boolean") value = raw === "true" || raw === "1" || raw === "on"
-  if (Number.isNaN(value)) return { ok: false, error: `${key} must be a number` }
+  if (typeof def === "number") {
+    const number = Number(raw)
+    if (!raw.trim() || !Number.isFinite(number)) return { ok: false, error: `${key} must be a finite number` }
+    if (key === "maxParallel" && (!Number.isSafeInteger(number) || number < 1)) {
+      return { ok: false, error: "maxParallel must be a positive integer" }
+    }
+    if (["warnAt", "proposeAt", "blockAt"].includes(key) && (number < 0 || number > 100)) {
+      return { ok: false, error: `${key} must be between 0 and 100` }
+    }
+    value = number
+  }
+  if (typeof def === "boolean") {
+    const boolean = raw.trim().toLowerCase()
+    if (["true", "1", "on"].includes(boolean)) value = true
+    else if (["false", "0", "off"].includes(boolean)) value = false
+    else return { ok: false, error: `${key} must be true or false` }
+  }
+  const choices = STRING_OPTIONS[key as keyof TmConfig]
+  if (choices && !choices.includes(raw)) return { ok: false, error: `${key} must be one of: ${choices.join(", ")}` }
   if (key === "autonomy" && !isAutonomy(raw)) return { ok: false, error: `autonomy must be one of: ${AUTONOMY_LEVELS.join(", ")}` }
   return { ok: true, value, stored: value, cfg: { ...cfg, [key]: value } as TmConfig }
 }

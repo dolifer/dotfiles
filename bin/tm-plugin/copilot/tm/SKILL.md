@@ -1,0 +1,29 @@
+---
+name: tm
+description: Manage tasks in the tm CLI. Use for requests to create, plan, inspect, attach, update or hand off a tm task, including TM-123 references and /tm-* commands other than /tm-run.
+---
+
+Run `tm` in the task's checkout. Use `tm help <command>` for syntax. Translate
+Claude's `/tm-<command>` to `tm <command>` except for `/tm-run`, which requires
+the `tm-run` skill. The pane, context meter, audit and transcript analysis are
+Claude-specific.
+
+- Inspect with `tm status`, `tm list --json`, `tm show <id>` or `tm next <id> --json`.
+  To work on a named task, use `tm attach <id>` and verify `tm status`.
+- Create a draft with `tm new "Title" </dev/null`. For a known plan, pass JSON
+  with `title`, nonempty `steps` and optional `body` and `spec` to
+  `tm new --from-stdin` using a quoted heredoc.
+- For planning, use `tm plan <id>` as the brief. Show the proposed steps and
+  save the agreed plan using the JSON format it prints. Spec approval is a
+  separate user decision. Answer questions with `tm spec answer <n> "text"`
+  and reread `tm spec` after each answer because the questions renumber.
+- For guided work, respect `tm next --json`, the stop line and `tm step <n>`.
+  Never execute steps past a `plan` stop. Close guided steps on request only
+  when the active step matches. Bare `tm done <n>` can ignore the number.
+  For auto-step, follow `tm brief <n>` for one ready step and stop.
+  Evidence can trigger a commit of all owned changes.
+  Completing a linked task can close its GitHub issue. Check authorization first.
+  Preserve existing handoff notes before `tm handoff`, `tm switch` or guided
+  completion because each can replace the file with a stub.
+- For a request to run the task autonomously, load `tm-run` with the task ID.
+  A status or planning request never starts workers.

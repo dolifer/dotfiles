@@ -1,4 +1,4 @@
-# tm — Task Manager for Claude Code and Codex
+# tm — Task Manager for Claude Code, Codex and GitHub Copilot
 
 Step-by-step task tracking with handoffs, session health monitoring, and ADHD-optimized responses.
 
@@ -11,7 +11,15 @@ In a new Codex thread, select the skill from the `$` picker. Codex CLI 0.179.0 s
 - `$tm:tm status` shows the current task. Try `$tm:tm plan TM-007` to propose steps.
 - `$tm:tm-run TM-007` coordinates an approved auto-task. Codex uses `tm run TM-007 --json --max 1` because parallel completions can overwrite each other. Without a worker it can execute one brief inline. Independent review still requires a separate reviewer.
 
-Both hosts use the same CLI, configuration and `.claude/tasks` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane, context hooks and transcript reports stay in Claude Code.
+Claude Code and Codex use the same CLI, configuration and `.claude/tasks` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane, context hooks and transcript reports stay in Claude Code.
+
+## GitHub Copilot
+
+From the dotfiles checkout, run `bash scripts/tm-plugin.sh --copilot-only` with Deno installed. This builds `~/.local/bin/tm` and links the `tm` and `tm-run` skills under `~/.copilot/skills`. The normal installer links them when the `copilot` CLI is on `PATH`. Keep the checkout in place and `~/.local/bin` on `PATH`.
+
+Copilot loads the task-management skill for ordinary `tm` requests and `tm-run` for autonomous coordination. The coordinator uses `tm run <id> --json --max 1` and Copilot's native subagent delegation when available. The Claude pane, context hooks and transcript reports remain Claude-specific.
+
+The CLI does not currently use a Copilot session ID, so Copilot sessions share the legacy `.current` task pointer. Avoid attaching different tasks from concurrent Copilot sessions.
 
 ## Claude Code installation
 
@@ -173,7 +181,7 @@ On by default: every session also gets a few token-budget rules (`WORK_RULES` in
 
 ## Configuration
 
-Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.options`. `/tm-config <key> <value>` overrides those and persists across sessions:
+Set plugin options via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.options`. `providers` and `routing` are structured values; set them with `/tm-config` or `tm config`. `/tm-config <key> <value>` overrides plugin options and persists across sessions:
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -183,6 +191,7 @@ Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.opt
 | `proposeAt` | `85` | Context % to propose handoff |
 | `blockAt` | `95` | Context % to block prompts |
 | `autoAdvance` | `false` | Auto-mark step done |
+| `stopOnStepComplete` | `true` | Pause after each step completion for review |
 | `stepModel` | `sonnet` | Model for step planner |
 | `auditMode` | `badge` | Audit verbosity |
 | `ghIssues` | `false` | Link to GitHub Issues |

@@ -15,7 +15,7 @@ import { statusEvents } from "../tm-core/events"
 import { markStepDone, makeSlug } from "../tm-core/store"
 import { auditCalls, formatAudit } from "../tm-core/audit"
 import type { AuditCall } from "../tm-core/audit"
-import { CONFIG_DEFAULTS, formatConfig, setConfig } from "../tm-core/config"
+import { CONFIG_DEFAULTS, configFromPluginOptions, formatConfig, setConfig } from "../tm-core/config"
 import type { TmConfig } from "../tm-core/config"
 import { PLAN_SYSTEM, planRequest } from "../tm-core/plan"
 import { allocateId, findTask, registryPath, currentRef } from "../tm-core/registry"
@@ -170,25 +170,7 @@ async function saveConfig($: EngineInterface, home: string, cfg: TmConfig): Prom
 export const register: Register = (on, options) => {
 
   // plugin.json userConfig seeds defaults; ~/.claude/tasks/.tm-config.json (written by /tm-config) overrides them
-  const seed: TmConfig = {
-    adhdMode:           (options.adhdMode as TmConfig["adhdMode"]) ?? CONFIG_DEFAULTS.adhdMode,
-    workRules:          (options.workRules as TmConfig["workRules"]) ?? CONFIG_DEFAULTS.workRules,
-    warnAt:             Number(options.warnAt    ?? CONFIG_DEFAULTS.warnAt),
-    proposeAt:          Number(options.proposeAt ?? CONFIG_DEFAULTS.proposeAt),
-    blockAt:            Number(options.blockAt   ?? CONFIG_DEFAULTS.blockAt),
-    autoAdvance:        Boolean(options.autoAdvance        ?? CONFIG_DEFAULTS.autoAdvance),
-    stopOnStepComplete: Boolean(options.stopOnStepComplete ?? CONFIG_DEFAULTS.stopOnStepComplete),
-    stepModel:          (options.stepModel as TmConfig["stepModel"]) ?? CONFIG_DEFAULTS.stepModel,
-    auditMode:          (options.auditMode as TmConfig["auditMode"]) ?? CONFIG_DEFAULTS.auditMode,
-    ghIssues:           Boolean(options.ghIssues ?? CONFIG_DEFAULTS.ghIssues),
-    autonomy:           (options.autonomy as Autonomy) ?? CONFIG_DEFAULTS.autonomy,
-    maxParallel:        Number(options.maxParallel ?? CONFIG_DEFAULTS.maxParallel),
-    reviewAgent:        (options.reviewAgent as TmConfig["reviewAgent"]) ?? CONFIG_DEFAULTS.reviewAgent,
-    prNoToolNames:      Boolean(options.prNoToolNames ?? CONFIG_DEFAULTS.prNoToolNames),
-    commitSteps:        Boolean(options.commitSteps ?? CONFIG_DEFAULTS.commitSteps),
-    providers:          CONFIG_DEFAULTS.providers,
-    routing:            CONFIG_DEFAULTS.routing,
-  }
+  const seed = configFromPluginOptions(options)
 
   // ── session.start ─────────────────────────────────────────────────────────
 

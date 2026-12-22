@@ -23,6 +23,14 @@ Run `tm run <id> --json --max 1` on each pass, including retries. Workers curren
 2. Only start entries in `dispatch`. After confirming attachment, get `tm brief <n>`. Give the brief to a native Codex worker when delegation is available and authorized. Otherwise execute that one brief inline, using `TM_ROLE=worker` only on its worker commands. Claude agent names and model aliases do not select Codex agents. Respect explicit worker requirements and report unavailable ones.
 3. After the worker finishes, resume as coordinator and repeat with the same ID. If only `inFlight` remains, check the resuming instructions.
 
+## GitHub Copilot
+
+Run `tm run <id> --json --max 1` on each pass, including retries. Workers currently rewrite the same task file. Before dispatch, check `tm list --json` for `ghIssue` and inspect owned paths for unrelated edits. Evidence can commit those files, and completing a linked task can close its GitHub issue. Verify authorization for those effects.
+
+1. Read `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec autonomy auto-task` and renewed approval, then stop. For other stops use the sections below.
+2. Only start entries in `dispatch`. After confirming attachment, get `tm brief <n>` and give the complete brief to one fresh Copilot subagent using the host's native delegation feature. The brief contains the worker protocol; do not use Claude agent names or model aliases to select a Copilot worker. If delegation is unavailable, execute that one brief inline, using `TM_ROLE=worker` only on its worker commands. Respect explicit worker requirements and report unavailable ones.
+3. After the worker finishes, resume as coordinator and repeat with the same ID. If only `inFlight` remains, check the resuming instructions.
+
 ## Claude Code loop
 
 1. Run `tm run <id> --json`. Check `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec autonomy auto-task` and renewed approval, then stop. Handle any other stop below.

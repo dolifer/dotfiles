@@ -413,9 +413,9 @@ EOF
   track "🔑" "Git identity — created"
 }
 
-# --- tm CLI, Codex skills and Claude Code plugin ---
+# --- tm CLI, Codex/Copilot skills and Claude Code plugin ---
 install_tm_plugin() {
-  step "🤖 tm (CLI, Codex and Claude Code)"
+  step "🤖 tm (CLI, Codex, Copilot and Claude Code)"
 
   if bash "$DOTFILES/scripts/tm-plugin.sh" 2>&1 | indent; then
     ok "Ready ${DIM}(new sessions)${RESET}"

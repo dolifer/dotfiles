@@ -11,6 +11,13 @@
       "default": "on",
       "description": "Compact, action-first responses for all agents"
     },
+    "workRules": {
+      "title": "Work rules",
+      "type": "string",
+      "options": ["on", "off"],
+      "default": "on",
+      "description": "Token-budget rules for reviews, reads and command output"
+    },
     "warnAt": {
       "title": "Warn at %",
       "type": "number",
