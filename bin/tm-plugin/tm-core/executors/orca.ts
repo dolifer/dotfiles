@@ -153,19 +153,23 @@ const claudeModelCache = new WeakMap<OrcaExec, Promise<ReadonlyMap<string, strin
 export function claudeModelIds(exec: OrcaExec): Promise<ReadonlyMap<string, string> | undefined> {
   let p = claudeModelCache.get(exec)
   if (!p) {
-    p = orca<{ models?: { id: string; label?: string }[] }>(exec, ["agent", "models", "--agent", "claude"]).then(r => {
-      const best = new Map<string, { id: string; v: number[] }>()
-      for (const m of r.models ?? []) {
-        const hit = /^(opus|sonnet|haiku)\s+(\d+(?:\.\d+)*)/i.exec(m.label ?? "")
-        if (!hit) continue
-        const fam = hit[1].toLowerCase(), v = hit[2].split(".").map(Number)
-        if (!best.has(fam) || newer(v, best.get(fam)!.v)) best.set(fam, { id: m.id, v })
-      }
-      return best.size ? new Map([...best].map(([k, x]) => [k, x.id])) : undefined
-    }).catch(() => undefined)
+    p = orca<{ models?: { id: string; label?: string }[] }>(exec, ["agent", "models", "--agent", "claude"])
+      .then(r => newestClaudeIds(r.models ?? [])).catch(() => undefined)
     claudeModelCache.set(exec, p)
   }
   return p
+}
+
+// Family (opus|sonnet|haiku) -> newest model id, by the version in the label; undefined when none parse
+export function newestClaudeIds(models: readonly { id: string; label?: string }[]): ReadonlyMap<string, string> | undefined {
+  const best = new Map<string, { id: string; v: number[] }>()
+  for (const m of models) {
+    const hit = /^(opus|sonnet|haiku)\s+(\d+(?:\.\d+)*)/i.exec(m.label ?? "")
+    if (!hit) continue
+    const fam = hit[1].toLowerCase(), v = hit[2].split(".").map(Number)
+    if (!best.has(fam) || newer(v, best.get(fam)!.v)) best.set(fam, { id: m.id, v })
+  }
+  return best.size ? new Map([...best].map(([k, x]) => [k, x.id])) : undefined
 }
 
 // 5.10 is newer than 5.9: compare numbers part by part, a missing part counting as 0

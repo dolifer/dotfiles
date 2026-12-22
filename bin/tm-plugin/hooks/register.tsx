@@ -213,6 +213,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "tm-audit",   description: "Show session audit findings" })
     await $.command.register({ name: "tm-cost",    description: "Show token/cost breakdown" })
     await $.command.register({ name: "tm-config",  description: "Show or set tm config — /tm-config [key] [value]" })
+    await $.command.register({ name: "tm-doctor",  description: "Check tm, Orca and the providers steps route to (read-only)" })
     await $.command.register({ name: "tm-note",    description: "Append a note to the active step — /tm-note <text>" })
     await $.command.register({ name: "tm-spec",    description: "Spec: show, approve, goal <text>, answer <n> <text>, ask <text>, stop <line>, autonomy <level>" })
 
@@ -604,6 +605,17 @@ export const register: Register = (on, options) => {
     const usage = await $.session.usage()
     const ctx   = usage.context
     return { text: `Context: ${ctx.tokens?.toLocaleString() ?? "?"} / ${ctx.window.toLocaleString()} tokens (${Math.round(ctx.percent ?? 0)}%)` }
+  })
+
+  // ── /tm-doctor ────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-doctor" }, async ($, e) => {
+    const root = await read($, projectRootAtom)
+    const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
+    try {
+      const r = await $.process.run(["tm", "doctor", ...args], { cwd: root })
+      return { text: String((r as { stdout?: string }).stdout ?? "").trim() || "Run `tm doctor` in a terminal for the report" }
+    } catch { return { text: "tm is not on PATH: run `tm doctor` from a terminal" } }
   })
 
   // ── /tm-config ────────────────────────────────────────────────────────────

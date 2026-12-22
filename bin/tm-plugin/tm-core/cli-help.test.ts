@@ -52,3 +52,9 @@ Deno.test("[cli-help] tm sync is documented and mentions Orca", () => {
   assertStringIncludes(cliHelp(["help", "sync"]) ?? "", "Orca")
   assertStringIncludes(cliHelp(["config", "-h"]) ?? "", "routing")
 })
+
+Deno.test("[cli-help] tm doctor is documented with its flags", () => {
+  const h = cliHelp(["doctor", "--help"]) ?? ""
+  assertStringIncludes(h, "Usage: tm doctor [--json] [--provider <agent>]")
+  assertStringIncludes(h, "exit 1")
+})

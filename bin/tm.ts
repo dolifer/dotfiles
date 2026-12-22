@@ -53,10 +53,12 @@ import { stubHandoff } from "./tm-plugin/tm-core/handoff.ts"
 import { transcriptCalls, contextTokens } from "./tm-plugin/tm-core/session.ts"
 import { auditCalls, formatAudit } from "./tm-plugin/tm-core/audit.ts"
 import { allocateId, findTask, registryPath, currentRef } from "./tm-plugin/tm-core/registry.ts"
-import { resolveCurrent, setCurrent } from "./tm-plugin/tm-core/current.ts"
+import { readSessionPointer, resolveCurrent, setCurrent } from "./tm-plugin/tm-core/current.ts"
 import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import type { Io } from "./tm-plugin/tm-core/registry.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
+import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
+import plugin from "./tm-plugin/.claude-plugin/plugin.json" with { type: "json" }
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
@@ -2489,6 +2491,27 @@ async function cmdHandoff(): Promise<void> {
   console.log(`Handoff written to ${taskPaths(root, task.slug).handoffMd}`)
 }
 
+// Read-only health check of tm and its provider routing; exit 1 only on a FAIL
+async function cmdDoctor(args: string[]): Promise<void> {
+  const pi = args.indexOf("--provider")
+  const provider = pi === -1 ? undefined : args[pi + 1]
+  if (pi !== -1 && (!provider || provider.startsWith("--"))) { console.error("Usage: tm doctor [--json] [--provider <agent>]"); Deno.exit(1) }
+  const root = findProjectRoot()
+  const report = await runDoctor({
+    exec: makeOrcaExec(root, 5000), env: (k) => Deno.env.get(k), home: HOME, root, readFile,
+    version: `tm ${plugin.version} (deno ${Deno.version.deno}, ${Deno.build.target})`,
+    dirState: async (p) => { try { for await (const _ of Deno.readDir(p)) break; return "ok" } catch (e) { return e instanceof Deno.errors.NotFound ? "missing" : "unreadable" } },
+    current: async () => {
+      const hit = await resolveActiveTask(root)
+      if (!hit) return { mode: "none" }
+      const viaPointer = !!(await readSessionPointer(pointerIo, HOME, POINTER_ID))
+      return { mode: viaPointer ? "session" : "legacy", id: hit.task.id, dir: taskPaths(hit.root, hit.task.slug).dir }
+    },
+  }, { provider })
+  console.log(args.includes("--json") ? JSON.stringify(report, null, 2) : formatDoctor(report))
+  if (!report.ok) Deno.exit(1)
+}
+
 // Shows the defaults plus what tm config saved; plugin.json userConfig seeds are not visible here
 async function cmdConfig(args: string[]): Promise<void> {
   const saved = await readTmConfig()
@@ -3516,6 +3539,7 @@ switch (cmd) {
   case "plan":       await cmdPlan(rest); break
   case "handoff":    await cmdHandoff(); break
   case "config":     await cmdConfig(rest); break
+  case "doctor":     await cmdDoctor(rest); break
   case "audit":      await cmdAudit(rest); break
   case "cost":       await cmdCost(rest); break
   case "completion": cmdCompletion(rest[0]); break

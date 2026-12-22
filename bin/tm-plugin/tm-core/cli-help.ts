@@ -21,6 +21,7 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   spec:       ["[<task-id>] [show|approve|goal <text>|answer <n> <text>|ask <text>|stop <line>|autonomy <level>]", "read or change the spec"],
   handoff:    ["", "write the handoff doc for the current step"],
   config:     ["[<key> <value>]", "show or set settings (providers, routing <kind> <agent> <model> [effort])"],
+  doctor:     ["[--json] [--provider <agent>]", "read-only check that tm and its provider routing can run here (exit 1 on a FAIL)"],
   audit:      ["[--session <id>]", "wasteful tool calls in this session"],
   cost:       ["[--session <id>]", "context tokens used by this session"],
   switch:     ["<task-id>", "pause the active task and activate another"],
