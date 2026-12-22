@@ -1,8 +1,19 @@
-# tm — Task Manager for Claude Code
+# tm — Task Manager for Claude Code and Codex
 
 Step-by-step task tracking with handoffs, session health monitoring, and ADHD-optimized responses.
 
-## Install
+## Codex
+
+From the dotfiles checkout, run `bash scripts/tm-plugin.sh --codex-only` with Deno installed. This builds `~/.local/bin/tm` and links the two [Codex skills](https://developers.openai.com/codex/skills/) under `~/.agents/skills`. Keep the checkout in place and `~/.local/bin` on PATH. The normal installer includes these links when it finds `codex`. Existing unrelated skills are preserved.
+
+In a new Codex thread, select the skill from the `$` picker. Codex CLI 0.179.0 shows these links with the plugin prefix.
+
+- `$tm:tm status` shows the current task. Try `$tm:tm plan TM-007` to propose steps.
+- `$tm:tm-run TM-007` coordinates an approved auto-task. Codex uses `tm run TM-007 --json --max 1` because parallel completions can overwrite each other. Without a worker it can execute one brief inline. Independent review still requires a separate reviewer.
+
+Both hosts use the same CLI, configuration and `.claude/tasks` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane, context hooks and transcript reports stay in Claude Code.
+
+## Claude Code installation
 
 `dot install` and `dot update` install the plugin for every session and keep it current. By hand:
 
@@ -16,7 +27,7 @@ The same script builds the `tm` CLI into `~/.local/bin/tm` with Deno (in the Bre
 
 Task ids are unique across folders (`~/.claude/tasks/registry.json` keeps the last one), so `tm show TM-007` or `tm attach TM-007` works from any repo or worktree. Older duplicates resolve to the task here, else the only unfinished one; otherwise `tm` lists them and you name one as `<folder>:TM-001` (`home:TM-001` for the home folder).
 
-Which task is current: each session has its own pointer, `~/.claude/tasks/.sessions/<session id>` (id from `CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`), written by `new`, `attach`, `switch`, `worktree` and `/tm-new`. Two sessions in one repo no longer overwrite each other. Order: the session's pointer; only if it has none, the repo's `.current`, then `~/.claude/tasks/.current`; then the task marked active in the index. A pointer to a missing or done task goes straight to the index. Without a session id (a plain terminal) the shared `.current` files are written and read as before. The CLI deletes pointers older than 30 days when it writes one.
+Which task is current: each session has its own pointer, `~/.claude/tasks/.sessions/<session id>` (id from `CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`), written by `new`, `attach`, `switch`, `worktree` and `/tm-new`. Two sessions in one repo no longer overwrite each other. Order: the session's pointer; only if it has none, the repo's `.current`, then `~/.claude/tasks/.current`; then the task marked active in the index. A pointer to a missing or done task goes straight to the index. Without a Claude or Codex session id (a plain terminal) the shared `.current` files are written and read as before. The CLI deletes pointers older than 30 days when it writes one.
 
 ## Layout
 

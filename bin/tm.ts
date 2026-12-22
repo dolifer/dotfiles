@@ -65,7 +65,10 @@ import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
 
 const HOME       = Deno.env.get("HOME") ?? "/tmp"
 const CWD        = Deno.cwd()
-const SESSION_ID = Deno.env.get("CLAUDE_SESSION_ID") || Deno.env.get("CLAUDE_CODE_SESSION_ID") || ""  // set by Claude Code harness
+// Only Claude session ids name transcripts. Codex threads share the task store, not those logs.
+const SESSION_ID = Deno.env.get("CLAUDE_CODE_SESSION_ID") || Deno.env.get("CLAUDE_SESSION_ID") || ""
+const codexThread = Deno.env.get("CODEX_THREAD_ID") || Deno.env.get("CODEX_SESSION_ID")
+const POINTER_ID = SESSION_ID || (codexThread ? `codex-${codexThread}` : "")
 
 // The nearest folder with .claude/tasks or .git, else CWD
 function findProjectRoot(): string {
@@ -2545,7 +2548,7 @@ const pointerIo: PointerIo = {
 
 // This session's pointer when it has an id, else the shared .current files
 const setActive = (taskId: string, legacy: () => Promise<void>) =>
-  setCurrent({ io: pointerIo, home: HOME, sessionId: SESSION_ID, taskId, legacy })
+  setCurrent({ io: pointerIo, home: HOME, sessionId: POINTER_ID, taskId, legacy })
 
 // Resolve active task: session pointer → .current (only if the session has no pointer) → global .current → index active → null
 async function resolveActiveTask(root: string): Promise<{ task: Task; root: string } | null> {
@@ -2562,7 +2565,7 @@ async function resolveActiveTask(root: string): Promise<{ task: Task; root: stri
     return r.ok && task ? { task, root: r.root } : null
   }
   return resolveCurrent({
-    io: pointerIo, home: HOME, sessionId: SESSION_ID,
+    io: pointerIo, home: HOME, sessionId: POINTER_ID,
     byId: async (id) => { const f = await byRef(id); return f && f.task.status !== "done" ? f : null },
     legacy: async () => {
       const localId = await readCurrent(root)
