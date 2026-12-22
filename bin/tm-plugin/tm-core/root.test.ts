@@ -12,13 +12,11 @@ Deno.test("[root] the home folder is searched only when you are in it", () => {
   assertEquals(rootCandidates("/srv/app", "/u/me"), ["/srv/app", "/srv"])
 })
 
-Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", async () => {
-  const home = await Deno.realPath(await Deno.makeTempDir())
-  const repo = `${home}/code/app`
-  await Deno.mkdir(`${repo}/.git`, { recursive: true })
-  const tm = async (cwd: string, args: string[], input = "") => {
+function cliIn(home: string) {
+  return async (cwd: string, args: string[], input = "", session: Record<string, string> = {}) => {
     const child = new Deno.Command(Deno.execPath(), {
-      args: ["run", "--allow-all", cli, ...args], cwd, env: { HOME: home, CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", TM_ROLE: "" },
+      args: ["run", "--allow-all", cli, ...args], cwd,
+      env: { HOME: home, CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "", ...session },
       stdin: "piped", stdout: "piped", stderr: "piped",
     }).spawn()
     const w = child.stdin.getWriter()
@@ -29,6 +27,13 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
     assert(success, `tm ${args.join(" ")}: ${out}`)
     return out
   }
+}
+
+Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", async () => {
+  const home = await Deno.realPath(await Deno.makeTempDir())
+  const repo = `${home}/code/app`
+  await Deno.mkdir(`${repo}/.git`, { recursive: true })
+  const tm = cliIn(home)
   const create = (cwd: string, title: string) => tm(cwd, ["new", "--from-stdin"], JSON.stringify({ title, steps: ["one"] }))
   try {
     await create(home, "Home task")
@@ -57,6 +62,31 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
     assertStringIncludes(await tm(repo, ["handoff"]), "handoff.md")
     await tm(repo, ["config", "maxParallel", "5"])
     assertStringIncludes(await tm(repo, ["config"]), "maxParallel        5")
+  } finally {
+    await Deno.remove(home, { recursive: true })
+  }
+})
+
+Deno.test("[root] Codex threads, Claude sessions and the shell keep separate tasks", async () => {
+  const home = await Deno.realPath(await Deno.makeTempDir())
+  const repo = `${home}/app`
+  const tm = cliIn(home)
+  const codex = (thread: string, ...args: string[]) =>
+    tm(repo, args, "", { CODEX_THREAD_ID: thread, CODEX_SESSION_ID: "session" })
+  try {
+    await Deno.mkdir(repo)
+    await tm(repo, ["new", "Shell"])
+    await codex("a", "new", "First")
+    await codex("b", "new", "Second")
+    await codex("", "attach", "TM-001")
+    assertStringIncludes(await codex("a", "status"), "TM-002")
+    assertStringIncludes(await codex("b", "status"), "TM-003")
+    assertStringIncludes(await tm(repo, ["status"]), "TM-001")
+    await codex("", "attach", "TM-003")
+    assertStringIncludes(await codex("", "status"), "TM-003")
+    assertStringIncludes(await tm(repo, ["status"], "", { CLAUDE_CODE_SESSION_ID: "a" }), "TM-001")
+    assertStringIncludes(await tm(repo, ["status"]), "TM-001")
+    assertEquals(Array.from(Deno.readDirSync(`${repo}/.claude/tasks/TM-002-first`)).some(f => f.name === "sessions.json"), false)
   } finally {
     await Deno.remove(home, { recursive: true })
   }

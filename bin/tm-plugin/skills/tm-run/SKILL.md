@@ -1,35 +1,52 @@
 ---
 name: tm-run
-description: Coordinate the active tm task in auto-task mode - start ready steps as parallel worker subagents, handle their questions and failures, and stop at gates and the task's stop line. Use when the user says /tm-run, "run the task" or "work through the steps".
+description: Run a tm task in auto-task mode with the tm CLI. Use for /tm-run or a request to execute the steps of a tm task through its gates and stop line.
 ---
 
 # Coordinate a tm task
 
-You are the coordinator. tm decides what happens; you carry it out. Never decide readiness yourself.
+Use the CLI to decide readiness and the next action.
 
-If `TM_ROLE=worker` is set in your environment, stop: workers never coordinate.
+If `TM_ROLE=worker` is set in your environment, stop. Workers never coordinate.
 
-## Loop
+## Select the task
 
-1. Run `tm run --json`. It records the steps it starts before you start them, so running it again never starts a step twice.
+Use the requested ID or take `task` from `tm next --json`. Keep that ID throughout the run, including after the final step when the active task can change. Work in its checkout. Before dispatch, check `tm next <id> --json` for an approved spec and its stop line. Stop if the spec is missing, stale, unapproved, has open questions or sets the stop line to `plan`. For an unfinished task, `tm attach <id>` and verify `tm status`. Give each separate worker the same attachment instructions. Require it to verify the task and running step again before any `done`, `ask` or `fail` command.
+
+For Orca-managed tasks with authorized delegation, follow the Orca section before dispatch. Include `<id>` on every Orca run and `--max 1` in Codex. Otherwise use the loop for your host.
+
+## Codex
+
+Run `tm run <id> --json --max 1` on each pass, including retries. Workers currently rewrite the same task file. Before dispatch, check `tm list --json` for `ghIssue` and inspect owned paths for unrelated edits. Evidence can commit those files, and completing a linked task can close its GitHub issue. Verify authorization for those effects.
+
+1. Read `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec autonomy auto-task` and renewed approval, then stop. For other stops use the sections below.
+2. Only start entries in `dispatch`. After confirming attachment, get `tm brief <n>`. Give the brief to a native Codex worker when delegation is available and authorized. Otherwise execute that one brief inline, using `TM_ROLE=worker` only on its worker commands. Claude agent names and model aliases do not select Codex agents. Respect explicit worker requirements and report unavailable ones.
+3. After the worker finishes, resume as coordinator and repeat with the same ID. If only `inFlight` remains, check the resuming instructions.
+
+## Claude Code loop
+
+1. Run `tm run <id> --json`. Check `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec autonomy auto-task` and renewed approval, then stop. Handle any other stop below.
 2. If it exits 1 with stop kind `autonomy`, tell the user the task needs `tm spec autonomy auto-task` and stop.
 3. For each entry in `dispatch`: get the brief with `tm brief <n>` and start one subagent per step, in parallel (one message, several Agent calls), using the `step-worker` agent, or the entry's `agent` if it names one, and its `model` if set. The prompt is the brief, unchanged.
 4. Wait for the workers. Each ends with `done <n>`, `asked <n>: ...` or `failed <n>: ...`.
 5. Go back to 1.
 
-## When tm run says stop
+## Gates and blockers
 
-- `gate`: a step waits in review. Show the user its `step-N.evidence.md` summary and ask them to run `tm accept <n>` (or accept it if they tell you to). Stop.
-- `blocked` with `questions`: put each question to the user in one message. Record each answer with `tm ask <n> --answer "<text>"`, then continue the loop; the step restarts with the answer in its brief.
-- `blocked` with `failed`: read the reason in the step's notes. Fix the cause if it is small and inside the step's paths, then `tm run --retry <n>`; otherwise tell the user. A step gets one retry from you.
-- `blocked` otherwise (spec not approved, open questions): tell the user what tm says and stop.
-- `review`: every step is done and the stop line allows a push, so the change gets a read-only review first. Get the prompt with `tm reviewer brief`. If `reviewAgent` is `claude`, start one `step-reviewer` subagent with it; if `codex` and the `codex` CLI is installed, run Codex read-only with it. Pipe the reviewer's JSON to `tm reviewer verdict -`. Blocking findings reopen the steps that own the files: continue the loop. Findings tm prints as not owned by any step are yours to fix or to put to the user. Never push while tm run says `review`.
-- `pr`: everything is done and reviewed. Run `tm pr open` (it pushes the branch and opens the PR with a body built from the spec, the steps and their evidence, mirroring the repo's PR template; it refuses tool names in the branch, title or body). Tell the user the link.
-- `done`: `local`: commit if needed, never push. `pr`: the PR is open; tend it (below), never merge. Then tell the user the task is finished.
+- At `gate`, a step waits in review. Show the user its `step-N.evidence.md` summary and ask them to run `tm accept <n>` (or accept it if they tell you to). Stop.
+- For `blocked` with `questions`, present the questions together. Record each answer with `tm ask <n> --answer "<text>"` and continue the loop.
+- For `blocked` with `failed`, read the reason in the step's notes. Fix the cause if it is small and inside the step's paths, then include `--retry <n>` on the next run and process its dispatch immediately. Otherwise tell the user. A step gets one retry from you.
+- For any other `blocked` result, tell the user what tm says and stop.
+
+## Review and completion
+
+- `review` requires an independent read-only review of `tm reviewer brief <id>`. In Claude Code use the configured reviewer (`step-reviewer` or Codex). In Codex use a fresh read-only reviewer with just the brief. If unavailable, stop at review. Check that HEAD still matches the brief and the response is valid JSON with a `findings` array and proof for every finding. Only then pass it to `tm reviewer verdict <id> -`. Continue the loop for reopened steps. Report unowned blockers. Never push during review.
+- `pr` allows `tm pr open <id>` if the user authorized publication, the spec is still approved and the intended changes are committed and reviewed. Report the link.
+- `done` ends execution. Verify the actual commit state. Never push for `local`. Tend an open PR only within the user's authorization. Never merge.
 
 ## Tending the PR
 
-`tm pr status` shows CI, the review decision and every comment that still needs a disposition, plus the next action. For each comment pick one: `tm pr dispose <id> fix "<what changed>"` (make the change in the owning step's paths and commit), `decline "<reason>"`, or `issue "<follow-up title>"`. When none is left, `tm pr push` pushes all repairs at once and posts one reply per comment (creating follow-up issues). On red CI, fix the cause and `tm pr push`. Never merge, approve, or force-push.
+`tm pr status <id>` shows CI, the review decision and every comment that still needs a disposition, plus the next action. Record each decision with `tm pr dispose <task-id> <comment-id> fix "<what changed>"` (make the change in the owning step's paths and commit), `decline "<reason>"`, or `issue "<follow-up title>"`. When none is left, `tm pr push <id>` pushes all repairs at once and posts one reply per comment (creating follow-up issues). On red CI, fix the cause and `tm pr push <id>`. Never merge, approve, or force-push.
 
 ## With Orca
 
@@ -37,6 +54,6 @@ If the user wants Orca workers (or `tm run --via orca` was used before: an `orca
 
 ## Resuming
 
-If a step shows in `inFlight` but no worker of yours is working on it (you restarted, the session ended), run `tm run --redispatch <n>` and start a worker with a fresh `tm brief <n>`.
+Confirm the previous worker for an `inFlight` step is gone before redispatch. Then run `tm run <id> --redispatch <n>` (add `--max 1` in Codex) and start a worker with a fresh `tm brief <n>`.
 
 Keep your own context small: read `tm run --json` output and worker one-line replies, not the workers' transcripts.
