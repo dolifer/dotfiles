@@ -413,12 +413,12 @@ EOF
   track "🔑" "Git identity — created"
 }
 
-# --- tm plugin for Claude Code ---
+# --- tm CLI, Codex skills and Claude Code plugin ---
 install_tm_plugin() {
-  step "🤖 tm (CLI and Claude Code plugin)"
+  step "🤖 tm (CLI, Codex and Claude Code)"
 
   if bash "$DOTFILES/scripts/tm-plugin.sh" 2>&1 | indent; then
-    ok "Ready ${DIM}(new Claude Code sessions)${RESET}"
+    ok "Ready ${DIM}(new sessions)${RESET}"
     track "🤖" "tm — ready"
   else
     warn "Not fully installed ${DIM}(see: bash ~/.dotfiles/scripts/tm-plugin.sh)${RESET}"
