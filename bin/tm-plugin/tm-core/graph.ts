@@ -2,6 +2,8 @@
 // Pure: the CLI (`tm next`), the plugin and the coordinator all decide readiness here.
 
 import type { Autonomy, Gate, Spec, StepDetail, Task } from "./types.ts"
+import type { PickedRoute, StepKind } from "./routing.ts"
+import { formatRoute } from "./routing.ts"
 import { effectiveDeps, specState } from "./spec.ts"
 
 export type ReadyStep = {
@@ -13,6 +15,9 @@ export type ReadyStep = {
   readonly gate: Gate
   readonly model?: string
   readonly agent?: string
+  readonly kind: StepKind
+  readonly effort?: string
+  readonly route?: PickedRoute  // filled in by the caller that knows the providers
 }
 
 export type WaitingStep = { readonly n: number; readonly title: string; readonly reason: string }
@@ -94,6 +99,8 @@ export function nextSteps(
       n: s.n, title: s.title, deps, owns, checks: d?.checks ?? [], gate: d?.gate ?? "none",
       ...(d?.model ? { model: d.model } : {}),
       ...(d?.agent ? { agent: d.agent } : {}),
+      kind: d?.kind ?? "other",
+      ...(d?.effort ? { effort: d.effort } : {}),
     })
   }
 
@@ -114,7 +121,7 @@ export function formatNext(task: Task, next: NextResult, autonomy: Autonomy): st
   if (next.done) return [...lines, "✓ all steps done"].join("\n")
   if (next.blocker) lines.push(`⛔ ${next.blocker}`)
   for (const r of next.ready) {
-    lines.push(`▶ ${r.n}. ${r.title}${r.gate !== "none" ? ` [${r.gate} gate]` : ""}`)
+    lines.push(`▶ ${r.n}. ${r.title}${r.gate !== "none" ? ` [${r.gate} gate]` : ""}${r.route ? ` · ${r.kind}: ${formatRoute(r.route)}` : ""}`)
     for (const c of r.checks) lines.push(`    $ ${c}`)
   }
   for (const n of next.inProgress) lines.push(`◐ ${n}. ${title(n)?.title} (${title(n)?.status})`)

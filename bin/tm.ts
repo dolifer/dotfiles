@@ -30,6 +30,12 @@ import {
   resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers,
 } from "./tm-plugin/tm-core/executors/orca.ts"
 import type { OrcaExec, OrcaState } from "./tm-plugin/tm-core/executors/orca.ts"
+import { installedAgents, orcaFinishNote } from "./tm-plugin/tm-core/executors/orca.ts"
+import { orcaReachable, syncSteps } from "./tm-plugin/tm-core/executors/orca-sync.ts"
+import type { SyncResult, SyncStep } from "./tm-plugin/tm-core/executors/orca-sync.ts"
+import { DEFAULT_PROVIDERS, formatRoute, isStepKind, pickRoute, subagentRoute } from "./tm-plugin/tm-core/routing.ts"
+import { STEP_KINDS } from "./tm-plugin/tm-core/routing.ts"
+import type { RoutingConfig, StepKind } from "./tm-plugin/tm-core/routing.ts"
 import {
   decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL,
 } from "./tm-plugin/tm-core/coordinator.ts"
@@ -290,6 +296,8 @@ type NewStepInput = string | {
   gate?: Gate
   model?: string
   agent?: string
+  kind?: StepKind
+  effort?: string
 }
 
 type NewSpecInput = {
@@ -314,7 +322,7 @@ function stepTitle(s: NewStepInput): string {
   return typeof s === "string" ? s : s.title
 }
 
-type GraphFields = Pick<StepDetail, "deps" | "owns" | "checks" | "gate" | "model" | "agent">
+type GraphFields = Pick<StepDetail, "deps" | "owns" | "checks" | "gate" | "model" | "agent" | "kind" | "effort">
 
 function stepGraphFields(s: Partial<GraphFields>): GraphFields {
   const gate = s.gate === "none" || s.gate === "review" || s.gate === "human" ? s.gate : undefined
@@ -325,6 +333,17 @@ function stepGraphFields(s: Partial<GraphFields>): GraphFields {
     ...(gate ? { gate } : {}),
     ...(s.model ? { model: s.model } : {}),
     ...(s.agent ? { agent: s.agent } : {}),
+    ...(isStepKind(s.kind) ? { kind: s.kind } : {}),
+    ...(typeof s.effort === "string" && s.effort ? { effort: s.effort } : {}),
+  }
+}
+
+// A kind outside the list would silently route as "other"; refuse it where the JSON comes in
+function checkKinds(steps: readonly (NewStepInput | Partial<GraphFields>)[]): void {
+  for (const s of steps) {
+    if (typeof s === "string" || s.kind === undefined || isStepKind(s.kind)) continue
+    console.error(`Unknown step kind "${s.kind}". Kinds: ${STEP_KINDS.join(", ")}`)
+    Deno.exit(1)
   }
 }
 
@@ -429,6 +448,7 @@ async function cmdNew(args: string[]): Promise<void> {
       console.error("--from-stdin: JSON must have title and steps[]")
       Deno.exit(1)
     }
+    checkKinds(input.steps)
     await createTask(input)
     return
   }
@@ -505,7 +525,8 @@ async function cmdStatus(): Promise<void> {
   const root = findProjectRoot()
   const result = await resolveActiveTask(root)
   if (!result) { console.log("No active task"); return }
-  const { task } = result
+  await syncWithOrca(result.root, result.task, "cheap")
+  const task = (await loadTask(result.root, result.task.slug)) ?? result.task
   const step = task.steps.find(s => s.n === task.activeStep)
   console.log(`${task.id} › step ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}`)
   const spec = parseSpec(await readFile(taskPaths(result.root, task.slug).specMd) ?? "")
@@ -516,6 +537,90 @@ async function cmdStatus(): Promise<void> {
 
 async function readTmConfig(): Promise<Record<string, unknown>> {
   try { return JSON.parse(await Deno.readTextFile(`${HOME}/.claude/tasks/.tm-config.json`)) } catch { return {} }
+}
+
+function routingCfg(cfg: Record<string, unknown>): RoutingConfig {
+  const providers = Array.isArray(cfg.providers) ? cfg.providers.filter((x): x is string => typeof x === "string") : []
+  const routing = cfg.routing && typeof cfg.routing === "object" ? cfg.routing as RoutingConfig["routing"] : undefined
+  return { ...(providers.length ? { providers } : {}), ...(routing ? { routing } : {}) }
+}
+
+// The route a step would take if every enabled provider were available (what show, next and plan display)
+function plannedRoute(d: StepDetail | null | undefined, rcfg: RoutingConfig) {
+  return pickRoute(d?.kind, rcfg, rcfg.providers ?? DEFAULT_PROVIDERS, { agent: d?.agent, model: d?.model, effort: d?.effort })
+}
+
+// A fallback is written to the task's events once, so a coordinator looping on tm run does not repeat it
+async function recordFallback(root: string, task: Task, step: number, note: string): Promise<boolean> {
+  const seen = (await readEvents(root, task.slug)).some(e => e.type === "route.fallback" && e.step === step && e.note === note)
+  if (!seen) await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "route.fallback", step, note }])
+  return !seen
+}
+
+function makeOrcaExec(root: string, timeoutMs?: number): OrcaExec {
+  return async (a) => {
+    try {
+      const { code, stdout, stderr } = await new Deno.Command("orca", {
+        args: [...a], cwd: root, stdout: "piped", stderr: "piped", ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      }).output()
+      const dec = new TextDecoder()
+      return { code, stdout: dec.decode(stdout), stderr: dec.decode(stderr) }
+    } catch (e) {
+      return { code: 127, stdout: "", stderr: `orca not found: ${e} (brew install --cask stablyai/orca/orca)` }
+    }
+  }
+}
+
+// auto: at plan save, only when an Orca caller already exists; cheap: tm status/next, only for a task already linked;
+// full: tm sync and tm run --via orca. Null means Orca is absent or has nothing to do; auto and cheap never fail tm.
+async function syncWithOrca(root: string, task: Task, mode: "auto" | "cheap" | "full", exec0?: OrcaExec): Promise<SyncResult | null> {
+  const dir = taskPaths(root, task.slug).dir
+  const state0 = parseOrcaState(await readFile(`${dir}/orca.json`))
+  if (mode === "cheap" && !state0.runId) return null
+  if (!task.steps.length) return null
+  const exec = exec0 ?? makeOrcaExec(root, mode === "full" ? undefined : 2000)
+  if (!(await orcaReachable(exec))) return null
+  try {
+    const details = await loadDetails(root, task)
+    const rcfg = routingCfg(await readTmConfig())
+    const installed = await installedAgents(exec)
+    const latest = dispatches(await readEvents(root, task.slug))
+    const steps: SyncStep[] = task.steps.map(s => {
+      const d = details.get(s.n) ?? null
+      const r = pickRoute(d?.kind, rcfg, installed, { agent: d?.agent, model: d?.model, effort: d?.effort })
+      return {
+        n: s.n, title: s.title, status: s.status, deps: [...effectiveDeps(s.n, d)],
+        route: { kind: r.kind, agent: r.agent, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}) },
+        attemptStarted: !!latest.get(s.n) && state0.steps[String(s.n)]?.tmDispatch === latest.get(s.n)!.id,
+      }
+    })
+    const res = await syncSteps(exec, state0, {
+      taskId: task.id, title: task.title, root, steps,
+      briefPath: async (n) => { const p = `${dir}/orca-step-${n}.md`; await writeFile(p, (await briefFor(task, root, n)) + "\n" + orcaFinishNote(n)); return p },
+      callerEnv: Deno.env.get("ORCA_TERMINAL_HANDLE"), sessionId: Deno.env.get("ORCA_AGENT_SESSION_ID"), allowTerminal: mode === "full", registerRepo: mode === "full",
+      onState: (st) => writeFile(`${dir}/orca.json`, serialiseOrcaState(st)),
+    })
+    // what Orca says about a step tm shows running; a step tm closed is never reopened
+    for (const m of res.mirrored) {
+      const now = (await loadTask(root, task.slug)) ?? task
+      if (now.steps.find(x => x.n === m.n)?.status !== "running") continue
+      const ts = new Date().toISOString()
+      if (m.to === "failed") await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.fail", step: m.n, note: m.note }])
+      await changeStatus(root, now, m.n, m.to, ts, m.note)
+    }
+    if (res.fenced) {
+      const seen = (await readEvents(root, task.slug)).some(e => e.type === "orca.sync" && e.note === res.skipped)
+      if (!seen) await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "orca.sync", note: res.skipped }])
+    }
+    const created = res.created.length
+    if (res.runCreated || created || res.adopted.length) {
+      await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "orca.sync", note: `run ${res.state.runId}: ${created} task(s) created, ${res.adopted.length} adopted` }])
+    }
+    return res
+  } catch (e) {
+    if (mode === "full") throw e
+    return null
+  }
 }
 
 async function appendEvents(root: string, slug: string, events: readonly TmEvent[]): Promise<void> {
@@ -778,13 +883,33 @@ async function cmdRun(args: string[]): Promise<void> {
   if (via) { console.error(`Unknown executor: ${via} (use --via orca, or leave it out for subagents)`); Deno.exit(1) }
 
   const pass = await runPass(task, root, cfg, maxParallel)
-  const plan = pass.plan
+  const routed = await routeSubagents(pass.plan, root, pass.task, cfg)
+  const plan = routed.plan
 
   const reviewAgent = cfg.reviewAgent === "codex" ? "codex" : "claude"
-  if (json) { console.log(JSON.stringify({ ...plan, reviewAgent }, null, 2)); return }
+  if (json) { console.log(JSON.stringify({ ...plan, reviewAgent, ...(routed.notes.length ? { notes: routed.notes } : {}) }, null, 2)); return }
   console.log(formatRun(plan))
+  for (const n of routed.notes) console.log(`  note: ${n}`)
   if (plan.stop?.kind === "review") console.log(`  reviewer: ${reviewAgent} (tm reviewer brief, then tm reviewer verdict)`)
   if (plan.stop?.kind === "autonomy") Deno.exit(1)
+}
+
+// Without Orca every worker is a claude subagent: a step routed elsewhere runs as claude, said once per step
+async function routeSubagents(plan: RunPlan, root: string, task: Task, cfg: Record<string, unknown>): Promise<{ plan: RunPlan; notes: string[] }> {
+  const rcfg = routingCfg(cfg)
+  const providers = rcfg.providers ?? DEFAULT_PROVIDERS
+  const notes: string[] = []
+  const dispatch = []
+  for (const d of plan.dispatch) {
+    // a step's agent that is not a provider id names a subagent type; the coordinator reads it as before
+    const route = subagentRoute(d.kind, rcfg, { agent: d.agent && providers.includes(d.agent) ? d.agent : undefined, model: d.model, effort: d.effort })
+    if (route.fallbackFrom) {
+      const note = `step ${d.n}: routed to ${route.fallbackFrom}, running as claude ${route.model} (no Orca worker; tm run --via orca uses ${route.fallbackFrom})`
+      if (await recordFallback(root, task, d.n, note)) notes.push(note)
+    }
+    dispatch.push({ ...d, model: route.model, route })
+  }
+  return { plan: { ...plan, dispatch }, notes }
 }
 
 // One coordinator decision, with its dispatches recorded before anyone starts:
@@ -816,15 +941,8 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
   const ti = args.indexOf("--timeout")
   const timeoutMs = (ti === -1 ? 60 : Math.max(1, parseInt(args[ti + 1]) || 60)) * 60_000
   const started = Date.now()
-  const exec: OrcaExec = async (a) => {
-    try {
-      const { code, stdout, stderr } = await new Deno.Command("orca", { args: [...a], cwd: root, stdout: "piped", stderr: "piped" }).output()
-      const dec = new TextDecoder()
-      return { code, stdout: dec.decode(stdout), stderr: dec.decode(stderr) }
-    } catch (e) {
-      return { code: 127, stdout: "", stderr: `orca not found: ${e} (brew install --cask stablyai/orca/orca)` }
-    }
-  }
+  const exec = makeOrcaExec(root)
+  const rcfg = routingCfg(cfg)
   const dir = taskPaths(root, task.slug).dir
   let state: OrcaState = parseOrcaState(await readFile(`${dir}/orca.json`)) ?? EMPTY_ORCA_STATE
   const save = () => writeFile(`${dir}/orca.json`, serialiseOrcaState(state))
@@ -833,10 +951,15 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
 
   try {
     state = await ensureRepo(exec, state, root)
-    state = await ensureTerminal(exec, state, root, Deno.env.get("ORCA_TERMINAL_HANDLE"))
+    state = await ensureTerminal(exec, state, root, Deno.env.get("ORCA_TERMINAL_HANDLE"), Deno.env.get("ORCA_AGENT_SESSION_ID"), (s) => writeFile(`${dir}/orca.json`, serialiseOrcaState(s)))
     state = await ensureRun(exec, state, `${task.id}: ${task.title}`)
     await save()
-    console.log(`Orca run ${state.runId} · caller ${state.terminal}`)
+    console.log(`Orca run ${state.runId} · caller ${state.session ? "this agent session" : state.terminal}`)
+    // Orca tasks for every step, and what Orca already knows about them, before anything starts
+    const synced = await syncWithOrca(root, task, "full", exec)
+    state = { ...parseOrcaState(await readFile(`${dir}/orca.json`)), ...(state.session ? { session: true } : {}) }
+    if (synced?.created.length) console.log(`Orca: ${synced.created.length} step task(s) created`)
+    task = await reload()
 
     for (;;) {
       // answers given in Orca (on the Mac or the phone) go back into tm
@@ -862,11 +985,17 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
       const orphans = plan.inFlight
         .filter(f => f.id && state.steps[String(f.n)]?.tmDispatch !== f.id)
         .map(f => ({ n: f.n, title: f.title, id: f.id!, attempt: latest.get(f.n)?.attempt ?? 1 }))
+      const details = await loadDetails(root, task)
+      const installed = await installedAgents(exec)
       for (const d of [...plan.dispatch, ...orphans]) {
+        const detail = details.get(d.n) ?? null
+        const route = pickRoute(detail?.kind, rcfg, installed, { agent: detail?.agent, model: detail?.model, effort: detail?.effort })
         try {
           state = await dispatchStep(exec, state, {
-            step: d.n, title: d.title, brief: await briefFor(task, root, d.n), tmDispatch: d.id,
-            ...("agent" in d && d.agent ? { agent: d.agent } : {}), ...("model" in d && d.model ? { model: d.model } : {}),
+            step: d.n, title: d.title, brief: await briefFor(task, root, d.n), tmDispatch: d.id, taskId: task.id, kind: route.kind,
+            agent: route.agent, ...(route.model ? { model: route.model } : {}), ...(route.effort ? { effort: route.effort } : {}),
+            ...(route.fallbackFrom ? { fallbackFrom: route.fallbackFrom } : {}),
+            onFallback: async (note) => { await recordFallback(root, task, d.n, note); console.log(`  note: ${note}`) },
           }, async (text) => { const p = `${dir}/orca-step-${d.n}.md`; await writeFile(p, text); return p })
         } catch (e) {
           // no worker behind it: put the step back so the next pass can start it
@@ -874,7 +1003,8 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
           throw e
         }
         await save()
-        console.log(`▶ step ${d.n} → Orca worker ${state.steps[String(d.n)].dispatchId} [${d.id}]`)
+        const on = state.steps[String(d.n)].route
+        console.log(`▶ step ${d.n} → Orca worker ${state.steps[String(d.n)].dispatchId} [${d.id}${on ? `, ${formatRoute(on)}` : ""}]`)
       }
       let gatesWaiting = 0
       for (const q of plan.questions) {
@@ -922,6 +1052,27 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
     }
   } catch (e) {
     await save()
+    if (!(e instanceof OrcaError)) throw e
+    console.error(e.message)
+    if (looksUnreachable(e.message)) console.error("Is Orca running? Try: orca open && orca status")
+    Deno.exit(1)
+  }
+}
+
+// tm sync [<task-id>] — create the Orca Run and one Orca Task per step, mirror Orca's status back. Needs Orca; tm works without it.
+async function cmdSync(args: string[]): Promise<void> {
+  if (IS_WORKER) { console.error("tm sync is for the coordinator; a worker (TM_ROLE=worker) cannot sync"); Deno.exit(1) }
+  const { task, root } = await activeOrExit(args.find(a => !a.startsWith("--")))
+  try {
+    const r = await syncWithOrca(root, task, "full")
+    if (!r) { console.log("Orca is not running or not installed: nothing to sync (tm works without it)."); return }
+    if (r.skipped) { console.log(`Nothing synced: ${r.skipped}`); return }
+    console.log(`Orca run ${r.state.runId}${r.runCreated ? " (created)" : ""} · caller ${r.state.session ? "this agent session" : r.state.terminal}`)
+    console.log(`  tasks: ${r.created.length} created, ${r.adopted.length} adopted, ${task.steps.length - r.created.length - r.adopted.length} already linked`)
+    for (const m of r.mirrored) console.log(`  step ${m.n} -> ${m.to}: ${m.note}`)
+    if (r.pushed.length) console.log(`  Orca task closed for step ${r.pushed.join(", ")}`)
+    for (const w of r.warnings) console.log(`  warning: ${w}`)
+  } catch (e) {
     if (!(e instanceof OrcaError)) throw e
     console.error(e.message)
     if (looksUnreachable(e.message)) console.error("Is Orca running? Try: orca open && orca status")
@@ -1275,7 +1426,12 @@ async function cmdNext(args: string[]): Promise<void> {
 
   const spec = await loadSpecFor(root, task)
   const autonomy = effectiveAutonomy(spec, (await readTmConfig()).autonomy as string | undefined)
-  const next = nextSteps(task, await loadDetails(root, task), spec)
+  await syncWithOrca(root, task, "cheap")
+  task = (await loadTask(root, task.slug)) ?? task
+  const details = await loadDetails(root, task)
+  const rcfg = routingCfg(await readTmConfig())
+  const found = nextSteps(task, details, spec)
+  const next = { ...found, ready: found.ready.map(r => ({ ...r, route: plannedRoute(details.get(r.n), rcfg) })) }
   if (json) { console.log(JSON.stringify({ ...next, autonomy }, null, 2)); return }
 
   console.log(formatNext(task, next, autonomy))
@@ -1320,6 +1476,10 @@ async function cmdShow(id: string): Promise<void> {
     const detail = detailRaw ? parseStepDetail(detailRaw, task.id) : null
     console.log(`  ${mark} ${s.n}. ${s.title}`)
     if (detail) {
+      if (detail.kind || detail.agent || detail.model) {
+        const p = plannedRoute(detail, routingCfg(await readTmConfig()))
+        console.log(`       [${p.kind}: ${formatRoute(p)}]`)
+      }
       if (detail.body) {
         for (const line of detail.body.split("\n")) console.log(`       ${line}`)
       }
@@ -2079,9 +2239,10 @@ async function cmdStep(args: string[]): Promise<void> {
     const raw = new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
     let patch: Partial<Omit<StepDetail, "step" | "task" | "title">>
     try { patch = JSON.parse(raw) } catch {
-      console.error("--from-stdin: expected JSON { body?, acceptance?, refs?, deps?, owns?, checks?, gate?, model?, agent? }")
+      console.error("--from-stdin: expected JSON { body?, acceptance?, refs?, deps?, owns?, checks?, gate?, kind?, model?, agent?, effort? }")
       Deno.exit(1)
     }
+    checkKinds([patch])
     const existing = await readFile(detailPath)
     const base = existing ? parseStepDetail(existing, task.id) : null
     const detail: StepDetail = {
@@ -2121,18 +2282,21 @@ async function cmdStep(args: string[]): Promise<void> {
     console.log("Checks:")
     for (const c of detail.checks) console.log(`  $ ${c}`)
   }
-  if (detail?.model || detail?.agent) console.log(`Runs on: ${[detail.agent, detail.model].filter(Boolean).join(" / ")}`)
+  const rcfg = routingCfg(await readTmConfig())
+  const planned = plannedRoute(detail, rcfg)
+  console.log(`Kind: ${planned.kind}${detail?.kind ? "" : " (default)"}`)
+  console.log(`Runs on: ${formatRoute(planned)}${planned.fallbackFrom ? ` (${planned.fallbackFrom} is not enabled)` : ""}${detail?.agent || detail?.model || detail?.effort ? " (set on the step)" : ""}`)
   if (!detail) console.log("\n(no detail — write with: tm step [id] N --from-stdin)")
 }
 
 // ── tm plan ───────────────────────────────────────────────────────────────────
 // tm plan [<task-id>] --from-stdin   write an approved /tm-plan: JSON
-//   { "steps": [ "title" | { title, body?, acceptance?, deps?, owns?, checks?, gate?, model?, agent? } ],
+//   { "steps": [ "title" | { title, body?, acceptance?, deps?, owns?, checks?, gate?, kind?, model?, agent?, effort? } ],
 //     "goal"?: "...", "openQuestions"?: ["..."] }
 // Replaces the step list while no step has gone past active; the goal is set only if the spec has none.
 
 async function cmdPlan(args: string[]): Promise<void> {
-  const usage = "Usage: tm plan [<task-id>] --from-stdin   (JSON: {steps, goal?, openQuestions?})"
+  const usage = "Usage: tm plan [<task-id>] --from-stdin   (JSON: {steps: [{title, kind?, agent?, model?, effort?, ...}], goal?, openQuestions?})"
   const save = args.includes("--from-stdin")
   const idArg = args.find(a => /^[A-Z]+-\d+/.test(a))
   let root = findProjectRoot()
@@ -2149,14 +2313,15 @@ async function cmdPlan(args: string[]): Promise<void> {
   if (!task) { console.error("No active task. Start one with /tm-new <title> or tm new."); Deno.exit(1) }
 
   if (!save) {
-    console.log(`${PLAN_SYSTEM}\n\n${planRequest(task.id, task.title, task.steps, args.filter(a => a !== idArg).join(" "))}`)
-    console.log(`\n---\nShow the user this plan. Once they approve, save it: tm plan ${task.id} --from-stdin  (JSON {"steps": [{title, body, deps, owns, checks, gate}], "goal": "...", "openQuestions": ["..."]})`)
+    console.log(`${PLAN_SYSTEM}\n\n${planRequest(task.id, task.title, task.steps, args.filter(a => a !== idArg).join(" "), routingCfg(await readTmConfig()))}`)
+    console.log(`\n---\nShow the user this plan, with each step's kind and route. Once they approve, save it: tm plan ${task.id} --from-stdin  (JSON {"steps": [{title, body, deps, owns, checks, gate, kind, agent, model, effort}], "goal": "...", "openQuestions": ["..."]})`)
     return
   }
 
   const raw = new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
   let input: { steps?: NewStepInput[]; goal?: string; openQuestions?: string[] }
   try { input = JSON.parse(raw) } catch { console.error(`--from-stdin: expected JSON. ${usage}`); Deno.exit(1) }
+  checkKinds(input.steps ?? [])
   const r = replanSteps(task, (input.steps ?? []).map(stepTitle))
   if (!r.ok) { console.error(`Not planned: ${r.error}`); Deno.exit(1) }
 
@@ -2171,7 +2336,15 @@ async function cmdPlan(args: string[]): Promise<void> {
   await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "task.planned", note: `${r.task.steps.length} steps` }])
 
   console.log(`✓ ${task.id}: ${r.task.steps.length} steps planned`)
-  for (const s of r.task.steps) console.log(`  ${s.status === "active" ? "▶" : "○"} ${s.n}. ${s.title}`)
+  const rcfg = routingCfg(await readTmConfig())
+  const planned = await loadDetails(root, r.task)
+  for (const s of r.task.steps) {
+    const d = planned.get(s.n) ?? null
+    const route = d?.kind || d?.agent || d?.model ? `  · ${plannedRoute(d, rcfg).kind}: ${formatRoute(plannedRoute(d, rcfg))}` : ""
+    console.log(`  ${s.status === "active" ? "▶" : "○"} ${s.n}. ${s.title}${route}`)
+  }
+  const orca = await syncWithOrca(root, r.task, "auto")
+  if (orca?.created.length) console.log(`  Orca: run ${orca.state.runId}, ${orca.created.length} task(s) created`)
   console.log(`  ${formatSpecStatus(spec)}`)
   console.log(`\nNext: /tm-spec to review the spec${spec.openQuestions.length ? ", answer each question with /tm-spec answer <n> <text>" : ""}${spec.goal.trim() ? "" : ", set the goal with /tm-spec goal <text>"}, then /tm-spec approve`)
 }
@@ -2311,7 +2484,7 @@ async function cmdConfig(args: string[]): Promise<void> {
   if (IS_WORKER) { console.error("A worker cannot change tm config"); Deno.exit(1) }
   const set = setConfig(cfg, key, raw)
   if (!set.ok) { console.error(set.error); Deno.exit(1) }
-  await writeFile(`${HOME}/.claude/tasks/.tm-config.json`, JSON.stringify({ ...saved, [key]: set.value }, null, 2))
+  await writeFile(`${HOME}/.claude/tasks/.tm-config.json`, JSON.stringify({ ...saved, [key]: set.stored }, null, 2))
   console.log(`✓ ${key} = ${set.value}  (new Claude Code sessions pick it up)`)
 }
 
@@ -2547,7 +2720,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status next run brief ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help)
+  cmds=(list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -2568,7 +2741,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next run brief ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help"
+  local cmds="list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help"
   case "\$prev" in
     show|switch|attach|worktree)
       local ids
@@ -3311,6 +3484,7 @@ switch (cmd) {
   case "next":       await cmdNext(rest); break
   case "run":        await cmdRun(rest); break
   case "brief":      await cmdBrief(rest); break
+  case "sync":       await cmdSync(rest); break
   case "ask":        await cmdAsk(rest); break
   case "fail":       await cmdFail(rest); break
   case "reviewer":   await cmdReviewer(rest); break

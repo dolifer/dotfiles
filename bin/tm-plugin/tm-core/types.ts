@@ -1,5 +1,7 @@
 // tm-core/types.ts — shared types for CLI (Deno) and plugin adapter (Node)
 
+import type { StepKind } from "./routing.ts"
+
 // running/review/blocked/failed are set by the coordinator; guided tasks only use the first four
 export type StepStatus = "pending" | "active" | "done" | "skipped" | "running" | "review" | "blocked" | "failed"
 
@@ -38,6 +40,8 @@ export type StepDetail = {
   readonly gate?: Gate
   readonly model?: string
   readonly agent?: string
+  readonly kind?: StepKind      // routes the step to a provider; absent = other
+  readonly effort?: string
 }
 
 // ── Spec ─────────────────────────────────────────────────────────────────────
@@ -96,6 +100,7 @@ export type TmEvent = {
     | "task.created" | "task.planned" | "step.status" | "spec.approved" | "spec.answered" | "spec.changed" | "evidence"
     | "run.dispatch" | "step.ask" | "step.answer" | "step.fail" | "review.verdict"
     | "pr.opened" | "pr.disposition" | "pr.replied" | "step.commit"
+    | "route.fallback" | "orca.sync"
   readonly step?: number
   readonly id?: string          // run.dispatch: worker dispatch id; review.verdict: the head it reviewed; step.commit: the commit
   readonly attempt?: number     // run.dispatch: 1 for the first worker on a step

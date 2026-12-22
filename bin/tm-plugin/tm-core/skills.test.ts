@@ -42,6 +42,7 @@ function tmEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
     ...Deno.env.toObject(), HOME: TEST_HOME, DENO_DIR,
     CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "",
+    ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "",
     ...extra,
   }
 }

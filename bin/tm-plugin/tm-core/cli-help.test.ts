@@ -46,3 +46,9 @@ Deno.test("[cli-help] every slash command and plugin skill has a CLI form", () =
   assert(slash.length > 10, "found the registered commands")
   assertEquals([...slash, ...skills].filter(n => !(n in COMMANDS)), [])
 })
+
+Deno.test("[cli-help] tm sync is documented and mentions Orca", () => {
+  assertStringIncludes(cliHelp(["sync", "--help"]) ?? "", "Usage: tm sync")
+  assertStringIncludes(cliHelp(["help", "sync"]) ?? "", "Orca")
+  assertStringIncludes(cliHelp(["config", "-h"]) ?? "", "routing")
+})

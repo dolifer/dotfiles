@@ -70,7 +70,7 @@ Every task has a `spec.md` next to `task.md`: Goal, Non-goals, Constraints, Deci
 - `tm spec approve` is refused while questions are open. Any later change (an answer, a new question, a stop line, a hand edit) puts the spec back to draft.
 - `tm spec ask <text>`, `tm spec goal <text>` and `tm spec stop <line>` add a question, set the goal and set the stop line. In a session: `/tm-spec` with the same subcommands, plus `autonomy <level>`.
 
-Steps can carry `deps` (default: the previous step), `owns` (paths it may edit), `checks` (commands that must pass), `gate` (`none`, `review`, `human`), `model` and `agent`. Set them in `tm new --from-stdin` JSON or `tm step <n> --from-stdin`; `tm step <n>` shows them. `/tm-plan` proposes them along with open questions.
+Steps can carry `deps` (default: the previous step), `owns` (paths it may edit), `checks` (commands that must pass), `gate` (`none`, `review`, `human`), `kind`, `model`, `agent` and `effort`. Set them in `tm new --from-stdin` JSON, `tm plan --from-stdin` JSON or `tm step <n> --from-stdin`; `tm step <n>` and `tm show` show them (and the provider the step runs on). `/tm-plan` proposes them, with a kind and route per step, along with open questions. An unknown `kind` is refused; a step without one is `other`.
 
 ## Autonomy and evidence
 
@@ -106,12 +106,33 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 
 `tm run --via orca` is the same coordinator with [Orca](https://orca.dev) workers instead of subagents (Orca 1.4 or later, in the Brewfile; the app must be running: `orca open`). No Orca account is needed on the Mac.
 
-- One Orca Run per task, one Orca Task and worker per step attempt. Workers start in the current checkout (`--worktree current`): steps own disjoint paths, and tm's task folder lives there. The brief is the worker's spec, plus how to report back through Orca.
+- One Orca Run per task, one Orca Task per step; each attempt is a new worker on that step's task (`--retry-of` the earlier dispatch). Workers start in the current checkout (`--worktree current`): steps own disjoint paths, and tm's task folder lives there. The task's spec points at `orca-step-<n>.md` in the task folder, which tm rewrites at every dispatch: the brief plus how to report back through Orca.
+- The worker runs on the step's route (see Providers and Orca): `--agent`, `--model` and `--effort` come from it.
 - A worker's `tm ask` becomes an Orca decision gate, so the question reaches the Orca phone app. Resolve it there (or `tm ask <n> --answer`), and the step starts again with the answer. Orca opens the gate only once the asking worker has settled, so it can show up a few seconds after the question. From a shell, `orca orchestration gate-resolve` needs `--from` set to the caller terminal in `orca.json`.
 - A step whose worker could not be started goes back to pending; a step tm shows running with no Orca worker for its current attempt is started on the next pass.
 - The loop waits on Orca's `worker_done` messages, records a worker that failed without telling tm, and ends at a gate, the stop line or `--timeout <minutes>` (default 60). `--once` does a single pass.
-- Orca ids (caller terminal, run, tasks, dispatches, gates) are kept in `orca.json` next to `task.md`, so running it again reconnects and starts nothing twice. Every Orca call lives in `tm-core/executors/orca.ts`.
+- Orca ids (caller terminal, run, tasks, dispatches, gates, and per step the title and route the task was made for) are kept in `orca.json` next to `task.md`, so running it again reconnects and starts nothing twice. Older `orca.json` files still read. Every Orca call lives in `tm-core/executors/orca.ts`.
 - Outside an Orca terminal, tm creates a caller terminal for the project (`orca terminal create`); inside one it uses `ORCA_TERMINAL_HANDLE`.
+
+## Providers and Orca
+
+tm picks the agent and model per step, so each subscription (Claude, Codex, Copilot, whatever Orca lists) does the work it suits. Every step has a `kind`; the routing table maps a kind to `agent model [effort]`.
+
+| Kind | Default route |
+|------|---------------|
+| `plan`, `review`, `security` | `claude opus` |
+| `infra` | `claude sonnet` (infra and production changes stay on Claude) |
+| `implement`, `test`, `docs` | `codex gpt-6.3-astra` |
+| `search` | `copilot auto` |
+| `other` (and any step without a kind) | `claude sonnet` |
+
+- Change it with `/tm-config routing <kind> <agent> <model> [effort]` (`routing <kind> default` resets one kind) and `/tm-config providers claude,codex,copilot` (the enabled agents; claude is always the fallback). Model ids are free strings, so a new model needs no tm change. Bad kinds, agent ids and models are refused with the valid values.
+- Order of choice: the step's own `agent`/`model`/`effort` win over the table. An agent that is unknown, not in `providers` or not installed falls back to claude (the kind's claude model, no effort), and tm says so: a `route.fallback` event in `events.jsonl`, once per step.
+- `/tm-plan` shows the table to the planner, which gives each step a kind and proposes its route; you approve them with the plan. `tm next` and `tm show` print the route.
+- Without Orca (guided mode, `/tm-run` subagents, plain sessions) every worker is a Claude subagent. A step routed to another agent runs as claude with its model mapped to `haiku`, `sonnet` or `opus`, and `tm run` notes that once. Nothing else changes: tm's files stay the source of truth and every command works as before.
+- With Orca, `tm run --via orca` starts the worker on the routed agent, model and effort, using any agent id `orca agent installed` lists (read once per command).
+
+Orca mapping: tm's task is an Orca Run, each step one Orca Task (deps as Orca deps, routed agent in the spec). `tm sync [<task-id>]` creates what is missing, adopts tasks it made before a crash by title, and reconciles status: an Orca task that failed while tm shows its step running fails the step; one that completed without tm evidence puts the step in `review` (`tm accept` after you check it); a step tm closed is never reopened, and completes its Orca task. Running it twice creates nothing twice. It also runs at plan save (only when an Orca caller terminal is already known: inside an Orca terminal, or after a first `tm sync`), at the start of `tm run --via orca`, and in `tm status` and `tm next` for a task already linked (about 0.4 s, 2 s cap). When Orca is not running or not installed all of these do nothing, silently; only `tm sync` says so.
 
 ## Review gate
 
@@ -168,3 +189,5 @@ Set via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.opt
 | `reviewAgent` | `claude` | Reviewer before the first push: `claude` or `codex` |
 | `prNoToolNames` | `true` | `tm pr open` refuses tool names and attribution lines |
 | `commitSteps` | `true` | A step that closes with passing checks commits the files it owns |
+| `providers` | `claude,codex,copilot` | Agents steps may be routed to |
+| `routing` | table above | Per kind: `agent model [effort]`; set with `/tm-config routing <kind> <agent> <model> [effort]` |

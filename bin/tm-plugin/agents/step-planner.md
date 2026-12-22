@@ -21,6 +21,8 @@ Steps for: <task title>
    owns: <paths or globs this step edits>
    checks: <commands that prove it works, in backticks>
    gate: <none | review | human>
+   kind: <plan | review | security | infra | implement | test | docs | search | other>
+   route: <agent model [effort], from the routing table in the request>
 2. <step title> — <done looks like>
 ...
 
@@ -48,6 +50,7 @@ Highest-risk step: <N> — <reason in one sentence>
 - `checks` are commands a worker can run unattended (tests, type checks, a CLI smoke run).
 - `gate: human` only for irreversible or taste decisions; `review` for risky code; otherwise `none`.
 - Open questions are only what the user must decide: secrets, spending, irreversible steps, product choices. Never ask what the repo can answer. Each answer is folded into the spec's Decisions and the question is removed, so the list only ever holds unanswered items.
+- Every step gets a `kind` and a `route` taken from the routing table in the request; deviate only with a one-line reason. Infra and production changes stay on claude. The user approves them with the plan.
 - Prefer the smallest plan that meets the goal; challenge every extra step.
 
 ## Step size constraint — one step = one session

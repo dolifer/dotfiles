@@ -3,6 +3,8 @@
 import { AUTONOMY_LEVELS } from "./types.ts"
 import type { Autonomy } from "./types.ts"
 import { isAutonomy } from "./spec.ts"
+import { DEFAULT_PROVIDERS, DEFAULT_ROUTING, STEP_KINDS, formatRoute, parseProviders, parseRouteSetting, tableRoute } from "./routing.ts"
+import type { Route } from "./routing.ts"
 
 export const CONFIG_DEFAULTS = {
   adhdMode:           "on"     as "on" | "off",
@@ -20,6 +22,8 @@ export const CONFIG_DEFAULTS = {
   reviewAgent:        "claude" as "claude" | "codex",
   prNoToolNames:      true,
   commitSteps:        true,
+  providers:          [...DEFAULT_PROVIDERS],
+  routing:            { ...DEFAULT_ROUTING } as Record<string, Route>,
 }
 export type TmConfig = typeof CONFIG_DEFAULTS
 
@@ -42,19 +46,35 @@ export function formatConfig(cfg: TmConfig, edit: string): string {
         `  reviewAgent        ${cfg.reviewAgent}  (claude | codex: reviews before the first push)`,
         `  prNoToolNames      ${cfg.prNoToolNames}  (tm pr open refuses tool names and attribution lines)`,
         `  commitSteps        ${cfg.commitSteps}  (a step that closes with passing checks commits the files it owns)`,
+        `  providers          ${cfg.providers.join(",")}  (agents tm may route steps to; claude is always the fallback)`,
+        `  routing            step kind -> agent model [effort]  (edit: ${edit} routing <kind> <agent> <model> [effort] | <kind> default)`,
+        ...STEP_KINDS.map(k => `    ${k.padEnd(10)} ${formatRoute(tableRoute(k, cfg))}`),
         "",
         `  stored at ~/.claude/tasks/.tm-config.json`,
   ].join("\n")
 }
 
-export function setConfig(cfg: TmConfig, key: string, raw: string): { ok: true; cfg: TmConfig; value: string | number | boolean } | { ok: false; error: string } {
+// value is for display, stored is what goes into .tm-config.json under the key
+export function setConfig(cfg: TmConfig, key: string, raw: string): { ok: true; cfg: TmConfig; value: string | number | boolean; stored: unknown } | { ok: false; error: string } {
   const keys = Object.keys(CONFIG_DEFAULTS)
   if (!keys.includes(key)) return { ok: false, error: `Unknown key: ${key}\nValid: ${keys.join(", ")}` }
+  if (key === "providers") {
+    const p = parseProviders(raw)
+    return p.ok ? { ok: true, value: p.value.join(","), stored: p.value, cfg: { ...cfg, providers: p.value } } : p
+  }
+  if (key === "routing") {
+    const r = parseRouteSetting(raw)
+    if (!r.ok) return r
+    const next = { ...cfg.routing }
+    if (r.value.route) next[r.value.kind] = r.value.route
+    else delete next[r.value.kind]
+    return { ok: true, value: `${r.value.kind} -> ${formatRoute(tableRoute(r.value.kind, { routing: next }))}`, stored: next, cfg: { ...cfg, routing: next } }
+  }
   const def = CONFIG_DEFAULTS[key as keyof TmConfig]
   let value: string | number | boolean = raw
   if (typeof def === "number") value = Number(raw)
   if (typeof def === "boolean") value = raw === "true" || raw === "1" || raw === "on"
   if (Number.isNaN(value)) return { ok: false, error: `${key} must be a number` }
   if (key === "autonomy" && !isAutonomy(raw)) return { ok: false, error: `autonomy must be one of: ${AUTONOMY_LEVELS.join(", ")}` }
-  return { ok: true, value, cfg: { ...cfg, [key]: value } as TmConfig }
+  return { ok: true, value, stored: value, cfg: { ...cfg, [key]: value } as TmConfig }
 }
