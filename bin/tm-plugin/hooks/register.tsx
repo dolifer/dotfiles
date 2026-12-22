@@ -186,6 +186,8 @@ export const register: Register = (on, options) => {
     reviewAgent:        (options.reviewAgent as TmConfig["reviewAgent"]) ?? CONFIG_DEFAULTS.reviewAgent,
     prNoToolNames:      Boolean(options.prNoToolNames ?? CONFIG_DEFAULTS.prNoToolNames),
     commitSteps:        Boolean(options.commitSteps ?? CONFIG_DEFAULTS.commitSteps),
+    providers:          CONFIG_DEFAULTS.providers,
+    routing:            CONFIG_DEFAULTS.routing,
   }
 
   // ── session.start ─────────────────────────────────────────────────────────
@@ -591,7 +593,7 @@ export const register: Register = (on, options) => {
 
     const task = slug ? await loadTask((p) => $.fs.read(p), root, slug) : null
 
-    const USER = planRequest(targetId, title, task?.steps ?? [], e.args ?? "")
+    const USER = planRequest(targetId, title, task?.steps ?? [], e.args ?? "", await read($, configAtom))
 
     $.ui.toast("step-planner running…", { key: "tm-plan", place: "bar" })
 
@@ -599,7 +601,7 @@ export const register: Register = (on, options) => {
 
     if (!r.isAnswered) return { text: `step-planner failed: ${r.reason}` }
 
-    return { text: `${r.text}\n\n---\nReply "approve" (or say what to change). Claude then saves it with \`tm plan ${targetId} --from-stdin\`: JSON {"steps": [{title, body, deps, owns, checks, gate}], "goal": "...", "openQuestions": ["..."]}. Then /tm-spec to review and approve.` }
+    return { text: `${r.text}\n\n---\nReply "approve" (or say what to change). Claude then saves it with \`tm plan ${targetId} --from-stdin\`: JSON {"steps": [{title, body, deps, owns, checks, gate, kind, agent, model, effort}], "goal": "...", "openQuestions": ["..."]}. Then /tm-spec to review and approve.` }
   })
 
   // ── /tm audit ─────────────────────────────────────────────────────────────

@@ -13,7 +13,7 @@ If `TM_ROLE=worker` is set in your environment, stop: workers never coordinate.
 
 1. Run `tm run --json`. It records the steps it starts before you start them, so running it again never starts a step twice.
 2. If it exits 1 with stop kind `autonomy`, tell the user the task needs `tm spec autonomy auto-task` and stop.
-3. For each entry in `dispatch`: get the brief with `tm brief <n>` and start one subagent per step, in parallel (one message, several Agent calls), using the `step-worker` agent, or the entry's `agent` if it names one, and its `model` if set. The prompt is the brief, unchanged.
+3. For each entry in `dispatch`: get the brief with `tm brief <n>` and start one subagent per step, in parallel (one message, several Agent calls), using the `step-worker` agent, or the entry's `agent` if it names one, and its `model` if set (tm already mapped it to haiku, sonnet or opus). The prompt is the brief, unchanged. If the output has `notes` (a step routed to another provider runs as claude here), pass them on to the user once.
 4. Wait for the workers. Each ends with `done <n>`, `asked <n>: ...` or `failed <n>: ...`.
 5. Go back to 1.
 
@@ -33,7 +33,7 @@ If `TM_ROLE=worker` is set in your environment, stop: workers never coordinate.
 
 ## With Orca
 
-If the user wants Orca workers (or `tm run --via orca` was used before: an `orca.json` sits in the task folder), don't start subagents. Run `tm run --via orca` instead: it starts Orca workers, turns questions into Orca gates for the phone, and waits for them. When it returns, act on its last stop line as above, then run it again.
+If the user wants Orca workers (or `tm run --via orca` was used before: an `orca.json` sits in the task folder), don't start subagents. Run `tm run --via orca` instead: it starts Orca workers on each step's routed agent and model (Codex, Copilot, ...), turns questions into Orca gates for the phone, and waits for them. When it returns, act on its last stop line as above, then run it again.
 
 ## Resuming
 

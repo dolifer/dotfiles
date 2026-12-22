@@ -2,6 +2,7 @@
 // explicit write calls. Deno runtime; imported by CLI directly, by plugin via adapter.
 
 import type { Task, Step, StepStatus, StepDetail, Index, IndexEntry, TaskPaths, Handoff, Thread, ThreadAnchor, ThreadMessage, ThreadStatus, ReviewComments, SessionRef, SessionLog } from "./types.ts"
+import { isStepKind } from "./routing.ts"
 
 // ── Path resolution ──────────────────────────────────────────────────────────
 
@@ -319,6 +320,8 @@ export function serialiseStepDetail(d: StepDetail): string {
     ...(d.gate ? [`gate: ${d.gate}`] : []),
     ...(d.model ? [`model: ${d.model}`] : []),
     ...(d.agent ? [`agent: ${d.agent}`] : []),
+    ...(d.kind ? [`kind: ${d.kind}`] : []),
+    ...(d.effort ? [`effort: ${d.effort}`] : []),
     "---",
     "",
     `## ${d.title}`,
@@ -387,6 +390,8 @@ export function parseStepDetail(raw: string, fallbackTask = ""): StepDetail | nu
     ...(gate ? { gate } : {}),
     ...(fm.model ? { model: fm.model } : {}),
     ...(fm.agent ? { agent: fm.agent } : {}),
+    ...(isStepKind(fm.kind) ? { kind: fm.kind } : {}),
+    ...(fm.effort ? { effort: fm.effort } : {}),
   }
 }
 

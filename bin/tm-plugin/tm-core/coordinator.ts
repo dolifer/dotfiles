@@ -8,6 +8,8 @@ import type { Autonomy, Spec, StepDetail, StopLine, Task, TmEvent } from "./type
 import { nextSteps } from "./graph.ts"
 import { reviewPassed } from "./review.ts"
 import { openedPr } from "./pr.ts"
+import { formatRoute } from "./routing.ts"
+import type { PickedRoute, StepKind } from "./routing.ts"
 
 export const DEFAULT_MAX_PARALLEL = 3
 // ~2,000 tokens at ~4 characters a token
@@ -75,8 +77,11 @@ export type Dispatch = {
   readonly title: string
   readonly id: string
   readonly attempt: number
-  readonly agent?: string
+  readonly agent?: string       // the step's own choice
   readonly model?: string
+  readonly kind?: StepKind
+  readonly effort?: string
+  readonly route?: PickedRoute  // where tm sends it, filled in by the caller that knows the providers
 }
 
 export type InFlight = { readonly n: number; readonly title: string; readonly id?: string; readonly since?: string }
@@ -155,6 +160,8 @@ export function decideRun(
       n: r.n, title: r.title, id: dispatchId(task.id, r.n, attempt), attempt,
       ...(r.agent ? { agent: r.agent } : {}),
       ...(r.model ? { model: r.model } : {}),
+      kind: r.kind,
+      ...(r.effort ? { effort: r.effort } : {}),
     }
   })
   if (dispatch.length || inFlight.length) return { ...base, dispatch }
@@ -172,7 +179,8 @@ export function decideRun(
 export function formatRun(plan: RunPlan): string {
   const lines = [`${plan.task} · ${plan.autonomy} · stop line ${plan.stopLine} (${permitsLine(plan.permits)})`]
   for (const d of plan.dispatch) {
-    lines.push(`▶ start step ${d.n}: ${d.title}  [${d.id}${d.agent ? `, agent ${d.agent}` : ""}${d.model ? `, model ${d.model}` : ""}]`)
+    const on = d.route ? `, ${d.route.kind} on ${formatRoute(d.route)}${d.route.fallbackFrom ? ` (was ${d.route.fallbackFrom})` : ""}` : `${d.agent ? `, agent ${d.agent}` : ""}${d.model ? `, model ${d.model}` : ""}`
+    lines.push(`▶ start step ${d.n}: ${d.title}  [${d.id}${on}]`)
     lines.push(`    brief: tm brief ${d.n}`)
   }
   for (const f of plan.inFlight) lines.push(`◐ step ${f.n} running${f.id ? ` (${f.id} since ${f.since})` : ""}`)

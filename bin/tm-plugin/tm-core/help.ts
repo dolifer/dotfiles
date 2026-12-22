@@ -10,8 +10,10 @@ export type HelpContext = {
 const START = `Start a task
   1. /tm-new <title>              create it (empty draft spec)
   2. /tm-plan [notes]             Claude proposes steps, deps, owned files, checks,
-                                  gates and open questions; reply "approve" and it
-                                  saves them (tm plan --from-stdin)
+                                  gates, a kind per step (plan, review, security,
+                                  infra, implement, test, docs, search, other) with
+                                  its provider and model, and open questions; reply
+                                  "approve" and it saves them (tm plan --from-stdin)
   3. /tm-spec                     read the spec
      /tm-spec goal <text>         set the goal, if the plan didn't
      /tm-spec answer <n> <text>   answer each open question
@@ -41,6 +43,10 @@ const TASKS = `Tasks
 
 const MORE = `More
   /tm-config [key] [value]        settings (autonomy, adhdMode, workRules, ...)
+  /tm-config providers <list>     agents steps may run on (default claude,codex,copilot)
+  /tm-config routing <kind> <agent> <model> [effort]
+                                  which agent and model a kind of step uses
+  tm sync                         mirror the task into Orca (CLI; needs Orca)
   /tm-audit                       session efficiency report
   /tm-cost                        token usage`
 
