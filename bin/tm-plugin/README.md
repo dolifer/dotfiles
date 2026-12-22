@@ -61,6 +61,7 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-handoff` — write handoff doc manually (decisions, traps, files touched, next-step prompt)
 - `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, switch with a handoff
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
+- `/tm-doctor` — read-only health check (see Providers and Orca)
 
 ## Spec and step graph
 
@@ -131,6 +132,26 @@ tm picks the agent and model per step, so each subscription (Claude, Codex, Copi
 - `/tm-plan` shows the table to the planner, which gives each step a kind and proposes its route; you approve them with the plan. `tm next` and `tm show` print the route.
 - Without Orca (guided mode, `/tm-run` subagents, plain sessions) every worker is a Claude subagent. A step routed to another agent runs as claude with its model mapped to `haiku`, `sonnet` or `opus`, and `tm run` notes that once. Nothing else changes: tm's files stay the source of truth and every command works as before.
 - With Orca, `tm run --via orca` starts the worker on the routed agent, model and effort, using any agent id `orca agent installed` lists (read once per command).
+
+`tm doctor [--json] [--provider <agent>]` (`/tm-doctor`) checks that this routing can really run here, read-only: tm's config and current task, then Orca (app running, caller, the orchestration commands tm uses, the task's `orca.json`), then each enabled provider (installed, every routed model listed by `orca agent models`, account). Each check is PASS, WARN or FAIL with one fix; Orca absent is a single WARN. The exit code is 1 only on a FAIL. `--provider` limits the provider checks; `--json` prints the same report for scripts. Each Orca call is capped at 5 s and run in parallel.
+
+```
+tm doctor
+
+A. tm
+  PASS  tm 0.2.0 (deno 2.9.9, aarch64-apple-darwin)
+  PASS  config loads: providers and routing valid
+B. Orca
+  PASS  Orca app running (1.4.316)
+  PASS  all 8 orchestration commands tm uses are present
+C. Providers
+  FAIL  implement, test, docs -> codex gpt-6.3-astra: Orca does not list this model
+        fix: /tm-config routing implement codex <model>; Orca lists: gpt-6.3-sol, ...
+  INFO  copilot: login not checkable here (Orca keeps no account record for it)
+
+D. Summary: 9 pass, 0 warn, 1 fail, 2 info. Kinds run on: ...
+Result: FAIL
+```
 
 Orca mapping: tm's task is an Orca Run, each step one Orca Task (deps as Orca deps, routed agent in the spec). `tm sync [<task-id>]` creates what is missing, adopts tasks it made before a crash by title, and reconciles status: an Orca task that failed while tm shows its step running fails the step; one that completed without tm evidence puts the step in `review` (`tm accept` after you check it); a step tm closed is never reopened, and completes its Orca task. Running it twice creates nothing twice. It also runs at plan save (only when an Orca caller terminal is already known: inside an Orca terminal, or after a first `tm sync`), at the start of `tm run --via orca`, and in `tm status` and `tm next` for a task already linked (about 0.4 s, 2 s cap). When Orca is not running or not installed all of these do nothing, silently; only `tm sync` says so.
 

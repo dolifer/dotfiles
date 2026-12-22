@@ -46,6 +46,7 @@ const MORE = `More
   /tm-config providers <list>     agents steps may run on (default claude,codex,copilot)
   /tm-config routing <kind> <agent> <model> [effort]
                                   which agent and model a kind of step uses
+  /tm-doctor                      check tm, Orca and the providers it routes to
   tm sync                         mirror the task into Orca (CLI; needs Orca)
   /tm-audit                       session efficiency report
   /tm-cost                        token usage`
