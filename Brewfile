@@ -30,6 +30,7 @@ brew "btop"    # process, CPU, memory, disk and network monitor
 brew "dust"    # which folders are eating the disk
 brew "xh"      # friendly HTTP client for quick API calls
 brew "deno"    # builds and tests the tm CLI (scripts/tm-plugin.sh)
+brew "node"    # npm, which installs Claude Code (install.sh)
 
 # ------------------------------------------------------------------------------
 # Cask
@@ -40,7 +41,6 @@ cask "zed"
 cask "bruno"
 cask "fork"
 cask "affine"
-cask "claude-code"
 
 # Orca: runs tm steps as parallel agent workers (tm run --via orca); phone app for remote
 tap "stablyai/orca"

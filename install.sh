@@ -182,6 +182,36 @@ install_software() {
   fi
 }
 
+# --- Claude Code (npm, not the Homebrew cask) ---
+install_claude() {
+  step "🧠 Claude Code"
+
+  if ! _exists npm; then
+    fail "npm not available"
+    track "❌" "Claude Code — npm missing"
+    return
+  fi
+
+  # The cask owns the same `claude` link, so npm can't install over it
+  local cask
+  for cask in claude-code claude-code@latest; do
+    if _exists brew && brew list --cask "$cask" &>/dev/null; then
+      brew uninstall --cask "$cask" 2>&1 | indent || warn "Could not remove cask ${cask}"
+    fi
+  done
+
+  if npm ls -g @anthropic-ai/claude-code &>/dev/null; then
+    ok "Already installed"
+    track "🧠" "Claude Code — ready"
+  elif npm install -g @anthropic-ai/claude-code 2>&1 | indent; then
+    ok "Installed"
+    track "🧠" "Claude Code — installed"
+  else
+    warn "Not installed ${DIM}(re-run: dot install)${RESET}"
+    track "⚠️" "Claude Code — failed"
+  fi
+}
+
 # --- Zinit ---
 install_zinit() {
   step "⚡ Zinit"
@@ -450,6 +480,7 @@ main() {
 
   install_homebrew
   install_software
+  install_claude
   install_zinit
   sync_configs
   setup_pj
