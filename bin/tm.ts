@@ -27,7 +27,7 @@ import {
 import type { RunPlan } from "./tm-plugin/tm-core/coordinator.ts"
 import {
   EMPTY_ORCA_STATE, OrcaError, clearGate, looksUnreachable, dispatchStep, ensureRepo, ensureRun, ensureTerminal, openGate, parseOrcaState,
-  resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers,
+  callerTitleArgs, resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers,
 } from "./tm-plugin/tm-core/executors/orca.ts"
 import type { OrcaExec, OrcaState } from "./tm-plugin/tm-core/executors/orca.ts"
 import { installedAgents, orcaFinishNote } from "./tm-plugin/tm-core/executors/orca.ts"
@@ -843,6 +843,20 @@ async function changeStatus(root: string, task: Task, n: number, to: Step["statu
   return updated
 }
 
+// A --via orca loop can make many passes in one process. Name its tab only once.
+let attemptedTitle = false
+async function nameOrcaCaller(task: Task): Promise<void> {
+  if (attemptedTitle) return
+  attemptedTitle = true
+  const args = callerTitleArgs(k => Deno.env.get(k), task.id, task.title)
+  if (!args) return
+  try {
+    await new Deno.Command("orca", {
+      args, stdin: "null", stdout: "null", stderr: "null", signal: AbortSignal.timeout(2000),
+    }).output()
+  } catch { /* A missing or unresponsive Orca must never interrupt a dispatch. */ }
+}
+
 // tm run [<task-id>] [--json] [--max <n>] [--retry <n>] [--redispatch <n>]
 async function cmdRun(args: string[]): Promise<void> {
   if (IS_WORKER) { console.error("tm run is for the coordinator; a worker (TM_ROLE=worker) cannot start a nested run"); Deno.exit(1) }
@@ -869,6 +883,7 @@ async function cmdRun(args: string[]): Promise<void> {
     const attempt = (prev?.attempt ?? 0) + 1
     const id = dispatchId(task.id, n, attempt)
     await appendEvents(root, task.slug, [{ ts, task: task.id, type: "run.dispatch", step: n, id, attempt, note: "redispatch" }])
+    await nameOrcaCaller(task)
     if (json) console.log(JSON.stringify({ redispatch: { n, id, attempt } }))
     else console.log(`▶ step ${n} handed to a new worker [${id}]\n    brief: tm brief ${n}`)
     return
@@ -931,6 +946,7 @@ async function runPass(task: Task, root: string, cfg: Record<string, unknown>, m
       ...statusEvents(before, task, ts, d.id),
     ])
   }
+  if (!plan.stop && (plan.dispatch.length || plan.inFlight.length)) await nameOrcaCaller(task)
   return { task, plan }
 }
 

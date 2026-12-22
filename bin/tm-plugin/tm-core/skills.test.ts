@@ -42,7 +42,7 @@ function tmEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
     ...Deno.env.toObject(), HOME: TEST_HOME, DENO_DIR,
     CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "",
-    ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "",
+    ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "", ORCA_CLI_COMMAND: "", CLAUDE_CODE_REMOTE: "",
     ...extra,
   }
 }
@@ -654,6 +654,51 @@ Deno.test("[auto-step] evidence, failing checks, acceptance proofs and review ga
 })
 
 // ── [run] coordinator loop via the CLI: dispatch, resume, worker guard, ask/answer, stop line ─
+
+Deno.test("[run] only a running coordinator names its own Orca chat or terminal", async () => {
+  const root = await tmpDir()
+  try {
+    await initProject(root)
+    const log = `${root}/calls`
+    await Deno.writeTextFile(log, "")
+    // A failing rename must not affect the coordinator's exit code or JSON.
+    await Deno.writeTextFile(`${root}/orca`, '#!/bin/sh\nprintf "%s\\n" "$@" >> calls\necho noise\nexit 1\n', { mode: 0o755 })
+    const invoke = async (env: Record<string, string>, ...args: string[]) => {
+      const r = await new Deno.Command(Deno.execPath(), {
+        args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=git,orca",
+          new URL("../../tm.ts", import.meta.url).pathname, "run", "TM-001", "--json", ...args],
+        cwd: root, env: tmEnv({ PATH: `${root}:${Deno.env.get("PATH")}`, ...env }),
+      }).output()
+      assert(r.success, new TextDecoder().decode(r.stderr))
+      return JSON.parse(new TextDecoder().decode(r.stdout))
+    }
+    const title = "Fix  'quoted' $names"
+    const chat = { ORCA_AGENT_SESSION_ID: "chat_1", ORCA_TERMINAL_HANDLE: "term_old" }
+    const terminal = { ORCA_TERMINAL_HANDLE: "term_2" }
+    const tm = (...args: string[]) => runTm(root, "s", ...args)
+    const input = JSON.stringify({ title, body: "Test", steps: ["Check"], spec: { stopLine: "local" } })
+    assertEquals((await runTmStdin(root, input, "new", "--from-stdin")).code, 0)
+    assertEquals((await invoke(chat)).stop.kind, "autonomy")
+    await tm("spec", "autonomy", "auto-task")
+    assertEquals((await invoke(chat)).stop.kind, "blocked")
+    assertEquals(await Deno.readTextFile(log), "")
+    await tm("spec", "approve")
+    assertEquals((await invoke(chat)).dispatch.length, 1)
+    assertEquals((await invoke(terminal)).inFlight.length, 1)
+    await invoke({ ORCA_CLI_COMMAND: "orca" })
+    await invoke({ ...chat, CLAUDE_CODE_REMOTE: "true" })
+    assertEquals((await invoke(chat, "--redispatch", "1")).redispatch.n, 1)
+    assertEquals((await runTmStdin(root, "{}", "done", "1", "--evidence", "-")).code, 0)
+    assertEquals((await invoke(terminal)).stop.kind, "done")
+    const name = "TM-001 · Fix 'quoted' $names"
+    const renameChat = ["chat", "rename", "--session", "chat_1", "--name", name, "--json"]
+    assertEquals((await Deno.readTextFile(log)).trim().split("\n"), [
+      ...renameChat, "terminal", "rename", "--terminal", "term_2", "--title", name, "--json", ...renameChat,
+    ])
+  } finally {
+    await Deno.remove(root, { recursive: true })
+  }
+})
 
 Deno.test("[run] a two-step task runs to stop line local; restarts start nothing twice", async () => {
   const root = await tmpDir()

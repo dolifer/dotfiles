@@ -94,6 +94,8 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 
 ## Coordinator (auto-task)
 
+When `tm run` starts or resumes work in Orca, it names the calling chat or terminal tab after the task, for example `TM-007 · Build auth flow`. This also works with `--json`, `--redispatch` and `--via orca`. The name stays after completion. A stopped run, a worker or a shell without an Orca session or terminal handle leaves the title alone. Naming is best effort and never changes the workspace name.
+
 `/tm-run` makes the session a coordinator: it loops on `tm run --json` and starts each ready step as a parallel `step-worker` subagent, up to `maxParallel` (default 3), until a gate or the stop line. tm decides; the session only carries it out.
 
 - `tm run [<task-id>] [--json]` starts ready steps (marks them `running` and logs a dispatch id like `TM-001-s2-a1` before any worker starts, so a restart never starts a step twice), lists what is in flight, and says why it stops: `gate`, `blocked`, `review`, `pr`, `done` or `plan`. It needs autonomy `auto-task`.
