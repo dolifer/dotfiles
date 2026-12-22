@@ -1,8 +1,8 @@
 // tm-core/executors/orca-sync.test.ts — the tm task <-> Orca Run mapping, against a small fake Orca
 // Run: deno test bin/tm-plugin/tm-core/executors/orca-sync.test.ts
 
-import { assert, assertEquals } from "jsr:@std/assert"
-import { EMPTY_ORCA_STATE } from "./orca.ts"
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert"
+import { EMPTY_ORCA_STATE, OrcaError, ensureTerminal } from "./orca.ts"
 import type { OrcaExec, OrcaState } from "./orca.ts"
 import { orcaReachable, syncSteps } from "./orca-sync.ts"
 import type { SyncInput, SyncStep } from "./orca-sync.ts"
@@ -10,7 +10,9 @@ import type { SyncInput, SyncStep } from "./orca-sync.ts"
 type FakeTask = { id: string; status: string; title: string; deps: string[] }
 
 // Keeps runs and tasks like Orca does, so a second sync sees what the first made
-function orcaApp(opts: { up?: boolean; tasks?: FakeTask[] } = {}) {
+// session: orchestration calls naming --from are refused like Orca does for an agent session; failRunCreate: that many run-create failures first
+function orcaApp(opts: { up?: boolean; tasks?: FakeTask[]; session?: boolean; failRunCreate?: number } = {}) {
+  let failures = opts.failRunCreate ?? 0
   const tasks: FakeTask[] = opts.tasks ?? []
   const calls: string[][] = []
   let runs = 0
@@ -20,6 +22,9 @@ function orcaApp(opts: { up?: boolean; tasks?: FakeTask[] } = {}) {
     if (opts.up === false) return Promise.resolve({ code: 127, stdout: "", stderr: "orca not found" })
     const a = args.filter(x => x !== "--json")
     const flag = (n: string) => { const i = a.indexOf(n); return i === -1 ? undefined : a[i + 1] }
+    const fail = (code: string) => Promise.resolve({ code: 1, stdout: JSON.stringify({ ok: false, error: { code, message: code } }), stderr: "" })
+    if (a[0] === "orchestration" && opts.session && a.includes("--from")) return fail("consumer_fenced")
+    if (a[1] === "run-create" && failures-- > 0) return fail("boom")
     if (a[0] === "status") return reply({ app: { running: true }, runtime: { reachable: true } })
     if (a[0] === "agent") return reply({ agents: [{ id: "claude" }, { id: "codex" }] })
     if (a[0] === "terminal") return reply({ handle: "term_new" })
@@ -121,4 +126,52 @@ Deno.test("[sync] Orca absent: reachable is false and nothing is asked twice", a
   assertEquals(await orcaReachable(down.exec), false)
   assertEquals(down.calls.length, 1)
   assertEquals(await orcaReachable(orcaApp().exec), true)
+})
+
+const fromCalls = (calls: string[][]) => calls.filter(c => c[0] === "orchestration" && c.includes("--from"))
+
+Deno.test("[sync] an agent session is the caller: no terminal created, no --from on any orchestration call", async () => {
+  const app = orcaApp({ session: true })
+  const steps = [step(1, []), step(2, [1])]
+  const r = await syncSteps(app.exec, EMPTY_ORCA_STATE, input(steps, { sessionId: "sess_1", allowTerminal: true }))
+  assertEquals([r.skipped, r.created, app.calls.filter(c => c[0] === "terminal").length], [undefined, [1, 2], 0])
+  const done = await syncSteps(app.exec, r.state, input([step(1, [], "done"), step(2, [1], "failed")], { sessionId: "sess_1" }))
+  assertEquals(done.pushed, [1, 2])
+  assertEquals(fromCalls(app.calls), [])
+  assert(app.calls.some(c => c[1] === "task-list") && app.calls.some(c => c[1] === "task-update") && app.calls.some(c => c[1] === "run-create"))
+  assertEquals(r.state.terminal, undefined)
+})
+
+Deno.test("[sync] mutation guard: outside a session the calls do name the caller", async () => {
+  const app = orcaApp()
+  await syncSteps(app.exec, EMPTY_ORCA_STATE, input([step(1, [])]))
+  assert(fromCalls(app.calls).length >= 3, "run-create, task-create and task-list each pass --from")
+  assertEquals(app.calls.filter(c => c[0] === "terminal").length, 1)
+})
+
+Deno.test("[sync] a created terminal is saved before run-create, so a failed sync never leaks another", async () => {
+  const app = orcaApp({ failRunCreate: 1 })
+  const saved: OrcaState[] = []
+  const inp = input([step(1, [])], { onState: (s) => { saved.push(s) } })
+  await assertRejects(() => syncSteps(app.exec, EMPTY_ORCA_STATE, inp), OrcaError, "boom")
+  assertEquals(saved[0].terminal, "term_new")
+  assertEquals(saved[0].runId, undefined)
+  const again = await syncSteps(app.exec, saved[0], inp)
+  assertEquals([again.created, app.calls.filter(c => c[0] === "terminal").length], [[1], 1])
+})
+
+Deno.test("[sync] consumer_fenced stops at once and is a quiet no-op for the call", async () => {
+  const app = orcaApp({ session: true })
+  // a terminal caller inside a session: the first orchestration call is refused, nothing else is tried
+  const r = await syncSteps(app.exec, EMPTY_ORCA_STATE, input([step(1, []), step(2, [1])], { callerEnv: "term_x" }))
+  assertEquals([r.fenced, r.created, app.calls.filter(c => c[1] === "run-create").length, app.creates()], [true, [], 1, 0])
+  assert(r.skipped?.includes("consumer_fenced"))
+})
+
+Deno.test("[orca] ensureTerminal: a session needs none, the env handle wins, a saved one is reused", async () => {
+  const app = orcaApp()
+  assertEquals((await ensureTerminal(app.exec, EMPTY_ORCA_STATE, "/p", undefined, "sess")).session, true)
+  assertEquals((await ensureTerminal(app.exec, EMPTY_ORCA_STATE, "/p", "term_env")).terminal, "term_env")
+  assertEquals((await ensureTerminal(app.exec, { ...EMPTY_ORCA_STATE, terminal: "term_old" }, "/p")).terminal, "term_old")
+  assertEquals(app.calls.length, 0)
 })

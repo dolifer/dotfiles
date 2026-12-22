@@ -39,7 +39,7 @@ const DENO_DIR = Deno.env.get("DENO_DIR") ?? (Deno.build.os === "darwin"
   : `${Deno.env.get("XDG_CACHE_HOME") ?? `${REAL_HOME}/.cache`}/deno`)
 const TEST_HOME = Deno.makeTempDirSync({ prefix: "tm-home-" })
 function tmEnv(extra: Record<string, string> = {}): Record<string, string> {
-  return { ...Deno.env.toObject(), HOME: TEST_HOME, DENO_DIR, ...extra }
+  return { ...Deno.env.toObject(), HOME: TEST_HOME, DENO_DIR, ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "", ...extra }
 }
 
 async function tmpDir(): Promise<string> {

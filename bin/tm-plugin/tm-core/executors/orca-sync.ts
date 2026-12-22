@@ -2,7 +2,7 @@
 // tm's files stay the truth: this creates what Orca lacks and reads status back, nothing more.
 // Quiet and harmless when Orca is absent.
 
-import { createStepTask, ensureRepo, ensureRun, ensureTerminal, orca } from "./orca.ts"
+import { OrcaFencedError, createStepTask, ensureRepo, ensureRun, ensureTerminal, fromArgs, orca } from "./orca.ts"
 import type { OrcaExec, OrcaRoute, OrcaState } from "./orca.ts"
 import type { StepStatus } from "../types.ts"
 
@@ -32,6 +32,7 @@ export type SyncInput = {
   readonly steps: readonly SyncStep[]
   readonly briefPath: (n: number) => Promise<string>     // writes the step's brief and returns where
   readonly callerEnv?: string                            // ORCA_TERMINAL_HANDLE
+  readonly sessionId?: string                            // ORCA_AGENT_SESSION_ID: the caller is that agent session; no terminal, no --from
   readonly allowTerminal: boolean                        // may create a caller terminal (explicit tm sync / tm run), not an automatic call
   readonly registerRepo: boolean
   readonly onState?: (s: OrcaState) => Promise<void> | void   // called after every Orca object is made, so a crash loses at most one
@@ -42,6 +43,7 @@ export type Mirror = { readonly n: number; readonly to: "failed" | "review"; rea
 export type SyncResult = {
   readonly state: OrcaState
   readonly skipped?: string
+  readonly fenced?: boolean                              // Orca refused the caller; nothing was retried
   readonly runCreated: boolean
   readonly created: readonly number[]
   readonly adopted: readonly number[]
@@ -53,7 +55,7 @@ export type SyncResult = {
 type OrcaTask = { readonly id: string; readonly status?: string; readonly title?: string }
 
 async function listTasks(exec: OrcaExec, state: OrcaState): Promise<OrcaTask[]> {
-  const r = await orca<OrcaTask[] | { tasks?: OrcaTask[] }>(exec, ["orchestration", "task-list", "--run", state.runId!, "--from", state.terminal!])
+  const r = await orca<OrcaTask[] | { tasks?: OrcaTask[] }>(exec, ["orchestration", "task-list", "--run", state.runId!, ...fromArgs(state)])
   return Array.isArray(r) ? r : r.tasks ?? []
 }
 
@@ -65,16 +67,29 @@ function orcaStatusFor(s: StepStatus): string | undefined {
 }
 
 export async function syncSteps(exec: OrcaExec, start: OrcaState, input: SyncInput): Promise<SyncResult> {
+  let last = start
+  try {
+    return await syncOnce(exec, start, input, (s) => { last = s })
+  } catch (e) {
+    // a fenced caller is a quiet no-op for this call; whatever was made before the refusal stays saved
+    if (e instanceof OrcaFencedError) return { state: last, skipped: e.message, fenced: true, runCreated: false, created: [], adopted: [], mirrored: [], pushed: [], warnings: [] }
+    throw e
+  }
+}
+
+async function syncOnce(exec: OrcaExec, start: OrcaState, input: SyncInput, track: (s: OrcaState) => void): Promise<SyncResult> {
   let state = start
   const out = { runCreated: false, created: [] as number[], adopted: [] as number[], mirrored: [] as Mirror[], pushed: [] as number[], warnings: [] as string[] }
   const skip = (why: string): SyncResult => ({ state, skipped: why, ...out })
-  const save = async () => { await input.onState?.(state) }
+  const save = async () => { track(state); await input.onState?.(state) }
 
-  if (input.callerEnv) state = { ...state, terminal: input.callerEnv }
+  if (input.sessionId) state = await ensureTerminal(exec, state, input.root, undefined, input.sessionId)
+  else if (input.callerEnv) state = { ...state, terminal: input.callerEnv }
   else if (!state.terminal) {
     if (!input.allowTerminal) return skip("no Orca caller terminal yet: run tm sync once")
-    state = await ensureTerminal(exec, state, input.root)
+    state = await ensureTerminal(exec, state, input.root, undefined, undefined, input.onState)
   }
+  track(state)
   if (input.registerRepo) state = await ensureRepo(exec, state, input.root)
   if (!state.runId) {
     state = await ensureRun(exec, state, `${input.taskId}: ${input.title}`)
@@ -137,7 +152,7 @@ export async function syncSteps(exec: OrcaExec, start: OrcaState, input: SyncInp
     const want = orcaStatusFor(s.status)
     if (want && remote.status !== want && link.status !== want) {
       try {
-        await orca(exec, ["orchestration", "task-update", "--id", link.taskId, "--status", want, "--result", `tm: step ${s.n} ${s.status}`, "--run", state.runId!, "--from", state.terminal!])
+        await orca(exec, ["orchestration", "task-update", "--id", link.taskId, "--status", want, "--result", `tm: step ${s.n} ${s.status}`, "--run", state.runId!, ...fromArgs(state)])
         state = { ...state, steps: { ...state.steps, [String(s.n)]: { ...link, status: want } } }
         out.pushed.push(s.n)
       } catch (e) {

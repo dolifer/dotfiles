@@ -24,7 +24,8 @@ export type OrcaStepState = {
 
 export type OrcaState = {
   readonly repo?: boolean                    // project registered with `orca repo add`
-  readonly terminal?: string                 // caller terminal handle (term_…); every orchestration call names it
+  readonly terminal?: string                 // caller terminal handle (term_…); every orchestration call names it, unless the caller is an agent session
+  readonly session?: boolean                 // not saved: the caller is an Orca agent session, so no call passes --from
   readonly runId?: string
   readonly steps: Readonly<Record<string, OrcaStepState>>
 }
@@ -32,6 +33,12 @@ export type OrcaState = {
 export const EMPTY_ORCA_STATE: OrcaState = { steps: {} }
 
 export class OrcaError extends Error {}
+
+// Orca refused the caller (--from named another one): retrying cannot help
+export class OrcaFencedError extends OrcaError {}
+
+// How a call names its caller: an agent session already acts as itself
+export const fromArgs = (state: OrcaState): string[] => state.session ? [] : ["--from", state.terminal!]
 
 // Worth suggesting `orca open` only when Orca could not be reached, not when it refused a request
 export function looksUnreachable(message: string): boolean {
@@ -49,7 +56,8 @@ export function parseOrcaState(raw: string | null): OrcaState {
 }
 
 export function serialiseOrcaState(s: OrcaState): string {
-  return JSON.stringify(s, null, 2) + "\n"
+  const { session: _s, ...saved } = s
+  return JSON.stringify(saved, null, 2) + "\n"
 }
 
 // Orca answers `--json` calls with {"ok":true,"result":{…}} or {"ok":false,"error":{…}}
@@ -59,12 +67,14 @@ export async function orca<T>(exec: OrcaExec, args: readonly string[]): Promise<
   try {
     data = JSON.parse(r.stdout)
   } catch {
-    throw new OrcaError(`orca ${args.slice(0, 2).join(" ")}: ${(r.stderr || r.stdout).trim().slice(0, 300) || `exit ${r.code}`}`)
+    const text = (r.stderr || r.stdout).trim().slice(0, 300) || `exit ${r.code}`
+    throw new (/consumer_fenced/.test(text) ? OrcaFencedError : OrcaError)(`orca ${args.slice(0, 2).join(" ")}: ${text}`)
   }
   if (!data.ok) {
     const e = data.error
     const msg = typeof e === "string" ? e : [e?.code, e?.message].filter(Boolean).join(": ")
-    throw new OrcaError(`orca ${args.slice(0, 2).join(" ")}: ${msg || "failed"}`)
+    const fenced = typeof e === "object" && e?.code === "consumer_fenced"
+    throw new (fenced ? OrcaFencedError : OrcaError)(`orca ${args.slice(0, 2).join(" ")}: ${msg || "failed"}`)
   }
   return data.result as T
 }
@@ -78,19 +88,25 @@ export async function ensureRepo(exec: OrcaExec, state: OrcaState, root: string)
   return { ...state, repo: true }
 }
 
-// A caller terminal: the one we run in, the one we made before, or a new one for the project
-export async function ensureTerminal(exec: OrcaExec, state: OrcaState, root: string, envHandle?: string): Promise<OrcaState> {
+// The caller: this agent session; else the terminal we run in; else the one we made before; else a new one for the
+// project. A new handle is saved through persist before anything else uses it, so a later failure never leaks another.
+export async function ensureTerminal(
+  exec: OrcaExec, state: OrcaState, root: string, envHandle?: string, sessionId?: string, persist?: (s: OrcaState) => Promise<void> | void,
+): Promise<OrcaState> {
+  if (sessionId) return { ...state, session: true }
   if (envHandle) return { ...state, terminal: envHandle }
   if (state.terminal) return state
   const r = await orca<{ handle?: string; terminal?: string | { handle?: string } }>(exec, ["terminal", "create", "--worktree", `path:${root}`])
   const handle = r.handle ?? (typeof r.terminal === "string" ? r.terminal : r.terminal?.handle)
   if (!handle) throw new OrcaError("orca terminal create: no handle in the answer")
-  return { ...state, terminal: handle }
+  const next = { ...state, terminal: handle }
+  await persist?.(next)
+  return next
 }
 
 export async function ensureRun(exec: OrcaExec, state: OrcaState, objective: string): Promise<OrcaState> {
   if (state.runId) return state
-  const r = await orca<{ runId: string }>(exec, orch("run-create", "--objective", objective, "--from", state.terminal!))
+  const r = await orca<{ runId: string }>(exec, orch("run-create", "--objective", objective, ...fromArgs(state)))
   return { ...state, runId: r.runId }
 }
 
@@ -173,7 +189,7 @@ export type StepTaskArgs = {
 export async function createStepTask(exec: OrcaExec, state: OrcaState, a: StepTaskArgs): Promise<string> {
   const r = await orca<{ taskId: string }>(exec, orch(
     "task-create", "--spec", stepTaskSpec(a.taskId, a.step, a.title, a.route, a.briefPath), "--task-title", `${a.step}. ${a.title}`,
-    ...(a.deps?.length ? ["--deps", JSON.stringify(a.deps)] : []), "--run", state.runId!, "--from", state.terminal!,
+    ...(a.deps?.length ? ["--deps", JSON.stringify(a.deps)] : []), "--run", state.runId!, ...fromArgs(state),
   ))
   return r.taskId
 }
@@ -224,7 +240,7 @@ export async function dispatchStep(exec: OrcaExec, state: OrcaState, d: Dispatch
     // Orca takes a name only when it creates the worktree
     ...(worktree === "new-child" || worktree === "new-top-level" ? ["--name", d.tmDispatch.toLowerCase()] : []),
     ...(model ? ["--model", model, ...(route.effort ? ["--effort", route.effort] : [])] : []),
-    ...(retryOf ? ["--retry-of", retryOf] : []), "--from", state.terminal!,
+    ...(retryOf ? ["--retry-of", retryOf] : []), ...fromArgs(state),
   ))
   // a retry continues the earlier dispatch; when Orca will not retry that one, start a plain worker
   const worker = prev?.dispatchId ? await start(prev.dispatchId).catch(() => start()) : await start()
@@ -245,7 +261,7 @@ export type OrcaMessage = {
 // Block until a worker reports (or the timeout passes); returns what arrived
 export async function waitForWorkers(exec: OrcaExec, state: OrcaState, timeoutMs: number): Promise<OrcaMessage[]> {
   const r = await orca<{ messages?: OrcaMessage[] }>(exec, orch(
-    "check", "--terminal", state.terminal!, "--run", state.runId!, "--wait",
+    "check", ...(state.session ? [] : ["--terminal", state.terminal!]), "--run", state.runId!, "--wait",
     "--types", "worker_done,escalation,question", "--timeout-ms", String(timeoutMs),
   ))
   return r.messages ?? []
@@ -266,7 +282,7 @@ export async function openGate(exec: OrcaExec, state: OrcaState, step: number, q
   const s = state.steps[String(step)]
   if (!s || s.gateId) return state
   try {
-    const g = await orca<{ gateId: string }>(exec, orch("gate-create", "--task", s.taskId, "--question", question, "--from", state.terminal!))
+    const g = await orca<{ gateId: string }>(exec, orch("gate-create", "--task", s.taskId, "--question", question, ...fromArgs(state)))
     return { ...state, steps: { ...state.steps, [String(step)]: { ...s, gateId: g.gateId } } }
   } catch (e) {
     if (e instanceof OrcaError && /task_not_startable/.test(e.message)) return state
@@ -281,7 +297,7 @@ export async function resolvedGates(exec: OrcaExec, state: OrcaState): Promise<M
   const open = Object.entries(state.steps).filter(([, s]) => s.gateId)
   if (!open.length) return new Map()
   // --full: the plain answer leaves out the resolution text
-  const r = await orca<{ gates?: Gate[] }>(exec, orch("gate-list", "--run", state.runId!, "--full", "--from", state.terminal!))
+  const r = await orca<{ gates?: Gate[] }>(exec, orch("gate-list", "--run", state.runId!, "--full", ...fromArgs(state)))
   const out = new Map<number, string>()
   for (const [n, s] of open) {
     const g = (r.gates ?? []).find(x => x.id === s.gateId)

@@ -594,7 +594,7 @@ async function syncWithOrca(root: string, task: Task, mode: "auto" | "cheap" | "
     const res = await syncSteps(exec, state0, {
       taskId: task.id, title: task.title, root, steps,
       briefPath: async (n) => { const p = `${dir}/orca-step-${n}.md`; await writeFile(p, (await briefFor(task, root, n)) + "\n" + orcaFinishNote(n)); return p },
-      callerEnv: Deno.env.get("ORCA_TERMINAL_HANDLE"), allowTerminal: mode === "full", registerRepo: mode === "full",
+      callerEnv: Deno.env.get("ORCA_TERMINAL_HANDLE"), sessionId: Deno.env.get("ORCA_AGENT_SESSION_ID"), allowTerminal: mode === "full", registerRepo: mode === "full",
       onState: (st) => writeFile(`${dir}/orca.json`, serialiseOrcaState(st)),
     })
     // what Orca says about a step tm shows running; a step tm closed is never reopened
@@ -604,6 +604,10 @@ async function syncWithOrca(root: string, task: Task, mode: "auto" | "cheap" | "
       const ts = new Date().toISOString()
       if (m.to === "failed") await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.fail", step: m.n, note: m.note }])
       await changeStatus(root, now, m.n, m.to, ts, m.note)
+    }
+    if (res.fenced) {
+      const seen = (await readEvents(root, task.slug)).some(e => e.type === "orca.sync" && e.note === res.skipped)
+      if (!seen) await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "orca.sync", note: res.skipped }])
     }
     const created = res.created.length
     if (res.runCreated || created || res.adopted.length) {
@@ -944,13 +948,13 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
 
   try {
     state = await ensureRepo(exec, state, root)
-    state = await ensureTerminal(exec, state, root, Deno.env.get("ORCA_TERMINAL_HANDLE"))
+    state = await ensureTerminal(exec, state, root, Deno.env.get("ORCA_TERMINAL_HANDLE"), Deno.env.get("ORCA_AGENT_SESSION_ID"), (s) => writeFile(`${dir}/orca.json`, serialiseOrcaState(s)))
     state = await ensureRun(exec, state, `${task.id}: ${task.title}`)
     await save()
-    console.log(`Orca run ${state.runId} · caller ${state.terminal}`)
+    console.log(`Orca run ${state.runId} · caller ${state.session ? "this agent session" : state.terminal}`)
     // Orca tasks for every step, and what Orca already knows about them, before anything starts
     const synced = await syncWithOrca(root, task, "full", exec)
-    state = parseOrcaState(await readFile(`${dir}/orca.json`))
+    state = { ...parseOrcaState(await readFile(`${dir}/orca.json`)), ...(state.session ? { session: true } : {}) }
     if (synced?.created.length) console.log(`Orca: ${synced.created.length} step task(s) created`)
     task = await reload()
 
@@ -1059,7 +1063,8 @@ async function cmdSync(args: string[]): Promise<void> {
   try {
     const r = await syncWithOrca(root, task, "full")
     if (!r) { console.log("Orca is not running or not installed: nothing to sync (tm works without it)."); return }
-    console.log(`Orca run ${r.state.runId}${r.runCreated ? " (created)" : ""} · caller ${r.state.terminal}`)
+    if (r.skipped) { console.log(`Nothing synced: ${r.skipped}`); return }
+    console.log(`Orca run ${r.state.runId}${r.runCreated ? " (created)" : ""} · caller ${r.state.session ? "this agent session" : r.state.terminal}`)
     console.log(`  tasks: ${r.created.length} created, ${r.adopted.length} adopted, ${task.steps.length - r.created.length - r.adopted.length} already linked`)
     for (const m of r.mirrored) console.log(`  step ${m.n} -> ${m.to}: ${m.note}`)
     if (r.pushed.length) console.log(`  Orca task closed for step ${r.pushed.join(", ")}`)
