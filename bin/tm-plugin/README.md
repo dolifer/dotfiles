@@ -104,6 +104,7 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-checkpoint <line>` — add the line to the task's `log.md` and save a new handoff written from this conversation, in one step
 - `/tm-resume <id>` — start a fresh session on a task: attaches it and gives Claude the output of `tm resume`
 - `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, or switch: saves the handoff, clears the conversation and resumes the other task in the same session
+- A `/tm-…` command pasted with a space or an empty line before the slash still runs. Claude Code then shows its output as "Prompt dropped by a hook: tm: …"
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
 - `/tm-doctor` — read-only health check (see Providers and Orca)
 
