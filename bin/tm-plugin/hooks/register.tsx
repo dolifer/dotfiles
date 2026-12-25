@@ -228,6 +228,364 @@ async function setUp($: EngineInterface, seed: TmConfig): Promise<{ cwd: string;
   return { cwd, home }
 }
 
+// ── The /tm commands ──────────────────────────────────────────────────────────
+// Top-level functions, so a command can also be run from a prompt (runTyped); Claude Code follows $ only into these.
+
+type Typed = { readonly args?: string }
+type Reply = { text: string; isTextDisplayOnly?: true; context?: string[] }
+
+async function runHelp($: EngineInterface): Promise<Reply> {
+  await refresh($)
+  const taskId = await read($, activeTaskId)
+  if (!taskId) return { text: helpText() }
+  const slug = await read($, activeTaskSlug)
+  const spec = slug ? await loadSpec((p) => $.fs.read(p), await homeDir($), slug) : null
+  return { text: helpText({
+    taskId,
+    taskTitle: await read($, activeTaskTitle),
+    steps: await read($, totalStepsN),
+    specStatus: spec ? specState(spec) : undefined,
+  }) }
+}
+
+async function runList($: EngineInterface): Promise<Reply> {
+  const idx  = await loadIndex((p) => $.fs.read(p), await homeDir($))
+  if (!idx.tasks.length) return { text: "No tasks. Use /tm-new <title> to create one." }
+  const lines = idx.tasks.map(t => {
+    const marker = t.status === "active" ? "▶" : t.status === "done" ? "✓" : "○"
+    const bar = "█".repeat(Math.round((t.activeStep / t.totalSteps) * 5)) +
+                "░".repeat(5 - Math.round((t.activeStep / t.totalSteps) * 5))
+    return `${marker} ${t.id}  ${bar} ${t.activeStep}/${t.totalSteps}  ${t.title}`
+  })
+  return { text: lines.join("\n") }
+}
+
+async function runNew($: EngineInterface, e: Typed): Promise<Reply> {
+  const title = e.args?.trim()
+  if (!title) return { text: "Usage: /tm-new <task title>" }
+
+  const root = await read($, hereRootAtom)
+  const made = await tm($, ["new", "--from-stdin"], root, undefined, JSON.stringify({ title, steps: [], draft: true }))
+  const id = made.ok ? /✓ (TM-\d+):/.exec(made.out)?.[1] : undefined
+  if (!id) return { text: made.out }
+  const found = findTask(await loadIndex((p) => $.fs.read(p), await homeDir($)), id)
+  const slug = found.ok ? found.entry.slug : ""
+  update($, projectRootAtom, () => root)
+
+  update($, activeTaskId,    () => id)
+  update($, activeTaskSlug,  () => slug)
+  update($, activeTaskTitle, () => title)
+  update($, activeStepN,     () => 0)
+  update($, totalStepsN,     () => 0)
+  update($, stepTitle,       () => "")
+
+  return { text: `Created ${id}: ${title} (draft spec, stop line pr)\n\nNext: /tm-plan to propose the steps and open questions (add notes after it to steer the plan).` }
+}
+
+async function runStatus($: EngineInterface): Promise<Reply> {
+  await refresh($)
+  const id     = await read($, activeTaskId)
+  const title  = await read($, activeTaskTitle)
+  const step   = await read($, activeStepN)
+  const total  = await read($, totalStepsN)
+  const stitle = await read($, stepTitle)
+  const pct    = await read($, contextPct)
+  if (!id) return { text: "No active task. Use /tm-new <title>." }
+  const slug = await read($, activeTaskSlug)
+  const spec = slug ? await loadSpec((p) => $.fs.read(p), await homeDir($), slug) : null
+  const auto = effectiveAutonomy(spec, (await read($, configAtom)).autonomy)
+  const specLine = spec ? `\n${formatSpecStatus(spec)}` : ""
+  const autoLine = `\nAutonomy: ${auto}`
+  return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}${specLine}\nContext: ${pct}%${autoLine}` }
+}
+
+async function runNext($: EngineInterface): Promise<Reply> {
+  await refresh($)
+  const slug = await read($, activeTaskSlug)
+  if (!slug) return { text: "No active task." }
+  // the CLI answers: it also knows what other tasks in this checkout are doing
+  return { text: (await tm($, ["next"], await read($, hereRootAtom), await read($, activeTaskId))).out }
+}
+
+async function runDone($: EngineInterface): Promise<Reply> {
+  await refresh($)
+  const root = await read($, projectRootAtom)
+  const slug = await read($, activeTaskSlug)
+  if (!slug) return { text: "No active task." }
+
+  const home = await homeDir($)
+  const task = await loadTask((p) => $.fs.read(p), home, slug)
+  if (!task) return { text: "Task file not found." }
+
+  const cfg0 = await read($, configAtom)
+  const auto = effectiveAutonomy(await loadSpec((p) => $.fs.read(p), home, slug), cfg0.autonomy)
+  if (auto !== "guided") {
+    return { text: `Autonomy is ${auto}: close steps with \`tm done --evidence <file|->\` so checks re-run and every acceptance item has proof.` }
+  }
+
+  const id    = await read($, activeTaskId)
+  const stepN = await read($, activeStepN)
+  const { written, asOf } = await forkHandoff($, id, slug, stepN, true)
+  const done = await tm($, ["done", "--handoff-stdin", "--as-of", asOf], await read($, hereRootAtom), id, written)
+  if (!done.ok) return { text: done.out }
+  const handoff = done.out.split("\n")[0]
+  const updated = await loadTask((p) => $.fs.read(p), home, slug)
+  if (!updated) return { text: done.out }
+
+  const nextStep = updated.steps.find(s => s.status === "active")
+  update($, activeStepN, () => updated.activeStep)
+  update($, stepTitle,   () => nextStep?.title ?? "")
+
+  if (updated.status === "done") {
+    let extra = ""
+    const cfg = await read($, configAtom)
+    if (task.ghIssue && cfg.ghIssues === true) {
+      try {
+        const { exitCode } = await $.process.run(["gh", "issue", "close", String(task.ghIssue)], { cwd: expandHome(task.projectRoot, home) || root })
+        extra = exitCode === 0 ? `\nGH issue #${task.ghIssue} closed.` : ""
+      } catch { /* gh not available */ }
+    }
+    return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}\n${handoff}` }
+  }
+  return { text: `✓ Step ${task.activeStep} done.\nNext: step ${updated.activeStep}/${updated.steps.length} — ${nextStep?.title}\n${handoff}` }
+}
+
+async function runHandoff($: EngineInterface): Promise<Reply> {
+  await refresh($)
+  const slug  = await read($, activeTaskSlug)
+  const id    = await read($, activeTaskId)
+  const stepN = await read($, activeStepN)
+  if (!slug || !id) return { text: "No active task." }
+  const { ok, text } = await doWriteHandoff($, slug, id, stepN)
+  if (!ok) return { text }
+  return { text: `${text}\n${taskPaths("~", slug).handoffMd}` }
+}
+
+async function runCheckpoint($: EngineInterface, e: Typed): Promise<Reply> {
+  await refresh($)
+  const line = (e.args ?? "").trim()
+  if (!line) return { text: "Usage: /tm-checkpoint <one line on what changed>" }
+  const id = await read($, activeTaskId)
+  if (!id) return { text: "No active task — use /tm-resume <id> first" }
+  const { written, asOf } = await forkHandoff($, id, await read($, activeTaskSlug), await read($, activeStepN))
+  const r = await tm($, ["checkpoint", id, "--handoff-stdin", "--as-of", asOf, "--", line], await read($, hereRootAtom), undefined, written)
+  return { text: r.ok ? r.out : `Checkpoint not saved: ${r.out}` }
+}
+
+async function runResume($: EngineInterface, e: Typed): Promise<Reply> {
+  await refresh($)
+  const target = e.args?.trim() || await read($, activeTaskId)
+  if (!target) return { text: "Usage: /tm-resume <task-id>" }
+  const r = await resumeTask($, target)
+  if (!r.ok) return { text: `Not resumed: ${r.text}` }
+  return { text: r.text, isTextDisplayOnly: true, context: [r.context] }
+}
+
+async function runSwitch($: EngineInterface, e: Typed): Promise<Reply> {
+  await refresh($)
+  const targetId = e.args?.trim()
+  if (!targetId) return { text: "Usage: /tm-switch <task-id>" }
+
+  const home = await homeDir($)
+  const found = findTask(await loadIndex((p) => $.fs.read(p), home), targetId)
+  if (!found.ok) return { text: found.error ?? `Task not found: ${targetId}. Run /tm-list to see tasks.` }
+  const { entry } = found
+
+  const currentId = await read($, activeTaskId)
+  if (currentId === entry.id) return { text: `${entry.id} is already active.` }
+  if ((await loadTask((p) => $.fs.read(p), home, entry.slug))?.status === "done") return { text: `${entry.id} is done and cannot be switched to; read it with tm show ${entry.id}` }
+
+  // Write handoff for current task
+  let handoff = "No handoff written"
+  if (currentId) {
+    const curSlug  = await read($, activeTaskSlug)
+    const curStepN = await read($, activeStepN)
+    if (curSlug) {
+      const r = await doWriteHandoff($, curSlug, currentId, curStepN)
+      if (!r.ok) return { text: `${r.text}\nStill on ${currentId}.` }
+      handoff = r.text
+    }
+  }
+
+  // /clear waits for the turn this command holds, so it runs once the reply is out. It drops the task; then the new
+  // one is resumed. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
+  // A failed clear leaves the session on its old task.
+  $.clock.after(0, () => {
+    void (async () => {
+      await $.command.run({ command: "clear" })
+      const r = await resumeTask($, entry.id)
+      if (!r.ok) throw new Error(r.text)
+      await $.session.append({ message: { type: "user", content: [{ type: "text", text: r.context }] } })
+      await $.session.append({ message: { type: "system", content: [{ type: "text", text: r.text }] } })
+    })().catch((err: unknown) =>
+      $.ui.toast(`switch to ${entry.id} failed: ${err instanceof Error ? err.message : err}. Run /clear, then /tm-resume ${entry.id}`, { place: "bar", key: "tm-active" }))
+  })
+  return { text: `${currentId ? `${currentId}: ${handoff}\n` : ""}Switching to ${entry.id}: ${entry.title}. The conversation is cleared, then the task is resumed here.` }
+}
+
+async function runAttach($: EngineInterface, e: Typed): Promise<Reply> {
+  const targetId = e.args?.trim()
+  if (!targetId) return { text: "Usage: /tm-attach <task-id>" }
+
+  const home = await homeDir($)
+  const here = await read($, hereRootAtom)
+  const found = findTask(await loadIndex((p) => $.fs.read(p), home), targetId)
+  if (!found.ok) return { text: found.error ?? `Task not found: ${targetId}` }
+  const { entry } = found
+  const entryRoot = expandHome(entry.projectRoot, home) || here
+
+  // a finished task cannot be attached: the CLI says so
+  const attached = await tm($, ["attach", entry.id], here)
+  if (!attached.ok) return { text: attached.out }
+  // also update projectRootAtom so subsequent commands work
+  update($, projectRootAtom, () => entryRoot)
+
+  const task = await loadTask((p) => $.fs.read(p), home, entry.slug)
+  if (task) {
+    await showTask($, task)
+    if (!(await read($, paneOpen))) {
+      await $.ui.open({ id: "tm-pane", title: `tm: ${task.id}` })
+      update($, paneOpen, () => true)
+    }
+    const step = task.steps.find(s => s.n === task.activeStep)
+    // persistent bar toast — visible on mobile where AbovePrompt band isn't shown
+    await $.ui.toast(`${task.id} · ${task.activeStep}/${task.steps.length} · ${step?.title ?? ""}`, { place: "bar", key: "tm-active" })
+    return { text: `Attached to ${task.id}: ${task.title}\nStep ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}` }
+  }
+
+  return { text: `Attached to ${entry.id} (task.md not found in the store)` }
+}
+
+async function runPlan($: EngineInterface, e: Typed): Promise<Reply> {
+  await refresh($)
+  const id    = await read($, activeTaskId)
+  const title = await read($, activeTaskTitle)
+  const slug  = await read($, activeTaskSlug)
+
+  // allow overriding the target task via arg
+  const targetId = e.args?.trim() || id
+  if (!targetId) return { text: "No active task. Use /tm-new <title> first." }
+
+  const task = slug ? await loadTask((p) => $.fs.read(p), await homeDir($), slug) : null
+
+  const USER = planRequest(targetId, title, task?.steps ?? [], e.args ?? "", await read($, configAtom))
+
+  $.ui.toast("step-planner running…", { key: "tm-plan", place: "bar" })
+
+  const r = await $.model.complete({ model: "sonnet", system: PLAN_SYSTEM, prompt: USER })
+
+  if (!r.isAnswered) return { text: `step-planner failed: ${r.reason}` }
+
+  return { text: `${r.text}\n\n---\nReply "approve" (or say what to change). Claude then saves it with \`tm plan ${targetId} --from-stdin\`: JSON {"steps": [{title, body, deps, owns, checks, gate, kind, agent, model, effort}], "goal": "...", "openQuestions": ["..."]}. Then /tm-spec to review and approve.` }
+}
+
+async function runAudit($: EngineInterface): Promise<Reply> {
+  const messages = await $.session.messages()
+  const calls = messages.flatMap(m => m.toolUses).map((t): AuditCall => ({
+    name: t.tool,
+    input: (t.input ?? {}) as Record<string, unknown>,
+    isError: t.isError,
+  }))
+  return { text: formatAudit(auditCalls(calls), calls.length) }
+}
+
+async function runCost($: EngineInterface): Promise<Reply> {
+  const usage = await $.session.usage()
+  const ctx   = usage.context
+  return { text: `Context: ${ctx.tokens?.toLocaleString() ?? "?"} / ${ctx.window.toLocaleString()} tokens (${Math.round(ctx.percent ?? 0)}%)` }
+}
+
+async function runDoctor($: EngineInterface, e: Typed): Promise<Reply> {
+  const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
+  // exit 1 means a check failed; the report is on stdout all the same
+  return { text: (await tm($, ["doctor", ...args], await read($, hereRootAtom))).out }
+}
+
+async function runConfig($: EngineInterface, e: Typed): Promise<Reply> {
+  const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
+  const cfg  = await read($, configAtom)
+
+  // /tm-config — show all
+  if (args.length === 0) return { text: formatConfig(cfg, "/tm-config") }
+
+  // /tm-config <key> <value>
+  const [key, ...rest] = args
+  const raw = rest.join(" ")
+  if (!raw) return { text: `Usage: /tm-config <key> <value>\nKeys: ${Object.keys(CONFIG_DEFAULTS).join(", ")}` }
+
+  const set = setConfig(cfg, key, raw)
+  if (!set.ok) return { text: set.error }
+  const saved = await tm($, ["config", key, raw], await read($, hereRootAtom))
+  if (!saved.ok) return { text: saved.out }
+  update($, configAtom, () => set.cfg)
+  return { text: `✓ ${key} = ${set.value}  (saved to ${storePaths("~").configJson})` }
+}
+
+async function runSpec($: EngineInterface, e: Typed): Promise<Reply> {
+  await refresh($)
+  const id    = await read($, activeTaskId)
+  const title = await read($, activeTaskTitle)
+  const slug  = await read($, activeTaskSlug)
+  if (!id || !slug) return { text: "No active task — use /tm-attach <id> first" }
+
+  const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
+  if (args.length) return { text: (await tm($, ["spec", id, ...args], await read($, hereRootAtom))).out }
+
+  const spec = await loadSpec((p) => $.fs.read(p), await homeDir($), slug) ?? emptySpec(id, title)
+  const qs = spec.openQuestions.map((q, i) => `  ${i + 1}. ${q}`).join("\n")
+  return { text: `${id}: ${formatSpecStatus(spec)}\nGoal: ${spec.goal || "(not written yet)"}${qs ? `\nOpen questions:\n${qs}` : ""}` }
+}
+
+async function runNote($: EngineInterface, e: Typed): Promise<Reply> {
+  await refresh($)
+  const note = (e.args ?? "").trim()
+  if (!note) return { text: "Usage: /tm-note <text>" }
+
+  const id = await read($, activeTaskId)
+  if (!id) return { text: "No active task — use /tm-attach <id> first" }
+
+  return { text: (await tm($, ["note", "--", note], await read($, hereRootAtom), id)).out }
+}
+
+async function runCommand($: EngineInterface, name: string, e: Typed): Promise<Reply | null> {
+  switch (name) {
+    case "tm": return runHelp($)
+    case "tm-list": return runList($)
+    case "tm-new": return runNew($, e)
+    case "tm-status": return runStatus($)
+    case "tm-next": return runNext($)
+    case "tm-done": return runDone($)
+    case "tm-handoff": return runHandoff($)
+    case "tm-checkpoint": return runCheckpoint($, e)
+    case "tm-resume": return runResume($, e)
+    case "tm-switch": return runSwitch($, e)
+    case "tm-attach": return runAttach($, e)
+    case "tm-plan": return runPlan($, e)
+    case "tm-audit": return runAudit($)
+    case "tm-cost": return runCost($)
+    case "tm-doctor": return runDoctor($, e)
+    case "tm-config": return runConfig($, e)
+    case "tm-spec": return runSpec($, e)
+    case "tm-note": return runNote($, e)
+    default: return null
+  }
+}
+
+// A command pasted with a space or a line break before its slash: Claude Code takes it for text and the model would
+// act on it in its own way. Runs the command instead; null when the prompt is anything else.
+async function runTyped($: EngineInterface, prompt: string): Promise<string | null> {
+  const m = /^\s+\/(tm(?:-[a-z]+)?)(?:[ \t]+([^\n]*))?\s*$/.exec(prompt)
+  const name = m?.[1] ?? "", args = m?.[2]?.trim() ?? ""
+  const reply = name ? await runCommand($, name, { args }) : null
+  if (!reply) return null
+  // the model sees a real command's output; a switch clears the conversation, so nothing is left for it to see
+  if (name !== "tm-switch") {
+    const text = reply.context?.join("\n\n") ?? `The user ran /${name} ${args}. It printed:\n\n${reply.text}`
+    await $.session.append({ message: { type: "user", content: [{ type: "text", text }] } })
+  }
+  return reply.text
+}
+
 export const register: Register = (on, options) => {
 
   // plugin.json userConfig seeds defaults; ~/.tm/config.json (written by /tm-config) overrides them
@@ -320,6 +678,10 @@ export const register: Register = (on, options) => {
   // ── prompt.submit: block at blockAt% ─────────────────────────────────────
 
   on("prompt.submit", async ($, e, next) => {
+    const ran = e.command || e.isMeta || e.attachments?.length ? null : await runTyped($, e.text)
+    // shown as the reason, on one line: Claude Code replaces line breaks there
+    if (ran !== null) return { drop: `tm: ${ran.split("\n").map(l => l.trim()).filter(Boolean).join(" · ")}` }
+
     await refresh($)
     const blocked  = await read($, healthBlocked)
     const deferred = await read($, healthDeferred)
@@ -382,355 +744,26 @@ export const register: Register = (on, options) => {
     return result
   })
 
-  // ── /tm dispatcher ────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm" }, async ($, _e) => {
-    await refresh($)
-    const taskId = await read($, activeTaskId)
-    if (!taskId) return { text: helpText() }
-    const slug = await read($, activeTaskSlug)
-    const spec = slug ? await loadSpec((p) => $.fs.read(p), await homeDir($), slug) : null
-    return { text: helpText({
-      taskId,
-      taskTitle: await read($, activeTaskTitle),
-      steps: await read($, totalStepsN),
-      specStatus: spec ? specState(spec) : undefined,
-    }) }
-  })
-
-  // ── /tm list ──────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-list" }, async ($, _e) => {
-    const idx  = await loadIndex((p) => $.fs.read(p), await homeDir($))
-    if (!idx.tasks.length) return { text: "No tasks. Use /tm-new <title> to create one." }
-    const lines = idx.tasks.map(t => {
-      const marker = t.status === "active" ? "▶" : t.status === "done" ? "✓" : "○"
-      const bar = "█".repeat(Math.round((t.activeStep / t.totalSteps) * 5)) +
-                  "░".repeat(5 - Math.round((t.activeStep / t.totalSteps) * 5))
-      return `${marker} ${t.id}  ${bar} ${t.activeStep}/${t.totalSteps}  ${t.title}`
-    })
-    return { text: lines.join("\n") }
-  })
-
-  // ── /tm new ───────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-new" }, async ($, e) => {
-    const title = e.args?.trim()
-    if (!title) return { text: "Usage: /tm-new <task title>" }
-
-    const root = await read($, hereRootAtom)
-    const made = await tm($, ["new", "--from-stdin"], root, undefined, JSON.stringify({ title, steps: [], draft: true }))
-    const id = made.ok ? /✓ (TM-\d+):/.exec(made.out)?.[1] : undefined
-    if (!id) return { text: made.out }
-    const found = findTask(await loadIndex((p) => $.fs.read(p), await homeDir($)), id)
-    const slug = found.ok ? found.entry.slug : ""
-    update($, projectRootAtom, () => root)
-
-    update($, activeTaskId,    () => id)
-    update($, activeTaskSlug,  () => slug)
-    update($, activeTaskTitle, () => title)
-    update($, activeStepN,     () => 0)
-    update($, totalStepsN,     () => 0)
-    update($, stepTitle,       () => "")
-
-    return { text: `Created ${id}: ${title} (draft spec, stop line pr)\n\nNext: /tm-plan to propose the steps and open questions (add notes after it to steer the plan).` }
-  })
-
-  // ── /tm status ────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-status" }, async ($, _e) => {
-    await refresh($)
-    const id     = await read($, activeTaskId)
-    const title  = await read($, activeTaskTitle)
-    const step   = await read($, activeStepN)
-    const total  = await read($, totalStepsN)
-    const stitle = await read($, stepTitle)
-    const pct    = await read($, contextPct)
-    if (!id) return { text: "No active task. Use /tm-new <title>." }
-    const slug = await read($, activeTaskSlug)
-    const spec = slug ? await loadSpec((p) => $.fs.read(p), await homeDir($), slug) : null
-    const auto = effectiveAutonomy(spec, (await read($, configAtom)).autonomy)
-    const specLine = spec ? `\n${formatSpecStatus(spec)}` : ""
-    const autoLine = `\nAutonomy: ${auto}`
-    return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}${specLine}\nContext: ${pct}%${autoLine}` }
-  })
-
-  // ── /tm next ──────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-next" }, async ($, _e) => {
-    await refresh($)
-    const slug = await read($, activeTaskSlug)
-    if (!slug) return { text: "No active task." }
-    // the CLI answers: it also knows what other tasks in this checkout are doing
-    return { text: (await tm($, ["next"], await read($, hereRootAtom), await read($, activeTaskId))).out }
-  })
-
-  // ── /tm done ──────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-done" }, async ($, _e) => {
-    await refresh($)
-    const root = await read($, projectRootAtom)
-    const slug = await read($, activeTaskSlug)
-    if (!slug) return { text: "No active task." }
-
-    const home = await homeDir($)
-    const task = await loadTask((p) => $.fs.read(p), home, slug)
-    if (!task) return { text: "Task file not found." }
-
-    const cfg0 = await read($, configAtom)
-    const auto = effectiveAutonomy(await loadSpec((p) => $.fs.read(p), home, slug), cfg0.autonomy)
-    if (auto !== "guided") {
-      return { text: `Autonomy is ${auto}: close steps with \`tm done --evidence <file|->\` so checks re-run and every acceptance item has proof.` }
-    }
-
-    const id    = await read($, activeTaskId)
-    const stepN = await read($, activeStepN)
-    const { written, asOf } = await forkHandoff($, id, slug, stepN, true)
-    const done = await tm($, ["done", "--handoff-stdin", "--as-of", asOf], await read($, hereRootAtom), id, written)
-    if (!done.ok) return { text: done.out }
-    const handoff = done.out.split("\n")[0]
-    const updated = await loadTask((p) => $.fs.read(p), home, slug)
-    if (!updated) return { text: done.out }
-
-    const nextStep = updated.steps.find(s => s.status === "active")
-    update($, activeStepN, () => updated.activeStep)
-    update($, stepTitle,   () => nextStep?.title ?? "")
-
-    if (updated.status === "done") {
-      let extra = ""
-      const cfg = await read($, configAtom)
-      if (task.ghIssue && cfg.ghIssues === true) {
-        try {
-          const { exitCode } = await $.process.run(["gh", "issue", "close", String(task.ghIssue)], { cwd: expandHome(task.projectRoot, home) || root })
-          extra = exitCode === 0 ? `\nGH issue #${task.ghIssue} closed.` : ""
-        } catch { /* gh not available */ }
-      }
-      return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}\n${handoff}` }
-    }
-    return { text: `✓ Step ${task.activeStep} done.\nNext: step ${updated.activeStep}/${updated.steps.length} — ${nextStep?.title}\n${handoff}` }
-  })
-
-  // ── /tm handoff ───────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-handoff" }, async ($, _e) => {
-    await refresh($)
-    const slug  = await read($, activeTaskSlug)
-    const id    = await read($, activeTaskId)
-    const stepN = await read($, activeStepN)
-    if (!slug || !id) return { text: "No active task." }
-    const { ok, text } = await doWriteHandoff($, slug, id, stepN)
-    if (!ok) return { text }
-    return { text: `${text}\n${taskPaths("~", slug).handoffMd}` }
-  })
-
-  // ── /tm checkpoint ───────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-checkpoint" }, async ($, e) => {
-    await refresh($)
-    const line = (e.args ?? "").trim()
-    if (!line) return { text: "Usage: /tm-checkpoint <one line on what changed>" }
-    const id = await read($, activeTaskId)
-    if (!id) return { text: "No active task — use /tm-resume <id> first" }
-    const { written, asOf } = await forkHandoff($, id, await read($, activeTaskSlug), await read($, activeStepN))
-    const r = await tm($, ["checkpoint", id, "--handoff-stdin", "--as-of", asOf, "--", line], await read($, hereRootAtom), undefined, written)
-    return { text: r.ok ? r.out : `Checkpoint not saved: ${r.out}` }
-  })
-
-  // ── /tm resume ───────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-resume" }, async ($, e) => {
-    await refresh($)
-    const target = e.args?.trim() || await read($, activeTaskId)
-    if (!target) return { text: "Usage: /tm-resume <task-id>" }
-    const r = await resumeTask($, target)
-    if (!r.ok) return { text: `Not resumed: ${r.text}` }
-    return { text: r.text, isTextDisplayOnly: true, context: [r.context] }
-  })
-
-  // ── /tm switch ───────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-switch" }, async ($, e) => {
-    await refresh($)
-    const targetId = e.args?.trim()
-    if (!targetId) return { text: "Usage: /tm-switch <task-id>" }
-
-    const home = await homeDir($)
-    const found = findTask(await loadIndex((p) => $.fs.read(p), home), targetId)
-    if (!found.ok) return { text: found.error ?? `Task not found: ${targetId}. Run /tm-list to see tasks.` }
-    const { entry } = found
-
-    const currentId = await read($, activeTaskId)
-    if (currentId === entry.id) return { text: `${entry.id} is already active.` }
-    if ((await loadTask((p) => $.fs.read(p), home, entry.slug))?.status === "done") return { text: `${entry.id} is done and cannot be switched to; read it with tm show ${entry.id}` }
-
-    // Write handoff for current task
-    let handoff = "No handoff written"
-    if (currentId) {
-      const curSlug  = await read($, activeTaskSlug)
-      const curStepN = await read($, activeStepN)
-      if (curSlug) {
-        const r = await doWriteHandoff($, curSlug, currentId, curStepN)
-        if (!r.ok) return { text: `${r.text}\nStill on ${currentId}.` }
-        handoff = r.text
-      }
-    }
-
-    // /clear waits for the turn this command holds, so it runs once the reply is out. It drops the task; then the new
-    // one is resumed. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
-    // A failed clear leaves the session on its old task.
-    $.clock.after(0, () => {
-      void (async () => {
-        await $.command.run({ command: "clear" })
-        const r = await resumeTask($, entry.id)
-        if (!r.ok) throw new Error(r.text)
-        await $.session.append({ message: { type: "user", content: [{ type: "text", text: r.context }] } })
-        await $.session.append({ message: { type: "system", content: [{ type: "text", text: r.text }] } })
-      })().catch((err: unknown) =>
-        $.ui.toast(`switch to ${entry.id} failed: ${err instanceof Error ? err.message : err}. Run /clear, then /tm-resume ${entry.id}`, { place: "bar", key: "tm-active" }))
-    })
-    return { text: `${currentId ? `${currentId}: ${handoff}\n` : ""}Switching to ${entry.id}: ${entry.title}. The conversation is cleared, then the task is resumed here.` }
-  })
-
-  // ── /tm attach ───────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-attach" }, async ($, e) => {
-    const targetId = e.args?.trim()
-    if (!targetId) return { text: "Usage: /tm-attach <task-id>" }
-
-    const home = await homeDir($)
-    const here = await read($, hereRootAtom)
-    const found = findTask(await loadIndex((p) => $.fs.read(p), home), targetId)
-    if (!found.ok) return { text: found.error ?? `Task not found: ${targetId}` }
-    const { entry } = found
-    const entryRoot = expandHome(entry.projectRoot, home) || here
-
-    // a finished task cannot be attached: the CLI says so
-    const attached = await tm($, ["attach", entry.id], here)
-    if (!attached.ok) return { text: attached.out }
-    // also update projectRootAtom so subsequent commands work
-    update($, projectRootAtom, () => entryRoot)
-
-    const task = await loadTask((p) => $.fs.read(p), home, entry.slug)
-    if (task) {
-      await showTask($, task)
-      if (!(await read($, paneOpen))) {
-        await $.ui.open({ id: "tm-pane", title: `tm: ${task.id}` })
-        update($, paneOpen, () => true)
-      }
-      const step = task.steps.find(s => s.n === task.activeStep)
-      // persistent bar toast — visible on mobile where AbovePrompt band isn't shown
-      await $.ui.toast(`${task.id} · ${task.activeStep}/${task.steps.length} · ${step?.title ?? ""}`, { place: "bar", key: "tm-active" })
-      return { text: `Attached to ${task.id}: ${task.title}\nStep ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}` }
-    }
-
-    return { text: `Attached to ${entry.id} (task.md not found in the store)` }
-  })
-
-  // ── /tm plan ──────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-plan" }, async ($, e) => {
-    await refresh($)
-    const id    = await read($, activeTaskId)
-    const title = await read($, activeTaskTitle)
-    const slug  = await read($, activeTaskSlug)
-
-    // allow overriding the target task via arg
-    const targetId = e.args?.trim() || id
-    if (!targetId) return { text: "No active task. Use /tm-new <title> first." }
-
-    const task = slug ? await loadTask((p) => $.fs.read(p), await homeDir($), slug) : null
-
-    const USER = planRequest(targetId, title, task?.steps ?? [], e.args ?? "", await read($, configAtom))
-
-    $.ui.toast("step-planner running…", { key: "tm-plan", place: "bar" })
-
-    const r = await $.model.complete({ model: "sonnet", system: PLAN_SYSTEM, prompt: USER })
-
-    if (!r.isAnswered) return { text: `step-planner failed: ${r.reason}` }
-
-    return { text: `${r.text}\n\n---\nReply "approve" (or say what to change). Claude then saves it with \`tm plan ${targetId} --from-stdin\`: JSON {"steps": [{title, body, deps, owns, checks, gate, kind, agent, model, effort}], "goal": "...", "openQuestions": ["..."]}. Then /tm-spec to review and approve.` }
-  })
-
-  // ── /tm audit ─────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-audit" }, async ($, _e) => {
-    const messages = await $.session.messages()
-    const calls = messages.flatMap(m => m.toolUses).map((t): AuditCall => ({
-      name: t.tool,
-      input: (t.input ?? {}) as Record<string, unknown>,
-      isError: t.isError,
-    }))
-    return { text: formatAudit(auditCalls(calls), calls.length) }
-  })
-
-  // ── /tm cost ──────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-cost" }, async ($, _e) => {
-    const usage = await $.session.usage()
-    const ctx   = usage.context
-    return { text: `Context: ${ctx.tokens?.toLocaleString() ?? "?"} / ${ctx.window.toLocaleString()} tokens (${Math.round(ctx.percent ?? 0)}%)` }
-  })
-
-  // ── /tm-doctor ────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-doctor" }, async ($, e) => {
-    const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
-    // exit 1 means a check failed; the report is on stdout all the same
-    return { text: (await tm($, ["doctor", ...args], await read($, hereRootAtom))).out }
-  })
-
-  // ── /tm-config ────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-config" }, async ($, e) => {
-    const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
-    const cfg  = await read($, configAtom)
-
-    // /tm-config — show all
-    if (args.length === 0) return { text: formatConfig(cfg, "/tm-config") }
-
-    // /tm-config <key> <value>
-    const [key, ...rest] = args
-    const raw = rest.join(" ")
-    if (!raw) return { text: `Usage: /tm-config <key> <value>\nKeys: ${Object.keys(CONFIG_DEFAULTS).join(", ")}` }
-
-    const set = setConfig(cfg, key, raw)
-    if (!set.ok) return { text: set.error }
-    const saved = await tm($, ["config", key, raw], await read($, hereRootAtom))
-    if (!saved.ok) return { text: saved.out }
-    update($, configAtom, () => set.cfg)
-    return { text: `✓ ${key} = ${set.value}  (saved to ${storePaths("~").configJson})` }
-  })
-
-  // ── /tm-spec ──────────────────────────────────────────────────────────────
-  // Open questions hold only unanswered items: an answer moves into Decisions and the rest renumber.
-
-  on("command.run", { command: "tm-spec" }, async ($, e) => {
-    await refresh($)
-    const id    = await read($, activeTaskId)
-    const title = await read($, activeTaskTitle)
-    const slug  = await read($, activeTaskSlug)
-    if (!id || !slug) return { text: "No active task — use /tm-attach <id> first" }
-
-    const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
-    if (args.length) return { text: (await tm($, ["spec", id, ...args], await read($, hereRootAtom))).out }
-
-    const spec = await loadSpec((p) => $.fs.read(p), await homeDir($), slug) ?? emptySpec(id, title)
-    const qs = spec.openQuestions.map((q, i) => `  ${i + 1}. ${q}`).join("\n")
-    return { text: `${id}: ${formatSpecStatus(spec)}\nGoal: ${spec.goal || "(not written yet)"}${qs ? `\nOpen questions:\n${qs}` : ""}` }
-  })
-
-  // ── /tm-note ──────────────────────────────────────────────────────────────
-
-  on("command.run", { command: "tm-note" }, async ($, e) => {
-    await refresh($)
-    const note = (e.args ?? "").trim()
-    if (!note) return { text: "Usage: /tm-note <text>" }
-
-    const id = await read($, activeTaskId)
-    if (!id) return { text: "No active task — use /tm-attach <id> first" }
-
-    return { text: (await tm($, ["note", "--", note], await read($, hereRootAtom), id)).out }
-  })
+  // ── Commands ──────────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm" }, ($) => runHelp($))
+  on("command.run", { command: "tm-list" }, ($) => runList($))
+  on("command.run", { command: "tm-new" }, ($, e) => runNew($, e))
+  on("command.run", { command: "tm-status" }, ($) => runStatus($))
+  on("command.run", { command: "tm-next" }, ($) => runNext($))
+  on("command.run", { command: "tm-done" }, ($) => runDone($))
+  on("command.run", { command: "tm-handoff" }, ($) => runHandoff($))
+  on("command.run", { command: "tm-checkpoint" }, ($, e) => runCheckpoint($, e))
+  on("command.run", { command: "tm-resume" }, ($, e) => runResume($, e))
+  on("command.run", { command: "tm-switch" }, ($, e) => runSwitch($, e))
+  on("command.run", { command: "tm-attach" }, ($, e) => runAttach($, e))
+  on("command.run", { command: "tm-plan" }, ($, e) => runPlan($, e))
+  on("command.run", { command: "tm-audit" }, ($) => runAudit($))
+  on("command.run", { command: "tm-cost" }, ($) => runCost($))
+  on("command.run", { command: "tm-doctor" }, ($, e) => runDoctor($, e))
+  on("command.run", { command: "tm-config" }, ($, e) => runConfig($, e))
+  on("command.run", { command: "tm-spec" }, ($, e) => runSpec($, e))
+  on("command.run", { command: "tm-note" }, ($, e) => runNote($, e))
 
   // ── Pane ──────────────────────────────────────────────────────────────────
 

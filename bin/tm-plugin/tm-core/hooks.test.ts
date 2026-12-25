@@ -121,7 +121,7 @@ out.finished = [(await command("tm-switch", s, "TM-003")).text, s.later === unde
 out.reply = [(await command("tm-switch", s, "TM-002")).text, s.ran.length, task(s)]
 await s.later()
 await s.idle()
-out.after = [task(s), pointers(), s.ran.map(c => c.command), s.rows]
+out.after = [task(s), pointers(), s.ran.map(c => c.command), [...s.rows]]
 s.answer = async () => { throw new Error("busy") }
 s.toasts.length = 0
 await command("tm-switch", s, "TM-001")
@@ -130,6 +130,16 @@ await s.idle()
 out.failed = [task(s), pointers().s2, s.toasts.slice(-1)]
 await fire("classic.SessionStart", s, { source: "compact", session_id: "s2" })
 out.compact = task(s)
+// as pasted from a phone: the slash is not the first character
+s.rows.length = 0
+out.pasted = [await fire("prompt.submit", s, { text: "\\n/tm-status" }), s.rows.map(r => r.content[0].text)]
+out.text = []
+for (const text of ["\\n/tm-nope", "/tm-status", "see /tm-status", "\\n/tm-note a\\nsecond line"]) out.text.push(await fire("prompt.submit", s, { text }))
+s.answer = async () => { s.state.clear(); s.sid = "s3"; await fire("classic.SessionStart", s, { source: "clear", session_id: "s3" }) }
+out.pastedSwitch = (await fire("prompt.submit", s, { text: "\\n/tm-switch TM-001 " })).drop
+await s.later()
+await s.idle()
+out.switched = task(s)
 console.log(JSON.stringify(out))
 `
 
@@ -244,6 +254,11 @@ Deno.test("[hooks] /tm-switch clears and resumes the other task; a failed clear 
   assert(forClaude.content[0].text.includes("# Task TM-002") && shown.content[0].text.startsWith("Task TM-002"), shown.content[0].text)
   assertEquals(out.failed, ["TM-002", "TM-002", ["switch to TM-001 failed: busy. Run /clear, then /tm-resume TM-001"]])
   assertEquals(out.compact, "TM-002")
+  assert(out.pasted[0].drop.startsWith("tm: TM-002: Two · Step 1/1"), JSON.stringify(out.pasted))
+  assert(out.pasted[1].length === 1 && out.pasted[1][0].startsWith("The user ran /tm-status"), out.pasted[1][0])
+  assertEquals(out.text, [{}, {}, {}, {}])
+  assert(out.pastedSwitch.includes("Switching to TM-001"), out.pastedSwitch)
+  assertEquals(out.switched, "TM-001")
 })
 
 // Claude Code refuses a whole plugin for rules no type check knows, such as where $ may be passed
