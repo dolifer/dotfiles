@@ -30,6 +30,7 @@ brew "btop"    # process, CPU, memory, disk and network monitor
 brew "dust"    # which folders are eating the disk
 brew "xh"      # friendly HTTP client for quick API calls
 brew "deno"    # builds and tests the tm CLI (scripts/tm-plugin.sh)
+brew "gitversion"  # semver of tm from git tags and commits (GitVersion.yml)
 brew "node"    # npm, which installs Claude Code (install.sh)
 
 # ------------------------------------------------------------------------------

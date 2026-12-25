@@ -1,6 +1,5 @@
 {
   "name": "tm",
-  "version": "0.2.0",
   "description": "Task manager: step tracking, handoffs, session health, ADHD mode",
   "license": "MIT",
   "userConfig": {

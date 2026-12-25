@@ -38,6 +38,8 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   serve:      ["", "local dashboard on port 7373"],
   token:      ["", "print the serve token"],
   analyse:    ["[<task-id>]", "session efficiency report (also: analyze)"],
+  version:    ["", "version of this tm, from git (also: --version, -v)"],
+  update:     ["", "get the newest dotfiles, rebuild tm and refresh the Claude, Codex and Copilot parts"],
   completion: ["zsh|bash|fish", "shell completion script"],
   help:       ["[<command>]", "this help (also: --help, -h, -?, '/?')"],
 }
