@@ -3,8 +3,8 @@ import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
 import { buildInfo, UPDATE_SCRIPT, versionLine } from "./build.ts"
 
 Deno.test("[build] version line: the git version when built, 'from source' otherwise", () => {
-  const b = buildInfo(() => '{"version":"0.3.7+abc123","date":"2026-01-31","clone":"/c"}')
-  assertStringIncludes(versionLine(b), "tm 0.3.7+abc123 2026-01-31 (deno ")
+  const b = buildInfo(() => '{"version":"0.3.1-7+abc123","date":"2026-01-31","clone":"/c"}')
+  assertStringIncludes(versionLine(b), "tm 0.3.1-7+abc123 2026-01-31 (deno ")
   for (const bad of [null, "", "{}", "nope"]) assertStringIncludes(versionLine(buildInfo(() => bad)), "tm from source")
 })
 

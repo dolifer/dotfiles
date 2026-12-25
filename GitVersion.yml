@@ -1,0 +1,5 @@
+# The version of tm (scripts/tm-plugin.sh). A tag vX.Y.Z on main is a release; commits after it are
+# X.Y.(Z+1)-<n>. "+semver: minor" or "+semver: major" in a commit message raises that part instead.
+workflow: GitHubFlow/v1
+calculation:
+  next-version: 0.3.0   # used until the first tag

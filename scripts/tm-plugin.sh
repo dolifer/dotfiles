@@ -24,9 +24,18 @@ if ! command -v deno > /dev/null 2>&1; then
 fi
 
 mkdir -p "$HOME/.local/bin"
-# The version comes from git, as tm ships as sources: 0.3.<number of commits>+<commit>, so a newer one is higher
+# tm ships as sources, so its version is worked out here: GitVersion reads the tags and commit messages (GitVersion.yml)
 COMMIT="$(git -C "$DOTFILES" rev-parse --short=12 HEAD)"
-VERSION="0.3.$(git -C "$DOTFILES" rev-list --count HEAD)+$COMMIT"
+SEMVER=""
+if command -v gitversion > /dev/null 2>&1; then
+  SEMVER="$(DO_NOT_TRACK=1 gitversion "$DOTFILES" --no-fetch --no-cache --output json --show-variable SemVer 2>/dev/null)" || SEMVER=""
+fi
+if [[ ! $SEMVER =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "GitVersion is missing or failed, using git describe for the version (brew install gitversion)" >&2
+  SEMVER="$(git -C "$DOTFILES" describe --tags --match 'v[0-9]*' HEAD 2>/dev/null || echo v0.0.0)"
+  SEMVER="${SEMVER#v}"
+fi
+VERSION="$SEMVER+$COMMIT"
 EDITED=""
 if [[ -n "$(git -C "$DOTFILES" status --porcelain -- bin)" ]]; then EDITED=".edits"; fi
 json_escape() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
