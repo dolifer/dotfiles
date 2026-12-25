@@ -25,7 +25,7 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   audit:      ["[--session <id>]", "wasteful tool calls in this session"],
   cost:       ["[--session <id>]", "context tokens used by this session"],
   switch:     ["<task-id>", "pause the active task and activate another"],
-  attach:     ["<task-id>", "work on a task from another session or repo"],
+  attach:     ["<task-id>", "make a task this session's current one"],
   worktree:   ["<task-id>", "create a git worktree for a task"],
   context:    ['"<note>"', "add a note to the task's context"],
   note:       ['"<note>"', "add a note to the active step"],
@@ -55,7 +55,10 @@ function commandHelp(name: string): string {
 
 function overview(): string {
   const rows = Object.entries(COMMANDS).map(([name, [, what]]) => `  ${name.padEnd(12)}${what}`)
-  return ["tm — task manager", "Usage: tm <command> [args]   (tm help <command> for its arguments)", "", ...rows].join("\n")
+  return ["tm — task manager", "Usage: tm <command> [args]   (tm help <command> for its arguments)", "", ...rows, "",
+    "Which task: each Claude or Codex session holds its own (new, attach, switch, worktree). --task <id>",
+    "names one for a single command. Without a session nothing is assumed: pick from the list, pass --task,",
+    "or run tm inside a tm worktree that only one open task uses."].join("\n")
 }
 
 // The help to print for these CLI args, or null when they ask for no help.

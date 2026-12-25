@@ -39,7 +39,9 @@ const SPEC = `Spec
 const TASKS = `Tasks
   /tm-list                        all tasks with progress
   /tm-attach <id>                 work on a task from another session or repo
-  /tm-switch <id>                 hand off, compact, switch to another task`
+  /tm-switch <id>                 hand off, compact, switch to another task
+  Each session holds its own task; finishing a task releases it everywhere.
+  In a terminal: tm <command> --task <id>`
 
 const MORE = `More
   /tm-config [key] [value]        settings (autonomy, adhdMode, workRules, ...)

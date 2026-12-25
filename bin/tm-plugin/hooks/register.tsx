@@ -16,6 +16,7 @@ import { CONFIG_DEFAULTS, configFromPluginOptions, formatConfig, setConfig } fro
 import type { TmConfig } from "../tm-core/config"
 import { PLAN_SYSTEM, planRequest } from "../tm-core/plan"
 import { findTask } from "../tm-core/registry"
+import { worktreeTask } from "../tm-core/current"
 import { handoffPrompt } from "../tm-core/handoff"
 import type { Task, StepDetail, Spec, Autonomy } from "../tm-core/types"
 
@@ -129,7 +130,7 @@ function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null,
 
 const homeDir = async ($: EngineInterface) => (await $.env.get("HOME")) ?? ""
 
-// This session's id, as its hooks and shell commands get it; empty means the shared files
+// This session's id, as its hooks and shell commands get it; without one the session holds no task
 const sessionId = async ($: EngineInterface) =>
   (await $.process.hookEnv().catch((): Record<string, string> => ({}))).CLAUDE_CODE_SESSION_ID ||
   (await $.env.get("CLAUDE_CODE_SESSION_ID")) || (await $.env.get("CLAUDE_SESSION_ID")) || ""
@@ -156,6 +157,30 @@ async function doWriteHandoff($: EngineInterface, slug: string, id: string, step
   return { ok: r.ok, text: r.ok ? r.out.split("\n")[0] : `Handoff not written: ${r.out}` }
 }
 
+// The pane and prompt show this task, or none
+async function showTask($: EngineInterface, task: Task | null) {
+  const home = await homeDir($)
+  if (task) update($, projectRootAtom, (old) => expandHome(task.projectRoot, home) || old)
+  update($, activeTaskId,    () => task?.id ?? "")
+  update($, activeTaskSlug,  () => task?.slug ?? "")
+  update($, activeTaskTitle, () => task?.title ?? "")
+  update($, activeStepN,     () => task?.activeStep ?? 0)
+  update($, totalStepsN,     () => task?.steps.length ?? 0)
+  update($, stepTitle,       () => task?.steps.find(s => s.n === task.activeStep)?.title ?? "")
+}
+
+// The session's pointer decides: another session may have finished the task, or this one attached another
+async function refresh($: EngineInterface, sid?: string) {
+  try {
+    const id = sid || await sessionId($)
+    if (!id) return
+    const task = await resolveActiveTask((p) => $.fs.read(p), await homeDir($), id)
+    const had = await read($, activeTaskId)
+    await showTask($, task)
+    if (had && !task) await $.ui.toast(`${had} is finished or detached: this session has no task`, { place: "bar", key: "tm-active" })
+  } catch { /* an unreadable store keeps what is shown */ }
+}
+
 const configAtom = atom({ plugin: "tm", key: "config" } as const, CONFIG_DEFAULTS)
 
 // Only the keys saved by /tm-config, so they can override the plugin options.
@@ -174,6 +199,7 @@ export const register: Register = (on, options) => {
 
   // plugin.json userConfig seeds defaults; ~/.tm/config.json (written by /tm-config) overrides them
   const seed = configFromPluginOptions(options)
+  let cleared = ""  // the session a /clear just ended
 
   // ── session.start ─────────────────────────────────────────────────────────
 
@@ -188,18 +214,23 @@ export const register: Register = (on, options) => {
     const fileCfg = await loadConfig((p) => $.fs.read(p), home)
     update($, configAtom, () => ({ ...seed, ...fileCfg }))
 
-    const task = await resolveActiveTask((p) => $.fs.read(p), root, home, await sessionId($))
+    const sid = await sessionId($)
+    let task = await resolveActiveTask((p) => $.fs.read(p), home, sid)
+    // a new session in a `tm worktree` folder starts on its task; a resumed one keeps what it had
+    if (!task && sid && !(await $.session.turns().catch(() => 0))) {
+      const idx = await loadIndex((p) => $.fs.read(p), home).catch(() => null)
+      const mine = idx && worktreeTask(idx.tasks, cwd, home)
+      if (mine) {
+        const attached = await tm($, ["attach", mine.id], cwd)
+        if (attached.ok) task = await resolveActiveTask((p) => $.fs.read(p), home, sid)
+        else await $.ui.toast(`${mine.id} not attached: ${attached.out}`, { place: "bar", key: "tm-active" })
+      }
+    }
     if (task) {
-      update($, projectRootAtom, () => expandHome(task.projectRoot, home) || root)
-      update($, activeTaskId,    () => task.id)
-      update($, activeTaskSlug,  () => task.slug)
-      update($, activeTaskTitle, () => task.title)
-      update($, activeStepN,     () => task.activeStep)
-      update($, totalStepsN,     () => task.steps.length)
-      const sTitle = task.steps.find(s => s.n === task.activeStep)?.title ?? ""
-      update($, stepTitle, () => sTitle)
+      await showTask($, task)
       await $.ui.open({ id: "tm-pane", title: `tm: ${task.id}` })
       update($, paneOpen, () => true)
+      const sTitle = task.steps.find(s => s.n === task!.activeStep)?.title ?? ""
       await $.ui.toast(`${task.id} · ${task.activeStep}/${task.steps.length} · ${sTitle}`, { place: "bar", key: "tm-active" })
     }
 
@@ -261,6 +292,7 @@ export const register: Register = (on, options) => {
   // ── prompt.submit: block at blockAt% ─────────────────────────────────────
 
   on("prompt.submit", async ($, e, next) => {
+    await refresh($)
     const blocked  = await read($, healthBlocked)
     const deferred = await read($, healthDeferred)
 
@@ -296,6 +328,7 @@ export const register: Register = (on, options) => {
 
   on("turn.complete", async ($, e, next) => {
     const result = await next(e)
+    await refresh($)
     const usage = await $.session.usage()
     const pct   = Math.round(usage.context.percent ?? 0)
     update($, contextPct, () => pct)
@@ -324,6 +357,7 @@ export const register: Register = (on, options) => {
   // ── /tm dispatcher ────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm" }, async ($, _e) => {
+    await refresh($)
     const taskId = await read($, activeTaskId)
     if (!taskId) return { text: helpText() }
     const slug = await read($, activeTaskSlug)
@@ -377,6 +411,7 @@ export const register: Register = (on, options) => {
   // ── /tm status ────────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-status" }, async ($, _e) => {
+    await refresh($)
     const id     = await read($, activeTaskId)
     const title  = await read($, activeTaskTitle)
     const step   = await read($, activeStepN)
@@ -395,6 +430,7 @@ export const register: Register = (on, options) => {
   // ── /tm next ──────────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-next" }, async ($, _e) => {
+    await refresh($)
     const slug = await read($, activeTaskSlug)
     if (!slug) return { text: "No active task." }
     const read_ = (p: string) => $.fs.read(p)
@@ -409,6 +445,7 @@ export const register: Register = (on, options) => {
   // ── /tm done ──────────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-done" }, async ($, _e) => {
+    await refresh($)
     const root = await read($, projectRootAtom)
     const slug = await read($, activeTaskSlug)
     if (!slug) return { text: "No active task." }
@@ -453,6 +490,7 @@ export const register: Register = (on, options) => {
   // ── /tm handoff ───────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-handoff" }, async ($, _e) => {
+    await refresh($)
     const slug  = await read($, activeTaskSlug)
     const id    = await read($, activeTaskId)
     const stepN = await read($, activeStepN)
@@ -465,6 +503,7 @@ export const register: Register = (on, options) => {
   // ── /tm switch ───────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-switch" }, async ($, e) => {
+    await refresh($)
     const targetId = e.args?.trim()
     if (!targetId) return { text: "Usage: /tm-switch <task-id>" }
 
@@ -498,18 +537,8 @@ export const register: Register = (on, options) => {
       instructions: `Switching to task ${entry.id}: ${entry.title}. Step ${entry.activeStep}/${entry.totalSteps} is active. Read ${taskPaths(home, entry.slug).taskMd} and handoff.md to resume.`,
     })
 
-    // Update state to new task (session.start will re-load on next session,
-    // but we update state now so the pane reflects the switch immediately)
-    const newTask = await loadTask((p) => $.fs.read(p), home, entry.slug)
-    if (newTask) {
-      update($, projectRootAtom, () => expandHome(newTask.projectRoot, home) || root)
-      update($, activeTaskId,    () => newTask.id)
-      update($, activeTaskSlug,  () => newTask.slug)
-      update($, activeTaskTitle, () => newTask.title)
-      update($, activeStepN,     () => newTask.activeStep)
-      update($, totalStepsN,     () => newTask.steps.length)
-      update($, stepTitle,       () => newTask.steps.find(s => s.n === newTask.activeStep)?.title ?? "")
-    }
+    // Show the new task straight away
+    await refresh($)
 
     return { text: `Switched to ${entry.id}: ${entry.title}\n${handoff}. Session compacted.\nStep ${entry.activeStep}/${entry.totalSteps} active.` }
   })
@@ -527,6 +556,7 @@ export const register: Register = (on, options) => {
     const { entry } = found
     const entryRoot = expandHome(entry.projectRoot, home) || here
 
+    // a finished task cannot be attached: the CLI says so
     const attached = await tm($, ["attach", entry.id], here)
     if (!attached.ok) return { text: attached.out }
     // also update projectRootAtom so subsequent commands work
@@ -534,12 +564,7 @@ export const register: Register = (on, options) => {
 
     const task = await loadTask((p) => $.fs.read(p), home, entry.slug)
     if (task) {
-      update($, activeTaskId,    () => task.id)
-      update($, activeTaskSlug,  () => task.slug)
-      update($, activeTaskTitle, () => task.title)
-      update($, activeStepN,     () => task.activeStep)
-      update($, totalStepsN,     () => task.steps.length)
-      update($, stepTitle,       () => task.steps.find(s => s.n === task.activeStep)?.title ?? "")
+      await showTask($, task)
       if (!(await read($, paneOpen))) {
         await $.ui.open({ id: "tm-pane", title: `tm: ${task.id}` })
         update($, paneOpen, () => true)
@@ -556,6 +581,7 @@ export const register: Register = (on, options) => {
   // ── /tm plan ──────────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-plan" }, async ($, e) => {
+    await refresh($)
     const id    = await read($, activeTaskId)
     const title = await read($, activeTaskTitle)
     const slug  = await read($, activeTaskSlug)
@@ -600,12 +626,9 @@ export const register: Register = (on, options) => {
   // ── /tm-doctor ────────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-doctor" }, async ($, e) => {
-    const root = await read($, projectRootAtom)
     const args = (e.args ?? "").trim().split(/\s+/).filter(Boolean)
-    try {
-      const r = await $.process.run(["tm", "doctor", ...args], { cwd: root })
-      return { text: String((r as { stdout?: string }).stdout ?? "").trim() || "Run `tm doctor` in a terminal for the report" }
-    } catch { return { text: "tm is not on PATH: run `tm doctor` from a terminal" } }
+    // exit 1 means a check failed; the report is on stdout all the same
+    return { text: (await tm($, ["doctor", ...args], await read($, hereRootAtom))).out }
   })
 
   // ── /tm-config ────────────────────────────────────────────────────────────
@@ -634,6 +657,7 @@ export const register: Register = (on, options) => {
   // Open questions hold only unanswered items: an answer moves into Decisions and the rest renumber.
 
   on("command.run", { command: "tm-spec" }, async ($, e) => {
+    await refresh($)
     const id    = await read($, activeTaskId)
     const title = await read($, activeTaskTitle)
     const slug  = await read($, activeTaskSlug)
@@ -650,13 +674,14 @@ export const register: Register = (on, options) => {
   // ── /tm-note ──────────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-note" }, async ($, e) => {
+    await refresh($)
     const note = (e.args ?? "").trim()
     if (!note) return { text: "Usage: /tm-note <text>" }
 
     const id = await read($, activeTaskId)
     if (!id) return { text: "No active task — use /tm-attach <id> first" }
 
-    return { text: (await tm($, ["note", note], await read($, hereRootAtom), id)).out }
+    return { text: (await tm($, ["note", "--", note], await read($, hereRootAtom), id)).out }
   })
 
   // ── Pane ──────────────────────────────────────────────────────────────────
@@ -723,19 +748,27 @@ export const register: Register = (on, options) => {
     )
   })
 
-  // ── Smart clear: auto-handoff before /clear ───────────────────────────────
+  // ── /clear and /resume: the session id changes, and no session.start follows ──
 
-  on("session.load", ($, e, next) => {
-    // `{ messages: [] }` is a /clear; skip non-clear loads
-    if (!Array.isArray(e.messages) || e.messages.length > 0) return next(e)
+  on("session.end", async ($, e, next) => {
+    if (e.reason === "clear") cleared = e.sessionId
+    return next(e)
+  })
 
-    const doHandoff = async () => {
-      const id = await read($, activeTaskId)
-      if (!id) return
-
-      await $.ui.toast(`${id} is still open: /tm-attach ${id}`)
+  on("classic.SessionStart", async ($, e, next) => {
+    const result = await next(e)
+    if (e.source !== "clear" && e.source !== "resume" && e.source !== "fork") return result
+    // /clear keeps the task: the CLI points the new id at it. A resumed session has its own pointer.
+    const old = e.source === "clear" ? cleared : ""
+    cleared = ""
+    // A fork does not say where it came from; what this process was showing is the task it copies
+    const forked = e.source === "fork" ? await read($, activeTaskId) : ""
+    const held = forked ? { id: forked } : await resolveActiveTask((p) => $.fs.read(p), await homeDir($), old).catch(() => null)
+    if (held) {
+      const r = await runTm((argv, init) => $.process.run(argv, init), ["attach", held.id], { cwd: await read($, hereRootAtom), sessionId: e.session_id })
+      if (!r.ok) await $.ui.toast(`${held.id} not carried over: ${r.out}. Run /tm-attach ${held.id}`, { place: "bar", key: "tm-active" })
     }
-
-    return doHandoff().catch(() => {}).then(() => next(e)).catch(() => next(e))
+    await refresh($, e.session_id)
+    return result
   })
 }

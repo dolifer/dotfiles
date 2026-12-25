@@ -17,7 +17,6 @@ export function storePaths(home: string) {
     indexJson:  `${root}/tasks/index.json`,
     configJson: `${root}/config.json`,
     sessions:   `${root}/sessions`,    // per-session current-task pointers
-    current:    `${root}/current`,     // shared .current pointers, one per project
   }
 }
 
@@ -50,18 +49,6 @@ export function rootCandidates(cwd: string, home: string): string[] {
     out.push(dir)
   }
   return out
-}
-
-// The shared .current file of a project. Projects are told apart by a hash of their path.
-export function currentFilePath(home: string, projectRoot: string): string {
-  let hash = 0x811c9dc5
-  for (const c of projectRoot) hash = Math.imul(hash ^ c.codePointAt(0)!, 0x01000193) >>> 0
-  const name = projectRoot.slice(projectRoot.lastIndexOf("/") + 1).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 40)
-  return `${storePaths(home).current}/${name}-${hash.toString(16)}`
-}
-
-export function globalCurrentPath(home: string): string {
-  return currentFilePath(home, home)
 }
 
 // ── task.md parsing ──────────────────────────────────────────────────────────

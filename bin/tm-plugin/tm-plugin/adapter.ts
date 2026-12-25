@@ -6,12 +6,11 @@
 import type { Task, Index, StepDetail, Spec } from "../tm-core/types"
 import { parseSpec } from "../tm-core/spec"
 import {
-  parseTask, taskPaths, storePaths, expandHome,
-  currentFilePath, globalCurrentPath, rootCandidates,
+  parseTask, taskPaths, storePaths, expandHome, rootCandidates,
   parseStepDetail,
 } from "../tm-core/store"
 import { findTask, storedIndex } from "../tm-core/registry"
-import { resolveCurrent } from "../tm-core/current"
+import { readSessionPointer } from "../tm-core/current"
 
 export type { Task, Index, StepDetail }
 
@@ -51,42 +50,13 @@ export async function loadTask(read: ReadFn, home: string, slug: string): Promis
   return raw ? parseTask(raw) : null
 }
 
-export async function activeTask(read: ReadFn, root: string, home: string): Promise<Task | null> {
-  const idx = await loadIndex(read, home)
-  const entry = idx.tasks.find(t => t.status === "active" && expandHome(t.projectRoot, home) === root)
-  return entry ? loadTask(read, home, entry.slug) : null
-}
-
-// ── .current file — resolves which task this session is attached to ───────────
-// Resolution order:
-//   1. the project's shared .current in the store
-//   2. the home folder's .current (home tasks only)
-//   3. first active task of the project
-
-async function readCurrent(read: ReadFn, path: string): Promise<string | null> {
-  return (await safeRead(read, path))?.trim() || null
-}
-
-// Resolve active task: session pointer → .current (only if the session has no pointer) → global .current → index active
-export async function resolveActiveTask(
-  read: ReadFn, root: string, home: string, sessionId?: string | null,
-): Promise<Task | null> {
-  const byRef = async (ref: string | null): Promise<Task | null> => {
-    const r = ref ? findTask(await loadIndex(read, home), ref) : null
-    return r?.ok ? loadTask(read, home, r.entry.slug) : null
-  }
-
-  return resolveCurrent<Task>({
-    io: { read, write: async () => {} }, home, sessionId,
-    byId: async (id) => { const t = await byRef(id); return t && t.status !== "done" ? t : null },
-    legacy: async () => {
-      const local = await byRef(await readCurrent(read, currentFilePath(home, root)))
-      if (local) return local
-      const global = await byRef(await readCurrent(read, globalCurrentPath(home)))
-      return global && expandHome(global.projectRoot, home) === home ? global : null
-    },
-    fallback: () => activeTask(read, root, home),
-  })
+// The session's own task: no pointer, or a pointer to a finished task, means none
+export async function resolveActiveTask(read: ReadFn, home: string, sessionId?: string | null): Promise<Task | null> {
+  const ref = await readSessionPointer({ read, write: async () => {} }, home, sessionId)
+  if (!ref) return null
+  const r = findTask(await loadIndex(read, home), ref)
+  const task = r.ok ? await loadTask(read, home, r.entry.slug) : null
+  return task && task.status !== "done" ? task : null
 }
 
 // ── Step detail ──────────────────────────────────────────────────────────────

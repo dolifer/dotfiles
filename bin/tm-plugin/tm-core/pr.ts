@@ -145,10 +145,10 @@ export function summariseChecks(rollup: readonly CheckRun[]): CiSummary {
 }
 
 // What the coordinator does next on an open PR
-export function prNextAction(ci: CiSummary, pending: readonly PrComment[], undelivered: number): string {
-  if (ci.state === "failed") return `CI failed (${ci.failed.join(", ")}): fix the cause, then tm pr push`
-  if (pending.length) return `${pending.length} comment(s) need a disposition: tm pr dispose <id> fix|decline|issue "<text>"`
-  if (undelivered) return `${undelivered} disposition(s) ready: tm pr push (pushes the repairs once, then replies)`
+export function prNextAction(taskId: string, ci: CiSummary, pending: readonly PrComment[], undelivered: number): string {
+  if (ci.state === "failed") return `CI failed (${ci.failed.join(", ")}): fix the cause, then tm pr push ${taskId}`
+  if (pending.length) return `${pending.length} comment(s) need a disposition: tm pr dispose ${taskId} <comment-id> fix|decline|issue "<text>"`
+  if (undelivered) return `${undelivered} disposition(s) ready: tm pr push ${taskId} (pushes the repairs once, then replies)`
   if (ci.state === "pending") return "CI running: check again later"
   return "nothing to do: the PR waits for the user's review and merge"
 }

@@ -19,7 +19,7 @@ From the dotfiles checkout, run `bash scripts/tm-plugin.sh --copilot-only` with 
 
 Copilot loads the task-management skill for ordinary `tm` requests and `tm-run` for autonomous coordination. The coordinator uses `tm run <id> --json --max 1` and Copilot's native subagent delegation when available. The Claude pane, context hooks and transcript reports remain Claude-specific.
 
-The CLI does not currently use a Copilot session ID, so Copilot sessions share the legacy `.current` task pointer. Avoid attaching different tasks from concurrent Copilot sessions.
+The CLI does not use a Copilot session ID, so a Copilot session holds no current task: name it in every command, with the positional id or `--task <id>`.
 
 ## Claude Code installation
 
@@ -42,7 +42,7 @@ All tasks live in one store in your home folder, whatever project they belong to
   tasks/index.json     the one index
   tasks/<id-slug>/     task.md, spec.md, handoff.md, step-N.md, evidence, events.jsonl, context/, ...
   config.json          what tm config saves
-  sessions/, current/  current-task pointers
+  sessions/            each session's current-task pointer
 ```
 
 A task remembers its project (`projectRoot`): checks, step commits, `git` and `gh` run there, never in the store, also when you call `tm` from another folder or worktree. Nothing is written into the project. Ids come from the one index, so `tm show TM-007` or `tm attach TM-007` works anywhere.
@@ -58,7 +58,18 @@ tm import [<folder>]              # <folder> holds .claude/tasks; default: the n
 
 The originals stay untouched and tm no longer reads them. Everything in each task folder is copied; a taken id gets a new one and is reported; running it again adds nothing. Import the home folder to bring its settings too. Current-task pointers are not carried over: `tm attach <id>`.
 
-Which task is current: each session has its own pointer, `~/.tm/sessions/<session id>` (id from `CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`), written by `new`, `attach`, `switch`, `worktree` and `/tm-new`. Two sessions in one repo no longer overwrite each other. Order: the session's pointer; only if it has none, the project's shared `.current`, then the home folder's; then the project's task marked active in the index. A pointer to a missing or done task goes straight to the index. Without a Claude or Codex session id (a plain terminal) the shared `.current` files are written and read as before. The CLI deletes pointers older than 30 days when it writes one.
+### Which task is current
+
+The active task belongs to a session, never to a repo, branch or worktree. Sessions in one repo, or in one worktree, each hold their own.
+
+- With a session id (`CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`, else Codex's) only the pointer `~/.tm/sessions/<session id>` counts. `new`, `attach`, `switch`, `worktree` and `/tm-new` write it. No pointer means no task.
+- `--task <id>` names the task of one command, with or without a session. Commands that take a positional id still do.
+- Without a session id (a plain terminal, Copilot) nothing is assumed. At a terminal tm offers a short list of unfinished tasks, this project's first; elsewhere it exits 1 and lists them. `attach` has nothing to attach there.
+- One exception: inside a folder `tm worktree` made, when exactly one unfinished task records it, a command without a session id uses that task and says so on stderr, and a new Claude Code session started there attaches to it.
+- `/clear` gives the session a new id; the plugin carries the task over with `tm attach`. A resumed session keeps its own.
+- Finishing a task (last step done, or status `done` from any command or `tm serve`) removes it from every session's pointer. A session that held it then has no task and says so; read the finished task by id.
+
+The CLI deletes pointers older than 30 days when it writes one. The shared `current` files of older versions are no longer read.
 
 ## Layout
 
@@ -131,8 +142,8 @@ When `tm run` starts or resumes work in Orca, it names the calling chat or termi
 `/tm-run` makes the session a coordinator: it loops on `tm run --json` and starts each ready step as a parallel `step-worker` subagent, up to `maxParallel` (default 3), until a gate or the stop line. tm decides; the session only carries it out.
 
 - `tm run [<task-id>] [--json]` starts ready steps (marks them `running` and logs a dispatch id like `TM-001-s2-a1` before any worker starts, so a restart never starts a step twice), lists what is in flight, and says why it stops: `gate`, `blocked`, `review`, `pr`, `done` or `plan`. It needs autonomy `auto-task`.
-- `tm brief <n>` prints a self-contained worker brief (spec goal, constraints, decisions, the step, notes from the steps it depends on, answers so far, finish protocol), capped at about 2,000 tokens.
-- Workers run tm as `TM_ROLE=worker tm ...` and finish with `tm done <n> --evidence -`, `tm ask <n> "<question>"` or `tm fail <n> "<reason>"`. A worker can't start `tm run`.
+- `tm brief <n> --task <id>` prints a self-contained worker brief (spec goal, constraints, decisions, the step, notes from the steps it depends on, answers so far, finish protocol), capped at about 2,000 tokens.
+- Workers run tm as `TM_ROLE=worker tm ...` and finish with `tm done <n> --evidence -`, `tm ask <n> "<question>"` or `tm fail <n> "<reason>"`, each with `--task <id>` as the brief prints them: an Orca, Codex or Copilot worker has a session of its own, which holds no task. A worker can't start `tm run`.
 - `tm ask <n> --answer <text>` records the user's answer; the next `tm run` starts the step again with it in the brief. `tm run --retry <n>` puts a failed step back; `tm run --redispatch <n>` hands a running step whose worker is gone to a new one.
 - The stop line is enforced in what `tm run` permits: `local` commits and never pushes, `pr` opens the PR and never merges, `plan` runs no steps.
 

@@ -98,8 +98,9 @@ Deno.test("[central] checks run in the task's project, also when called from ano
   try {
     const app = await s.repo("app"), lib = await s.repo("lib")
     await s.create(app, "Check here", [{ title: "one", checks: ["pwd > ran-in.txt"] }])
-    await s.tm(lib, ["attach", "TM-001"])
-    await s.tm(lib, ["done", "--evidence", "-"], "{}")
+    const session = { CLAUDE_CODE_SESSION_ID: "a" }
+    await s.tm(lib, ["attach", "TM-001"], "", session)
+    await s.tm(lib, ["done", "--evidence", "-"], "{}", session)
     assertEquals((await Deno.readTextFile(`${app}/ran-in.txt`)).trim(), app)
     assertEquals(await Deno.stat(`${lib}/ran-in.txt`).then(() => true, () => false), false)
     assertStringIncludes(await s.tm(s.home, ["show", "TM-001"]), "Check here")
@@ -150,9 +151,10 @@ Deno.test("[central] a relative project is the folder itself, and tm done <n> cl
   const s = await sandbox()
   try {
     const app = await s.repo("app")
-    await s.tm(app, ["new", "--from-stdin"], JSON.stringify({ title: "Rel", project: ".", steps: ["one", "two"] }))
+    const session = { CLAUDE_CODE_SESSION_ID: "a" }
+    await s.tm(app, ["new", "--from-stdin"], JSON.stringify({ title: "Rel", project: ".", steps: ["one", "two"] }), session)
     assertEquals((await s.index())[0]!.projectRoot, app)
-    await s.tm(app, ["done", "2"])
+    await s.tm(app, ["done", "2"], "", session)
     const task = parseTask(await Deno.readTextFile(taskPaths(s.home, (await s.index())[0]!.slug).taskMd))!
     assertEquals(task.steps.map(x => x.status), ["active", "done"])
   } finally {

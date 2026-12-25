@@ -14,7 +14,9 @@ by an older tm come in with `tm import <folder> --dry-run`, then `tm import
 <folder>`, when the user asks.
 
 - Inspect with `tm status`, `tm list --json`, `tm show <id>` or `tm next <id> --json`.
-  To work on a named task, use `tm attach <id>` and verify `tm status`.
+  Copilot has no session id, so there is no current task and `tm attach` does
+  not apply: name the task in every command, with its positional id or
+  `--task <id>` (`tm status --task TM-007`). Ask the user which one if unclear.
 - Create a draft with `tm new "Title" </dev/null`. For a known plan, pass JSON
   with `title`, nonempty `steps` and optional `body` and `spec` to
   `tm new --from-stdin` using a quoted heredoc.
@@ -25,7 +27,7 @@ by an older tm come in with `tm import <folder> --dry-run`, then `tm import
 - For guided work, respect `tm next --json`, the stop line and `tm step <n>`.
   Never execute steps past a `plan` stop. Close guided steps on request only
   when the active step matches. Bare `tm done <n>` can ignore the number.
-  For auto-step, follow `tm brief <n>` for one ready step and stop.
+  For auto-step, follow `tm brief <n> --task <id>` for one ready step and stop.
   Evidence can trigger a commit of all owned changes.
   Completing a linked task can close its GitHub issue. Check authorization first.
   Preserve existing handoff notes before `tm handoff`, `tm switch` or guided

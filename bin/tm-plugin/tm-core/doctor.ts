@@ -10,7 +10,7 @@ import type { OrcaExec } from "./executors/orca.ts"
 export type Level = "PASS" | "WARN" | "FAIL" | "INFO"
 export type Check = { readonly id: string; readonly section: "tm" | "orca" | "providers"; readonly level: Level; readonly message: string; readonly fix?: string }
 
-export type CurrentInfo = { readonly mode: "session" | "legacy" | "none"; readonly id?: string; readonly dir?: string; readonly error?: string }
+export type CurrentInfo = { readonly mode: "task" | "session" | "worktree" | "none"; readonly id?: string; readonly dir?: string; readonly error?: string }
 
 export type DoctorDeps = {
   readonly exec: OrcaExec
@@ -125,8 +125,8 @@ export async function runDoctor(deps: DoctorDeps, opts: { provider?: string } = 
   const cur = await guarded(() => deps.current(), ms)
   const current: CurrentInfo = cur.ok ? cur.value : { mode: "none", error: cur.error }
   if (current.error) add("tm", "tm:current", "WARN", `current task did not resolve: ${current.error}`, "run tm list, then /tm-attach <id>")
-  else if (current.mode === "none") add("tm", "tm:current", "INFO", "no active task here: nothing to resolve", "start one with /tm-new <title> or /tm-attach <id>")
-  else add("tm", "tm:current", "PASS", `current task ${current.id} via ${current.mode === "session" ? "this session's pointer" : "the legacy .current files (no session pointer)"}`)
+  else if (current.mode === "none") add("tm", "tm:current", "INFO", "no active task here: nothing to resolve", "start one with /tm-new <title> or /tm-attach <id>, or name it with --task <id>")
+  else add("tm", "tm:current", "PASS", `current task ${current.id} via ${current.mode === "session" ? "this session's pointer" : current.mode === "worktree" ? "this worktree (no session here)" : "--task or the hook"}`)
 
   // ── B. Orca ───────────────────────────────────────────────────────────────
   const [status, help] = await Promise.all([

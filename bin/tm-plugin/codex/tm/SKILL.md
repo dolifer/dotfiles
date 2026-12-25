@@ -14,7 +14,9 @@ by an older tm come in with `tm import <folder> --dry-run`, then `tm import
 <folder>`, when the user asks.
 
 - Inspect with `tm status`, `tm list --json`, `tm show <id>` or `tm next <id> --json`.
-  To work on a named task, use `tm attach <id>` and verify `tm status`.
+  To work on a named task, use `tm attach <id>` and verify `tm status`. Each
+  thread holds its own current task; none means none, so never assume one.
+  `--task <id>` names the task of a single command.
 - Create a draft with `tm new "Title" </dev/null`. For a known plan, pass JSON
   with `title`, nonempty `steps` and optional `body` and `spec` to
   `tm new --from-stdin` using a quoted heredoc.

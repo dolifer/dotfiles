@@ -1,9 +1,12 @@
-// tm-core/current.test.ts — per-session current-task pointers
+// tm-core/current.test.ts — per-session current-task pointers, and the choices when there is none
 // Run: deno test bin/tm-plugin/tm-core/current.test.ts
 
 import { assertEquals, assertRejects } from "jsr:@std/assert"
-import { PRUNE_AFTER_MS, pruneSessionPointers, readSessionPointer, resolveCurrent, sessionsDir, setCurrent, writeSessionPointer } from "./current.ts"
+import {
+  clearTaskPointers, PRUNE_AFTER_MS, pruneSessionPointers, readSessionPointer, sessionsDir, taskChoices, worktreeTask, writeSessionPointer,
+} from "./current.ts"
 import type { PointerIo } from "./current.ts"
+import type { IndexEntry } from "./types.ts"
 
 const DAY = 24 * 3600 * 1000
 const H = "/h"
@@ -20,44 +23,39 @@ function mem(files: Record<string, string> = {}, mtimes: Record<string, number> 
   return io
 }
 
-// a world of tasks: byId finds those that exist and are not done
-const known = new Set(["TM-001", "TM-002"])
-const base = (io: PointerIo, sid: string | undefined, legacy: string | null = null, indexActive: string | null = "IDX") => ({
-  io, home: H, sessionId: sid,
-  byId: async (id: string) => known.has(id) ? id : null,
-  legacy: async () => legacy,
-  fallback: async () => indexActive,
-})
+const entry = (id: string, over: Partial<IndexEntry> = {}): IndexEntry =>
+  ({ id, slug: id.toLowerCase(), title: id, status: "active", activeStep: 1, totalSteps: 1, created: "2026-01-01", projectRoot: "/h/app", ...over })
 
-Deno.test("[current] two sessions attach different tasks and each resolves its own", async () => {
+Deno.test("[current] each session reads only its own pointer", async () => {
   const io = mem()
-  await setCurrent({ io, home: H, sessionId: "A", taskId: "TM-002", legacy: async () => {} })
-  await setCurrent({ io, home: H, sessionId: "B", taskId: "TM-001", legacy: async () => {} })
-  assertEquals(await resolveCurrent(base(io, "A", "TM-001")), "TM-002")
-  assertEquals(await resolveCurrent(base(io, "B", "TM-001")), "TM-001")
+  await writeSessionPointer(io, H, "A", "TM-002")
+  await writeSessionPointer(io, H, "B", "TM-001")
+  assertEquals(await readSessionPointer(io, H, "A"), "TM-002")
+  assertEquals(await readSessionPointer(io, H, "B"), "TM-001")
+  assertEquals(await readSessionPointer(io, H, "C"), null)
+  assertEquals(await readSessionPointer(io, H, ""), null)
+  assertEquals(Object.keys(io.files).sort(), [`${sessionsDir(H)}/A`, `${sessionsDir(H)}/B`])
 })
 
-Deno.test("[current] a session with no pointer falls back to the legacy files", async () => {
+Deno.test("[current] finishing a task clears it from every session, and only it", async () => {
   const io = mem()
-  assertEquals(await resolveCurrent(base(io, "C", "TM-001")), "TM-001")
-  assertEquals(await resolveCurrent(base(io, "C", null)), "IDX")
+  for (const [sid, id] of [["A", "TM-001"], ["B", "TM-002"], ["C", "TM-001"]]) await writeSessionPointer(io, H, sid, id)
+  await clearTaskPointers(io, H, "TM-001")
+  assertEquals(Object.keys(io.files), [`${sessionsDir(H)}/B`])
 })
 
-Deno.test("[current] no session id behaves as before: legacy, then index; never touches pointers", async () => {
-  const io = mem({ [`${sessionsDir(H)}/A`]: "TM-002\n" })
-  assertEquals(await resolveCurrent(base(io, undefined, "TM-001")), "TM-001")
-  assertEquals(await resolveCurrent(base(io, "", null)), "IDX")
-  let legacyRan = 0
-  await setCurrent({ io, home: H, sessionId: undefined, taskId: "TM-001", legacy: async () => { legacyRan++ } })
-  assertEquals(legacyRan, 1)
-  assertEquals(Object.keys(io.files), [`${sessionsDir(H)}/A`])
+Deno.test("[current] a worktree folder names a task only when exactly one unfinished task records it", () => {
+  const one = [entry("TM-001", { worktreePath: "/h/wt" }), entry("TM-002"), entry("TM-003", { worktreePath: "/h/wt", status: "done" })]
+  assertEquals(worktreeTask(one, "/h/wt", H)?.id, "TM-001")
+  assertEquals(worktreeTask(one, "/h/wt/src/deep", H)?.id, "TM-001")
+  assertEquals(worktreeTask(one, "/h/app", H), null)
+  assertEquals(worktreeTask([...one, entry("TM-004", { worktreePath: "/h/wt", status: "paused" })], "/h/wt", H), null)
+  assertEquals(worktreeTask([entry("TM-003", { worktreePath: "/h/wt", status: "done" })], "/h/wt", H), null)
 })
 
-Deno.test("[current] a pointer to a missing or done task falls through to the index, not the legacy file", async () => {
-  const io = mem()
-  await writeSessionPointer(io, H, "A", "TM-099")
-  assertEquals(await resolveCurrent(base(io, "A", "TM-001")), "IDX")
-  assertEquals(await resolveCurrent(base(io, "A", "TM-001", null)), null)
+Deno.test("[current] choices are unfinished tasks, this project's first, latest saved first", () => {
+  const tasks = [entry("TM-001"), entry("TM-002", { projectRoot: "~/lib" }), entry("TM-003", { status: "done" }), entry("TM-004", { projectRoot: "/h/x" })]
+  assertEquals(taskChoices(tasks, "/h/lib", H).map(t => t.id), ["TM-002", "TM-004", "TM-001"])
 })
 
 Deno.test("[current] prune removes only pointers older than 30 days", async () => {
@@ -68,21 +66,8 @@ Deno.test("[current] prune removes only pointers older than 30 days", async () =
   assertEquals(Object.keys(io.files), [`${d}/new`])
 })
 
-Deno.test("[current] writing with a session id leaves legacy files untouched and uses no temp leftovers", async () => {
-  const legacy = { "/h/.tm/current/r": "TM-001\n", "/h/.tm/current/h": "TM-001\n" }
-  const io = mem({ ...legacy })
-  let legacyRan = false
-  await setCurrent({ io, home: H, sessionId: "A", taskId: "TM-002", legacy: async () => { legacyRan = true } })
-  assertEquals(legacyRan, false)
-  assertEquals(io.files["/h/.tm/current/r"], "TM-001\n")
-  assertEquals(io.files["/h/.tm/current/h"], "TM-001\n")
-  assertEquals(Object.keys(io.files).sort(), [...Object.keys(legacy), `${sessionsDir(H)}/A`].sort())
-  assertEquals(await readSessionPointer(io, H, "A"), "TM-002")
-})
-
 Deno.test("[current] a session id that could leave the folder is ignored or refused", async () => {
   const io = mem({ "/h/.tm/x": "TM-002\n" })
   assertEquals(await readSessionPointer(io, H, "../x"), null)
-  assertEquals(await resolveCurrent(base(io, "../x", "TM-001")), "TM-001")
   await assertRejects(() => writeSessionPointer(io, H, "../x", "TM-002"))
 })

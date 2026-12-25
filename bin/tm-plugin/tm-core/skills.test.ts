@@ -41,7 +41,8 @@ const TEST_HOME = Deno.makeTempDirSync({ prefix: "tm-home-" })
 function tmEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
     ...Deno.env.toObject(), HOME: TEST_HOME, DENO_DIR,
-    CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "",
+    // one session for the whole test unless it says otherwise: the current task belongs to a session
+    CLAUDE_SESSION_ID: "s", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "",
     ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "", ORCA_CLI_COMMAND: "", CLAUDE_CODE_REMOTE: "",
     ...extra,
   }
@@ -89,7 +90,7 @@ async function runTmStdin(root: string, stdin: string, ...args: string[]): Promi
       new URL("../../tm.ts", import.meta.url).pathname, ...args,
     ],
     stdin: "piped", stdout: "piped", stderr: "piped",
-    env: tmEnv({ CLAUDE_SESSION_ID: "test-session-plan" }), cwd: root,
+    env: tmEnv(), cwd: root,
   }).spawn()
   const w = proc.stdin.getWriter()
   await w.write(new TextEncoder().encode(stdin))
@@ -884,13 +885,14 @@ Deno.test("[review] stop line pr waits for a read-only review; blocking findings
   assertEquals(blocked.code, 1)
   assertStringIncludes(blocked.out, "step 1 reopened")
   assertStringIncludes(blocked.err, "discarded")
-  const again = JSON.parse((await tm("run", "--json")).out)
+  // finishing released the task from the session: the reopened step is reached by name
+  const again = JSON.parse((await tm("run", "TM-001", "--json")).out)
   assertEquals(again.dispatch.map((d: { id: string }) => d.id), ["TM-001-s1-a2"])
-  assertStringIncludes((await tm("brief", "1")).out, "subtracts instead of adding")
+  assertStringIncludes((await tm("brief", "1", "--task", "TM-001")).out, "subtracts instead of adding")
 
   await Deno.writeTextFile(`${root}/add.sh`, "echo $(( $1 + $2 ))\n")
   await g("commit", "-qam", "fix")
-  assertEquals((await tmIn("{}", "done", "1", "--evidence", "-")).code, 0)
+  assertEquals((await tmIn("{}", "done", "1", "--evidence", "-", "--task", "TM-001")).code, 0)
   assertEquals(JSON.parse((await tm("run", "TM-001", "--json")).out).stop.kind, "review", "new head needs a new review")
   assertEquals((await tmIn("{\"findings\":[]}", "reviewer", "verdict", "TM-001", "-")).code, 0)
   const reviewed = JSON.parse((await tm("run", "TM-001", "--json")).out)

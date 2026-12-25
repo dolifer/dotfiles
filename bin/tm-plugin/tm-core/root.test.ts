@@ -1,4 +1,4 @@
-// tm-core/root.test.ts — a repo's tasks stay in the repo, and the newest task is the current one
+// tm-core/root.test.ts — a repo's tasks stay in the repo, and each session holds its own current one
 // Run: deno test --allow-all bin/tm-plugin/tm-core/root.test.ts
 
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
@@ -33,7 +33,8 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
   const home = await Deno.realPath(await Deno.makeTempDir())
   const repo = `${home}/code/app`
   await Deno.mkdir(`${repo}/.git`, { recursive: true })
-  const tm = cliIn(home)
+  const run = cliIn(home)
+  const tm = (cwd: string, args: string[], input = "") => run(cwd, args, input, { CLAUDE_CODE_SESSION_ID: "one" })
   const create = (cwd: string, title: string) => tm(cwd, ["new", "--from-stdin"], JSON.stringify({ title, steps: ["one"] }))
   try {
     await create(home, "Home task")
@@ -79,13 +80,13 @@ Deno.test("[root] Codex threads, Claude sessions and the shell keep separate tas
     await codex("a", "new", "First")
     await codex("b", "new", "Second")
     await codex("", "attach", "TM-001")
-    assertStringIncludes(await codex("a", "status"), "TM-002")
-    assertStringIncludes(await codex("b", "status"), "TM-003")
-    assertStringIncludes(await tm(repo, ["status"]), "TM-001")
+    assertStringIncludes(await codex("a", "status"), "TM-002 ›")
+    assertStringIncludes(await codex("b", "status"), "TM-003 ›")
+    assertStringIncludes(await codex("", "status"), "TM-001 ›")
     await codex("", "attach", "TM-003")
-    assertStringIncludes(await codex("", "status"), "TM-003")
-    assertStringIncludes(await tm(repo, ["status"], "", { CLAUDE_CODE_SESSION_ID: "a" }), "TM-001")
-    assertStringIncludes(await tm(repo, ["status"]), "TM-001")
+    assertStringIncludes(await codex("", "status"), "TM-003 ›")
+    assertStringIncludes(await tm(repo, ["status"], "", { CLAUDE_CODE_SESSION_ID: "a" }), "No active task in this session.")
+    assertStringIncludes(await tm(repo, ["status", "--task", "TM-001"]), "TM-001 ›")
     assertEquals(Array.from(Deno.readDirSync(`${home}/.tm/tasks/TM-002-first`)).some(f => f.name === "sessions.json"), false)
   } finally {
     await Deno.remove(home, { recursive: true })

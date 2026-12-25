@@ -6,7 +6,7 @@ import {
   parseTask, serialiseTask, parseIndex, serialiseIndex,
   indexEntryFrom, upsertIndexEntry, nextTaskId, makeSlug,
   markStepDone, markStepActive, addStep,
-  currentFilePath, globalCurrentPath, taskPaths,
+  taskPaths,
 } from "./store.ts"
 import type { Task, Index } from "./types.ts"
 
@@ -195,16 +195,3 @@ Deno.test("taskPaths: returns correct paths", () => {
   assertEquals(p.handoffMd, "/home/user/.tm/tasks/TM-001-test/handoff.md")
 })
 
-Deno.test("currentFilePath: returns .current path", () => {
-  assertStrictEquals(
-    currentFilePath("/home/user", "/home/user/project").replace(/-[0-9a-f]+$/, ""),
-    "/home/user/.tm/current/project"
-  )
-})
-
-Deno.test("globalCurrentPath: returns global .current path", () => {
-  assertStrictEquals(
-    globalCurrentPath("/home/user"),
-    currentFilePath("/home/user", "/home/user")
-  )
-})

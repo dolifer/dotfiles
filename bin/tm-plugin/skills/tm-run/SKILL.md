@@ -11,7 +11,7 @@ If `TM_ROLE=worker` is set in your environment, stop. Workers never coordinate.
 
 ## Select the task
 
-Use the requested ID or take `task` from `tm next --json`. Keep that ID throughout the run, including after the final step when the active task can change. Work in its checkout. Before dispatch, check `tm next <id> --json` for an approved spec and its stop line. Stop if the spec is missing, stale, unapproved, has open questions or sets the stop line to `plan`. For an unfinished task, `tm attach <id>` and verify `tm status`. Give each separate worker the same attachment instructions. Require it to verify the task and running step again before any `done`, `ask` or `fail` command.
+Use the requested ID or take `task` from `tm next --json`. Keep that ID throughout the run, including after the final step when the active task can change. Work in its checkout. Before dispatch, check `tm next <id> --json` for an approved spec and its stop line. Stop if the spec is missing, stale, unapproved, has open questions or sets the stop line to `plan`. Name the task in every command: the positional id where the command takes one, else `--task <id>`. A worker or a session without an id (Copilot) holds no current task, and finishing the last step releases it from every session. In Claude Code and Codex also `tm attach <id>` for an unfinished task. Give each separate worker the brief, which carries `--task <id>`, and require it to keep that flag on every `done`, `ask` or `fail` command.
 
 For Orca-managed tasks with authorized delegation, follow the Orca section before dispatch. Include `<id>` on every Orca run and `--max 1` in Codex. Otherwise use the loop for your host.
 
@@ -19,30 +19,30 @@ For Orca-managed tasks with authorized delegation, follow the Orca section befor
 
 Run `tm run <id> --json --max 1` on each pass, including retries. Workers currently rewrite the same task file. Before dispatch, check `tm list --json` for `ghIssue` and inspect owned paths for unrelated edits. Evidence can commit those files, and completing a linked task can close its GitHub issue. Verify authorization for those effects.
 
-1. Read `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec autonomy auto-task` and renewed approval, then stop. For other stops use the sections below.
-2. Only start entries in `dispatch`. After confirming attachment, get `tm brief <n>`. Give the brief to a native Codex worker when delegation is available and authorized. Otherwise execute that one brief inline, using `TM_ROLE=worker` only on its worker commands. Claude agent names and model aliases do not select Codex agents. Respect explicit worker requirements and report unavailable ones.
+1. Read `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec <id> autonomy auto-task` and renewed approval, then stop. For other stops use the sections below.
+2. Only start entries in `dispatch`. Get `tm brief <n> --task <id>`. Give the brief to a native Codex worker when delegation is available and authorized. Otherwise execute that one brief inline, using `TM_ROLE=worker` only on its worker commands. Claude agent names and model aliases do not select Codex agents. Respect explicit worker requirements and report unavailable ones.
 3. After the worker finishes, resume as coordinator and repeat with the same ID. If only `inFlight` remains, check the resuming instructions.
 
 ## GitHub Copilot
 
 Run `tm run <id> --json --max 1` on each pass, including retries. Workers currently rewrite the same task file. Before dispatch, check `tm list --json` for `ghIssue` and inspect owned paths for unrelated edits. Evidence can commit those files, and completing a linked task can close its GitHub issue. Verify authorization for those effects.
 
-1. Read `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec autonomy auto-task` and renewed approval, then stop. For other stops use the sections below.
-2. Only start entries in `dispatch`. After confirming attachment, get `tm brief <n>` and give the complete brief to one fresh Copilot subagent using the host's native delegation feature. The brief contains the worker protocol; do not use Claude agent names or model aliases to select a Copilot worker. If delegation is unavailable, execute that one brief inline, using `TM_ROLE=worker` only on its worker commands. Respect explicit worker requirements and report unavailable ones.
+1. Read `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec <id> autonomy auto-task` and renewed approval, then stop. For other stops use the sections below.
+2. Only start entries in `dispatch`. Get `tm brief <n> --task <id>` and give the complete brief to one fresh Copilot subagent using the host's native delegation feature. The brief contains the worker protocol; do not use Claude agent names or model aliases to select a Copilot worker. If delegation is unavailable, execute that one brief inline, using `TM_ROLE=worker` only on its worker commands. Respect explicit worker requirements and report unavailable ones.
 3. After the worker finishes, resume as coordinator and repeat with the same ID. If only `inFlight` remains, check the resuming instructions.
 
 ## Claude Code loop
 
-1. Run `tm run <id> --json`. Check `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec autonomy auto-task` and renewed approval, then stop. Handle any other stop below.
-2. If it exits 1 with stop kind `autonomy`, tell the user the task needs `tm spec autonomy auto-task` and stop.
-3. For each entry in `dispatch`: get the brief with `tm brief <n>` and start one subagent per step, in parallel (one message, several Agent calls), using the `step-worker` agent, or the entry's `agent` if it names one, and its `model` if set (tm already mapped it to haiku, sonnet or opus). The prompt is the brief, unchanged. If the output has `notes` (a step routed to another provider runs as claude here), pass them on to the user once.
+1. Run `tm run <id> --json`. Check `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec <id> autonomy auto-task` and renewed approval, then stop. Handle any other stop below.
+2. If it exits 1 with stop kind `autonomy`, tell the user the task needs `tm spec <id> autonomy auto-task` and stop.
+3. For each entry in `dispatch`: get the brief with `tm brief <n> --task <id>` and start one subagent per step, in parallel (one message, several Agent calls), using the `step-worker` agent, or the entry's `agent` if it names one, and its `model` if set (tm already mapped it to haiku, sonnet or opus). The prompt is the brief, unchanged. If the output has `notes` (a step routed to another provider runs as claude here), pass them on to the user once.
 4. Wait for the workers. Each ends with `done <n>`, `asked <n>: ...` or `failed <n>: ...`.
 5. Go back to 1.
 
 ## Gates and blockers
 
-- At `gate`, a step waits in review. Show the user its `step-N.evidence.md` summary and ask them to run `tm accept <n>` (or accept it if they tell you to). Stop.
-- For `blocked` with `questions`, present the questions together. Record each answer with `tm ask <n> --answer "<text>"` and continue the loop.
+- At `gate`, a step waits in review. Show the user its `step-N.evidence.md` summary and ask them to run `tm accept <n> --task <id>` (or accept it if they tell you to). Stop.
+- For `blocked` with `questions`, present the questions together. Record each answer with `tm ask <n> --answer "<text>" --task <id>` and continue the loop.
 - For `blocked` with `failed`, read the reason in the step's notes. Fix the cause if it is small and inside the step's paths, then include `--retry <n>` on the next run and process its dispatch immediately. Otherwise tell the user. A step gets one retry from you.
 - For any other `blocked` result, tell the user what tm says and stop.
 
@@ -58,10 +58,10 @@ Run `tm run <id> --json --max 1` on each pass, including retries. Workers curren
 
 ## With Orca
 
-If the user wants Orca workers (or `tm run --via orca` was used before: an `orca.json` sits in the task folder, `~/.tm/tasks/<slug>/`), don't start subagents. Run `tm run --via orca` instead: it starts Orca workers on each step's routed agent and model (Codex, Copilot, ...), turns questions into Orca gates for the phone, and waits for them. When it returns, act on its last stop line as above, then run it again.
+If the user wants Orca workers (or `tm run <id> --via orca` was used before: an `orca.json` sits in the task folder, `~/.tm/tasks/<slug>/`), don't start subagents. Run `tm run <id> --via orca` instead: it starts Orca workers on each step's routed agent and model (Codex, Copilot, ...), turns questions into Orca gates for the phone, and waits for them. When it returns, act on its last stop line as above, then run it again.
 
 ## Resuming
 
-Confirm the previous worker for an `inFlight` step is gone before redispatch. Then run `tm run <id> --redispatch <n>` (add `--max 1` in Codex) and start a worker with a fresh `tm brief <n>`.
+Confirm the previous worker for an `inFlight` step is gone before redispatch. Then run `tm run <id> --redispatch <n>` (add `--max 1` in Codex) and start a worker with a fresh `tm brief <n> --task <id>`.
 
 Keep your own context small: read `tm run --json` output and worker one-line replies, not the workers' transcripts.
