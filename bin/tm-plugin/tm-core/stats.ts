@@ -97,7 +97,7 @@ export function formatDuration(ms: number | null): string {
   return `${Math.floor(h / 24)}d ${h % 24}h`
 }
 
-const MARKS: Readonly<Record<StepStatus, string>> = {
+export const MARKS: Readonly<Record<StepStatus, string>> = {
   pending: "○", active: "▶", done: "✓", skipped: "-", running: "▶", review: "?", blocked: "!", failed: "✗",
 }
 
