@@ -64,7 +64,7 @@ import { findTask, storedIndex } from "./tm-plugin/tm-core/registry.ts"
 import { atomicWrite, commitStore, withLock } from "./tm-plugin/tm-core/disk.ts"
 import { importTasks } from "./tm-plugin/tm-core/import.ts"
 import {
-  clearTaskPointers, followChat, heldTasks, readSessionPointer, sessionPointerPath, taskChoices, validSessionId, worktreeTask, writeSessionPointer,
+  clearTaskPointers, heldTasks, readSessionPointer, sessionPointerPath, taskChoices, validSessionId, worktreeTask, writeSessionPointer,
 } from "./tm-plugin/tm-core/current.ts"
 import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
@@ -3012,15 +3012,6 @@ async function cmdNote(note: string): Promise<void> {
   console.log(`✓ Note added to step ${stepN}`)
 }
 
-// tm attach --chat <id> [--fresh]: run by the plugin when a session starts in a host app's chat. Silent without a task to carry
-async function cmdAttachChat(args: string[]): Promise<void> {
-  const chat = args[args.indexOf("--chat") + 1]
-  if (!chat || chat.startsWith("--") || !POINTER_ID) { console.error("Usage, in a session: tm attach --chat <chat-id> [--fresh]"); Deno.exit(1) }
-  const ref = await locked(() => followChat(pointerIo, HOME, chat, POINTER_ID, args.includes("--fresh")))
-  const found = ref ? findTask(await loadIndex(), ref) : null
-  if (found?.ok && (await loadTask(found.entry.slug))?.status !== "done") await cmdAttach(found.entry.id)
-}
-
 async function cmdAttach(id: string): Promise<void> {
   if (!id) { console.error("Usage: tm attach <task-id>"); Deno.exit(1) }
 
@@ -3902,8 +3893,7 @@ switch (cmd) {
   case "pr":         await cmdPr(rest); break
   case "show":       await cmdShow(rest[0]); break
   case "switch":     await cmdSwitch(rest[0] ?? TASK_FLAG, rest[0] ? TASK_FLAG : ""); break
-  case "attach":     if (rest.includes("--chat")) { await cmdAttachChat(rest); break }
-                     await cmdAttach(rest[0] ?? TASK_FLAG); break
+  case "attach":     await cmdAttach(rest[0] ?? TASK_FLAG); break
   case "worktree":   await cmdWorktree(rest[0] ?? TASK_FLAG); break
   case "context":    await cmdContext(rest.join(" ")); break
   case "note":       await cmdNote(rest.join(" ")); break

@@ -39,18 +39,20 @@ register((event, a, b) => {
 // one process of Claude Code: its own state, session id and folder
 function engine(sid, cwd, turns = 0) {
   const $ = {
-    sid, state: new Map(), toasts: [],
-    vars: {}, env: { get: async k => $.vars[k] ?? (k.startsWith("ORCA_") || k.startsWith("CLAUDE") ? undefined : Deno.env.get(k)) },
-    session: { cwd: async () => cwd, turns: async () => turns, usage: async () => ({ context: {} }) },
+    sid, state: new Map(), toasts: [], rows: [],
+    env: { get: async k => Deno.env.get(k) },
+    session: { cwd: async () => cwd, turns: async () => turns, usage: async () => ({ context: {} }), append: async a => { $.rows.push(a.message) } },
     process: {
       hookEnv: async () => ({ CLAUDE_CODE_SESSION_ID: $.sid }),
-      run: (argv, o) => tm(argv.slice(1), o.cwd, o.env, o.stdin),
+      run: async (argv, o) => { if (!o.cwd) throw new Error("init.cwd is a non-empty path"); $.busy++; try { return await tm(argv.slice(1), o.cwd, o.env, o.stdin) } finally { $.busy-- } },
     },
     fs: { read: p => Deno.readTextFile(p), stat: p => Deno.stat(p) },
     ui: { open: async () => {}, toast: async t => { $.toasts.push(t) } },
     model: { fork: async o => { $.asked.push(o.prompt); await $.during(); return $.reply } },
+    ran: [], answer: async () => {}, clock: { after: (_ms, fn) => { $.later = fn } },
+    idle: async () => { while ($.busy) await new Promise(r => setTimeout(r, 5)); await new Promise(r => setTimeout(r, 20)); if ($.busy) await $.idle() }, busy: 0,
     asked: [], during: async () => {}, reply: { isAnswered: false },
-    command: { register: async () => {} },
+    command: { register: async () => {}, run: async c => { $.ran.push(c); $.busy++; try { await $.answer(c) } finally { $.busy-- } } },
   }
   return $
 }
@@ -77,10 +79,12 @@ await fire("session.start", resumed)
 await fire("session.start", s1)
 out.start = [task(plain), task(resumed), task(s1), pointers()]
 
-await fire("session.end", s1, { reason: "clear", sessionId: "s1" })
+// the engine empties the plugin's state on /clear
+s1.state.clear()
 s1.sid = "s2"
 await fire("classic.SessionStart", s1, { source: "clear", session_id: "s2" })
 out.clear = [task(s1), pointers()]
+await command("tm-attach", s1, "TM-001")
 
 await fire("classic.SessionStart", s1, { source: "resume", session_id: "plain" })
 out.resumeOther = task(s1)
@@ -89,7 +93,9 @@ await fire("classic.SessionStart", s1, { source: "resume", session_id: "s2" })
 out.resumeBack = task(s1)
 
 s1.sid = "s3"
+s1.state.clear()
 await fire("classic.SessionStart", s1, { source: "fork", session_id: "s3" })
+out.noteAfter = (await fire("command.run:tm-note", s1, { args: "still works" })).text
 out.fork = [task(s1), pointers()]
 out.doctor = (await fire("command.run:tm-doctor", s1)).text
 out.note = (await fire("command.run:tm-note", s1, { args: "--task=TM-9 is only text" })).text
@@ -101,33 +107,29 @@ out.finished = [task(s1), s1.toasts, pointers(), (await fire("command.run:tm-sta
 console.log(JSON.stringify(out))
 `
 
-const ORCA = ENGINE + `
+const SWITCH = ENGINE + `
 await Deno.mkdir(app + "/.git", { recursive: true })
-for (const title of ["One", "Two"]) await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title, steps: ["only"] }))
-// a new process per session, as Orca does; the chat's id is all they share
-const start = async (sid, chat, vars = {}, turns = 0) => {
-  const $ = engine(sid, app, turns)
-  $.vars = { ORCA_AGENT_SESSION_ID: chat, ...vars }
-  await fire("session.start", $)
-  return $
-}
+for (const title of ["One", "Two", "Three"]) await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title, steps: ["only"] }))
+await tm(["done", "--task", "TM-003"], app)
 const out = {}
-const a = await start("a", "c1")
-out.first = task(a)
-await command("tm-resume", a, "TM-001")
-out.cleared = task(await start("b", "c1"))
-out.child = task(await start("kid", "c1", { CLAUDE_CODE_CHILD_SESSION: "1" }))
-out.otherChat = task(await start("x", "c2"))
-out.resumedWithout = task(await start("old", "c1", {}, 3))
-const c = await start("b", "c1")
-await command("tm-attach", c, "TM-002")
-const d = await start("d", "c1")
-out.switched = [task(d), d.toasts]
-await tm(["done", "--task", "TM-002"], app)
-const e = await start("e", "c1")
-out.done = [task(e), pointers()]
-const bad = await start("f", "../x")
-out.bad = bad.toasts
+const s = engine("s1", app)
+await fire("session.start", s)
+await command("tm-attach", s, "TM-001")
+// what the engine does for a plugin's /clear; it answers none of the plugin's own commands
+s.answer = async () => { s.state.clear(); s.sid = "s2"; await fire("classic.SessionStart", s, { source: "clear", session_id: "s2" }); out.cleared = task(s) }
+out.finished = [(await command("tm-switch", s, "TM-003")).text, s.later === undefined]
+out.reply = [(await command("tm-switch", s, "TM-002")).text, s.ran.length, task(s)]
+await s.later()
+await s.idle()
+out.after = [task(s), pointers(), s.ran.map(c => c.command), s.rows]
+s.answer = async () => { throw new Error("busy") }
+s.toasts.length = 0
+await command("tm-switch", s, "TM-001")
+await s.later()
+await s.idle()
+out.failed = [task(s), pointers().s2, s.toasts.slice(-1)]
+await fire("classic.SessionStart", s, { source: "compact", session_id: "s2" })
+out.compact = task(s)
 console.log(JSON.stringify(out))
 `
 
@@ -216,23 +218,37 @@ Deno.test("[hooks] /tm-checkpoint saves line and handoff, /tm-resume loads the t
   assertEquals(out.log.trim().split("\n").length, 3)
 })
 
-Deno.test("[hooks] a new worktree session attaches, /clear carries the task, finishing elsewhere releases it", async () => {
+Deno.test("[hooks] a new worktree session attaches, /clear drops the task, finishing elsewhere releases it", async () => {
   const out = await play(HARNESS)
   // no task in an ordinary folder, none for a resumed session without one, the worktree's for a new session
   assertEquals(out.start, ["", "", "TM-001", { s1: "TM-001" }])
-  assertEquals(out.clear, ["TM-001", { s1: "TM-001", s2: "TM-001" }])
+  assertEquals(out.clear, ["", { s1: "TM-001" }])
   assertEquals([out.resumeOther, out.resumeBack], ["", "TM-001"])
   assertEquals(out.fork, ["TM-001", { s1: "TM-001", s2: "TM-001", s3: "TM-001" }])
+  assert(out.noteAfter.includes("Note added"), out.noteAfter)
   assert(out.doctor.includes("TM-001"), out.doctor)
   assert(out.note.includes("Note added"), out.note)
   assertEquals(out.finished, ["", ["TM-001 is finished or detached: this session has no task"], {}, "No active task. Use /tm-new <title>."])
 })
 
-Deno.test("[hooks] Orca's /clear is a new process: the chat's next session keeps the task, nobody else gets it", async () => {
-  const out = await play(ORCA)
-  assertEquals([out.first, out.cleared], ["", "TM-001"])
-  assertEquals([out.child, out.otherChat, out.resumedWithout], ["", "", ""])
-  assertEquals(out.switched, ["TM-002", ["TM-002 · 1/1 · only"]])
-  assertEquals(out.done, ["", { a: "TM-001", "chat-c1": "e", "chat-c2": "x" }])
-  assert(out.bad[0].includes("bad chat id"), out.bad[0])
+Deno.test("[hooks] /tm-switch clears and resumes the other task; a failed clear stays on the old one", async () => {
+  const out = await play(SWITCH)
+  assert(out.finished[0].includes("TM-003 is done"), out.finished[0])
+  assert(out.finished[1])
+  assert(out.reply[0].includes("Switching to TM-002"), out.reply[0])
+  assertEquals(out.reply.slice(1), [0, "TM-001"])
+  assertEquals(out.cleared, "")
+  assertEquals(out.after.slice(0, 3), ["TM-002", { s1: "TM-001", s2: "TM-002" }, ["clear"]])
+  const [forClaude, shown] = out.after[3]
+  assertEquals([forClaude.type, shown.type, out.after[3].length], ["user", "system", 2])
+  assert(forClaude.content[0].text.includes("# Task TM-002") && shown.content[0].text.startsWith("Task TM-002"), shown.content[0].text)
+  assertEquals(out.failed, ["TM-002", "TM-002", ["switch to TM-001 failed: busy. Run /clear, then /tm-resume TM-001"]])
+  assertEquals(out.compact, "TM-002")
 })
+
+// Claude Code refuses a whole plugin for rules no type check knows, such as where $ may be passed
+const hasClaude = await new Deno.Command("claude", { args: ["--version"], stdout: "null", stderr: "null" }).output().then(r => r.success, () => false)
+Deno.test({ name: "[hooks] Claude Code accepts the plugin", ignore: !hasClaude, fn: async () => {
+  const r = await new Deno.Command("claude", { args: ["plugin", "validate", new URL("..", import.meta.url).pathname] }).output()
+  assert(r.success, new TextDecoder().decode(r.stdout) + new TextDecoder().decode(r.stderr))
+} })
