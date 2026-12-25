@@ -13,6 +13,12 @@ through `tm`, not by editing its files. Tasks left in a folder's `.claude/tasks`
 by an older tm come in with `tm import <folder> --dry-run`, then `tm import
 <folder>`, when the user asks.
 
+- A fresh session starts with `tm resume <id>`: it prints the task and
+  what changed since the handoff. Follow its ACTION line before other work.
+- After a milestone (commit, decision, finding, rejected approach) run
+  `tm checkpoint <id> --handoff-stdin "<one line>"` with the new handoff on
+  stdin (`## Decisions made`, `## Traps to avoid`, `## Files touched`,
+  `## Next step`); without `--handoff-stdin` it only adds the log line.
 - Inspect with `tm status`, `tm list --json`, `tm show <id>` or `tm next <id> --json`.
   To work on a named task, use `tm attach <id>` and verify `tm status`. Each
   thread holds its own current task; none means none, so never assume one.

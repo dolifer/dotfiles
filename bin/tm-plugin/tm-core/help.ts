@@ -28,7 +28,9 @@ const WORK = `While working
   /tm-next                        steps ready now, and why others wait
   /tm-done                        close the step + handoff (guided; auto modes: tm done --evidence)
   /tm-note <text>                 add a note to the active step
-  /tm-handoff                     write the handoff doc now`
+  /tm-handoff                     write the handoff doc now
+  /tm-checkpoint <line>           log one line and save a new handoff
+  /tm-resume <id>                 in a fresh session: attach and load the task`
 
 const SPEC = `Spec
   /tm-spec ask <text>             add an open question

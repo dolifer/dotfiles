@@ -62,7 +62,7 @@ The originals stay untouched and tm no longer reads them. Everything in each tas
 
 The active task belongs to a session, never to a repo, branch or worktree. Sessions in one repo, or in one worktree, each hold their own.
 
-- With a session id (`CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`, else Codex's) only the pointer `~/.tm/sessions/<session id>` counts. `new`, `attach`, `switch`, `worktree` and `/tm-new` write it. No pointer means no task.
+- With a session id (`CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`, else Codex's) only the pointer `~/.tm/sessions/<session id>` counts. `new`, `attach`, `resume`, `switch`, `worktree` and `/tm-new` write it. No pointer means no task.
 - `--task <id>` names the task of one command, with or without a session. Commands that take a positional id still do.
 - Without a session id (a plain terminal, Copilot) nothing is assumed. At a terminal tm offers a short list of unfinished tasks, this project's first; elsewhere it exits 1 and lists them. `attach` has nothing to attach there.
 - One exception: inside a folder `tm worktree` made, when exactly one unfinished task records it, a command without a session id uses that task and says so on stderr, and a new Claude Code session started there attaches to it.
@@ -101,9 +101,22 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-done` — marks step complete, writes a handoff doc, advances to next step (guided mode)
 - `/tm-note <text>` — add a note to the active step
 - `/tm-handoff` — write the handoff now, from this conversation (decisions, traps, files touched, next-step prompt). If that gives nothing, the previous handoff stays and gets a `stale:` date; a filled handoff is never replaced by an empty one. `tm handoff` in a terminal has no conversation, so it only does the second part
+- `/tm-checkpoint <line>` — add the line to the task's `log.md` and save a new handoff written from this conversation, in one step
+- `/tm-resume <id>` — start a fresh session on a task: attaches it and gives Claude the output of `tm resume`
 - `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, switch with a handoff
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
 - `/tm-doctor` — read-only health check (see Providers and Orca)
+
+### Checkpoint and resume
+
+A fresh session starts with `tm resume <id>` (or `/tm-resume <id>`).
+
+- `tm checkpoint [<id>] "<line>"` appends one timestamped line to the task's `log.md`. With `--handoff-stdin` it also saves the handoff from stdin, as `tm handoff --from-stdin` does; the same text as before counts as no new handoff. `--as-of <iso>` says when that text began to be written, so that what happened since then still shows up as new (the slash commands pass it). Commits, step closes, questions and failures are already in `events.jsonl`, so they need no line. Checkpoint after a finding or a rejected approach.
+- `tm resume [<id>]` prints the spec's goal, decisions and constraints, the steps, the active step, the handoff and the last log lines. With a session id it also attaches the task (a paused one becomes active, a done one is only printed). Then it says `Handoff is current.` or lists what happened since the handoff: log lines, events, this task's commits, other commits in the checkout, uncommitted files (other tasks' marked), commits not pushed and open steps. It only reads the project: no fetch, no push.
+- A saved handoff gets a snapshot next to it, `handoff.snapshot.json`: its exact time, HEAD, the local branches and the changed files. `tm resume` compares the checkout with it, so dates do not matter: merged older commits, a reset, a `chmod` or an unstaged file all show up. It counts only for the same checkout and an unedited `handoff.md`; else tm goes by the time in `updated:`, and for an older date-only value by the file's time when it is from that day, else the start of the day. It may list too much, never too little.
+- Another task's files do not count as new, unless this task has a step without `owns` or an open step that owns them.
+- The handoff is printed whole; over 20,000 characters only its start and its next step, and tm says so. Secrets are masked in the whole output.
+- `checkpoint`, `handoff` and `resume` warn about a handoff that is too long, keeps dated entries, has no next step, is still the empty template or seems to hold a secret (by line number).
 
 ## Spec and step graph
 

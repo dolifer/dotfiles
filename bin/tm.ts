@@ -12,7 +12,7 @@ import {
   parseComments, serialiseComments, emptyComments,
   makeAnchor, addThread, replyToThread, setThreadStatus, reconcileThreads,
   normaliseText,
-  sessionLogPath, parseSessionLog, serialiseSessionLog, appendSession, rootCandidates,
+  sessionLogPath, parseSessionLog, serialiseSessionLog, appendSession, rootCandidates, isoLocal,
 } from "./tm-plugin/tm-core/store.ts"
 import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-plugin/tm-core/types.ts"
 import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
@@ -20,7 +20,7 @@ import {
   DEFAULT_STOP_LINE, parseSpec, serialiseSpec, emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine,
   isStopLine, formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy, setAutonomy, setGoal,
 } from "./tm-plugin/tm-core/spec.ts"
-import { nextSteps, statusAfterEvidence, formatNext } from "./tm-plugin/tm-core/graph.ts"
+import { nextSteps, ownsOverlap, statusAfterEvidence, formatNext } from "./tm-plugin/tm-core/graph.ts"
 import {
   eventLine, statusEvents, parseEvidenceInput, unprovenItems, missingSources, serialiseEvidence, tailLines, parseEvents,
 } from "./tm-plugin/tm-core/events.ts"
@@ -52,7 +52,11 @@ import { resolve as resolvePath } from "node:path"
 import { CONFIG_DEFAULTS, formatConfig, setConfig } from "./tm-plugin/tm-core/config.ts"
 import type { TmConfig } from "./tm-plugin/tm-core/config.ts"
 import { PLAN_SYSTEM, planRequest } from "./tm-plugin/tm-core/plan.ts"
-import { composeHandoff, HANDOFF_RESULT } from "./tm-plugin/tm-core/handoff.ts"
+import { composeHandoff, HANDOFF_RESULT, warningLines } from "./tm-plugin/tm-core/handoff.ts"
+import { eventText, handoffTime, logEntry, parseLog, renderResume } from "./tm-plugin/tm-core/resume.ts"
+import type { Since } from "./tm-plugin/tm-core/resume.ts"
+import { fileStates, handoffHash, headMove, parseSnapshot, readRefs, takeSnapshot } from "./tm-plugin/tm-core/snapshot.ts"
+import type { Snapshot } from "./tm-plugin/tm-core/snapshot.ts"
 import { isOwnRequest } from "./tm-plugin/tm-core/serve-guard.ts"
 import { transcriptCalls, contextTokens } from "./tm-plugin/tm-core/session.ts"
 import { auditCalls, formatAudit } from "./tm-plugin/tm-core/audit.ts"
@@ -93,6 +97,8 @@ if (textAt !== -1) ARGS.push(...Deno.args.slice(textAt + 1))
 
 // Set by the plugin's hooks, which change the store through this CLI: the task their session holds
 const HOOK_TASK = Deno.env.get("TM_HOOK_TASK") || ""
+// How many of the last ARGS came after --
+const TEXT_COUNT = textAt === -1 ? 0 : Deno.args.length - textAt - 1
 
 // ── Store and project paths ───────────────────────────────────────────────────
 // Task files live in the store under HOME. A task's project is where its checks, git and gh run.
@@ -129,6 +135,11 @@ async function readFile(path: string): Promise<string | null> {
 // Every write of the CLI goes to the store: locked and atomic
 const writeFile = (path: string, content: string) => withLock(HOME, () => atomicWrite(path, content))
 const locked = <T>(fn: () => Promise<T>) => withLock(HOME, fn)
+// Whole lines, also after a last line that was left without its newline
+const appendText = (path: string, text: string) => locked(async () => {
+  const old = await readFile(path) ?? ""
+  await writeFile(path, old + (old && !old.endsWith("\n") ? "\n" : "") + text)
+})
 
 // ── Index helpers ─────────────────────────────────────────────────────────────
 
@@ -668,7 +679,7 @@ async function syncLocked(task: Task, mode: "auto" | "cheap" | "full", exec0?: O
 async function appendEvents(slug: string, events: readonly TmEvent[]): Promise<void> {
   if (!events.length) return
   const path = taskFiles(slug).eventsJsonl
-  await locked(async () => await writeFile(path, (await readFile(path) ?? "") + events.map(eventLine).join("")))
+  await appendText(path, events.map(eventLine).join(""))
 }
 
 async function loadDetails(task: Task): Promise<Map<number, StepDetail | null>> {
@@ -802,7 +813,7 @@ async function commitStep(task: Task, n: number, title: string, owns: readonly s
       return
     }
     const sha = (await gitHead(root))?.slice(0, 12)
-    await appendEvents(task.slug, [{ ts, task: task.id, type: "step.commit", step: n, id: sha, note: plan.message }])
+    await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "step.commit", step: n, id: sha, note: plan.message }])
     console.log(`  ✓ committed ${sha}: ${plan.message}`)
   })
 }
@@ -855,6 +866,7 @@ function setStatus(task: Task, n: number, status: Step["status"]): Task {
 //   auto-*:    evidence required; checks re-run; every acceptance item needs a proof;
 //              a review/human gate parks the step in "review" until `tm accept`
 async function cmdDone(args: string[] = []): Promise<void> {
+  const asOf = takeAsOf(args)
   const { task, root } = await activeOrExit()
 
   const evIdx = args.indexOf("--evidence")
@@ -904,7 +916,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
       acceptance: input.acceptance ?? [], unverified: input.unverified ?? [], sources: input.sources ?? [], notes: input.notes ?? "",
     }
     await writeFile(paths.evidenceMd(stepN), serialiseEvidence(evidence))
-    await appendEvents(task.slug, [{ ts, task: task.id, type: "evidence", step: stepN, note: evidence.passed ? "checks passed" : `${failed.length} check(s) failed` }])
+    await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "evidence", step: stepN, note: evidence.passed ? "checks passed" : `${failed.length} check(s) failed` }])
 
     if (failed.length) {
       for (const f of failed) console.error(`✗ ${f.cmd} → exit ${f.code}\n${f.tail}`)
@@ -925,12 +937,14 @@ async function cmdDone(args: string[] = []): Promise<void> {
 
   // --handoff-stdin: /tm-done passes what a model wrote from its conversation
   const written = args.includes("--handoff-stdin") ? await new Response(Deno.stdin.readable).text() : null
+  const snap = written === null ? null : await snapshotOf(task, asOf)
   const updated = await locked(async () => {
+    // the handoff knows that this step closes, so that is no news after it
+    const after = await updateTask(task, t => finalStatus === "done" ? markStepDone(t, stepN, ts.slice(0, 10)) : setStatus(t, stepN, "review"), snap?.at ?? new Date().toISOString())
     if (autonomy === "guided") {
-      const handoff = await writeHandoff(task, stepN, true, written)
+      const handoff = await writeHandoff(task, stepN, true, written, snap)
       if (written !== null) console.log(handoff)
     }
-    const after = await updateTask(task, t => finalStatus === "done" ? markStepDone(t, stepN, ts.slice(0, 10)) : setStatus(t, stepN, "review"), ts)
     if (SESSION_ID) await recordSession(after, [stepN], after.status === "done" ? "done" : "step-done")
     return after
   })
@@ -2420,6 +2434,10 @@ async function cmdStep(args: string[]): Promise<void> {
         ...stepGraphFields({ ...base, ...patch }),
       }
       await writeFile(detailPath, serialiseStepDetail(detail))
+      const after = parseStepDetail(serialiseStepDetail(detail), task.id)
+      const fields = (["body", "acceptance", "refs", "deps", "owns", "checks", "gate", "kind", "model", "agent", "effort"] as const)
+        .filter(k => JSON.stringify(after?.[k] ?? []) !== JSON.stringify(base?.[k] ?? []))
+      if (fields.length) await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "step.changed", step: stepN, note: fields.join(", ") }])
     })
     console.log(`✓ step-${stepN}.md written`)
     return
@@ -2615,21 +2633,227 @@ async function cmdSwitch(id: string, from: string): Promise<void> {
 
 // ── tm handoff / config / audit / cost ──────────────────────────────────────
 
+type NewSnapshot = Omit<Snapshot, "handoff">
+const snapshotOf = (task: Task, asOf?: Date): Promise<NewSnapshot> => {
+  const root = checkoutOf(task)
+  return takeSnapshot(git, root, realPath(root), asOf)
+}
+
+// --as-of <iso>: when the handoff on stdin began to be written. Taken out of args.
+function takeAsOf(args: string[]): Date | undefined {
+  const i = args.findIndex(a => a === "--as-of" || a.startsWith("--as-of="))
+  if (i === -1) return
+  const value = args[i] === "--as-of" ? args.splice(i, 2)[1] ?? "" : args.splice(i, 1)[0]!.slice("--as-of=".length)
+  const at = new Date(/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(value) ? value : NaN)
+  if (at.getTime() <= Date.now()) return at
+  console.error("--as-of needs a time with offset that is not in the future, like 2030-01-02T14:03:05Z")
+  Deno.exit(1)
+}
+
 // written: a handoff body a model wrote from its conversation; a terminal has none, and keeps what is there
-function writeHandoff(task: Task, stepN: number, isClosing = false, written: string | null = null): Promise<string> {
+function writeHandoff(task: Task, stepN: number, isClosing = false, written: string | null = null, snap: NewSnapshot | null = null): Promise<string> {
   return locked(async () => {
-    const path = taskFiles(task.slug).handoffMd
-    const { text, kind } = composeHandoff({ id: task.id, slug: task.slug, step: stepN, isClosing }, await readFile(path), written)
+    const { handoffMd: path, snapshotJson } = taskFiles(task.slug)
+    const at = snap ? new Date(snap.at) : new Date()
+    const { text, kind } = composeHandoff({ id: task.id, slug: task.slug, step: stepN, isClosing }, await readFile(path), written, isoLocal(at))
     await writeFile(path, text)
+    if (kind === "written" && snap) await writeFile(snapshotJson, JSON.stringify({ ...snap, handoff: await handoffHash(text) }, null, 1) + "\n")
     return HANDOFF_RESULT[kind]
   })
 }
 
 async function cmdHandoff(args: string[]): Promise<void> {
+  const asOf = takeAsOf(args)
   const { task } = await activeOrExit()
   const written = args.includes("--from-stdin") ? await new Response(Deno.stdin.readable).text() : null
-  const result = await writeHandoff(task, task.activeStep, false, written)
+  const result = await writeHandoff(task, task.activeStep, false, written, written === null ? null : await snapshotOf(task, asOf))
   console.log(`${result}\n${taskFiles(task.slug).handoffMd}`)
+  for (const w of warningLines(await readFile(taskFiles(task.slug).handoffMd))) console.log(w)
+}
+
+// ── tm checkpoint / resume ───────────────────────────────────────────────────
+
+// tm checkpoint [<id>] "<line>" [--handoff-stdin [--as-of <iso>]]: one command saves the log line and the handoff
+async function cmdCheckpoint(args: string[]): Promise<void> {
+  const flags = args.slice(0, args.length - TEXT_COUNT), text = args.slice(flags.length)
+  const asOf = takeAsOf(flags)
+  const words = flags.filter(a => a !== "--handoff-stdin")
+  const usage = () => { console.error('Usage: tm checkpoint [<task-id>] "<line>" [--handoff-stdin [--as-of <iso>]]'); Deno.exit(1) }
+  if (words.some(a => /^--\S*$/.test(a))) usage()
+  const all = [...words, ...text]
+  const ref = words[0] ?? ""
+  const found = findTask(await loadIndex(), ref)
+  const named = found.ok || !!found.error || /^TM-\d+$/.test(ref)
+  const line = all.slice(named ? 1 : 0).join(" ").trim()
+  if (!line) usage()
+  const { task } = await activeOrExit(named ? ref : undefined)
+  const written = flags.includes("--handoff-stdin") ? await new Response(Deno.stdin.readable).text() : null
+  const paths = taskFiles(task.slug)
+  const snap = written === null ? null : await snapshotOf(task, asOf)
+  const result = await locked(async () => {
+    // the handoff's own time: this line is no news after it
+    await appendText(paths.logMd, logEntry(line, snap ? isoLocal(new Date(snap.at)) : undefined))
+    return snap && await writeHandoff(task, task.activeStep, false, written, snap)
+  })
+  console.log(`checkpoint saved: ${task.id}`)
+  if (result === HANDOFF_RESULT.written) console.log(result)
+  else {
+    console.log(`handoff.md was not rewritten for this checkpoint: ${
+      result === null ? `if the state changed, pipe the new one to tm checkpoint ${task.id} --handoff-stdin "<line>"`
+      : result === HANDOFF_RESULT.kept ? "the text on stdin is no handoff or the same one, so the previous one is kept and marked stale"
+      : "there is only the empty template: fill it in"}`)
+  }
+  for (const w of warningLines(await readFile(paths.handoffMd))) console.log(w)
+}
+
+// Of these files (changed now, or gone from that list) the ones that count as news for this task, and how to
+// print the changed ones. Another task's do not count, but only when this one clearly does not own them.
+async function sortFiles(task: Task, root: string, all: readonly string[], isNew: (f: string) => boolean, gone: readonly string[]): Promise<{ lines: string[]; gone: string[]; changed: boolean }> {
+  if (!all.length && !gone.length) return { lines: [], gone: [], changed: false }
+  const marks = new Map<string, string>()
+  const idx = loadIndexSync()
+  const mine = new Set<string>(), mineOpen = new Set<string>()
+  const openOwns: string[] = [], theirOwns: string[] = []
+  let unclear = !task.steps.length   // a step that names no paths may have changed anything
+  // steps often share paths: ask git once for each
+  const seen = new Map<string, string[]>()
+  const under = async (spec: string) => seen.get(spec) ?? seen.set(spec, (await changedFiles(root, [spec]))?.all ?? []).get(spec)!
+  for (const e of idx.tasks) {
+    if (e.id !== task.id && (e.status === "done" || !e.projectRoot || realPath(checkoutOf(e, idx)) !== realPath(root))) continue
+    const other = e.id === task.id ? task : await loadTask(e.slug)
+    if (!other) continue
+    const details = await loadDetails(other)
+    for (const s of other.steps) {
+      const owns = details.get(s.n)?.owns ?? [], specs = ownsPathspecs(owns)
+      const open = s.status !== "done" && s.status !== "skipped"
+      if (e.id !== task.id) theirOwns.push(...owns)
+      else {
+        if (!specs.length) unclear = true
+        if (open) openOwns.push(...owns)
+      }
+      for (const spec of specs) {
+        for (const f of await under(spec)) {
+          if (e.id !== task.id) marks.set(f, `${other.id} step ${s.n} owns it`)
+          else { mine.add(f); if (open) mineOpen.add(f) }
+        }
+      }
+    }
+  }
+  for (const f of mine) marks.delete(f)
+  for (const [f, who] of await foreignFiles(root, await othersIn(task))) marks.set(f, `${who} owns it, in progress`)
+  const news = new Set(all.filter(f => isNew(f) && (unclear || !marks.has(f) || mineOpen.has(f))))
+  // git cannot match a file that is gone: only plain paths and folders say for sure whose it was
+  const isTheirs = (f: string) => theirOwns.some(o => {
+    const path = o.trim().replace(/^\.\//, "").replace(/\/(\*\*)?$/, "")
+    return !/[*?[]/.test(path) && (f === path || f.startsWith(`${path}/`))
+  })
+  const left = gone.filter(f => unclear || !isTheirs(f) || (openOwns.length > 0 && ownsOverlap(openOwns, [f])))
+  const rank = (f: string) => news.has(f) ? 0 : marks.has(f) ? 2 : 1
+  return {
+    lines: [...all].sort((a, b) => rank(a) - rank(b)).map(f => marks.has(f) ? `${f} (${marks.get(f)})` : f),
+    gone: left, changed: news.size > 0 || left.length > 0,
+  }
+}
+
+async function pushState(root: string): Promise<string> {
+  const branch = (await git(root, "symbolic-ref", "--short", "-q", "HEAD")).out.trim()
+  if (!branch) return "Not pushed: unknown, a detached HEAD has no upstream."
+  const n = await git(root, "rev-list", "--count", "@{upstream}..HEAD")
+  return n.ok ? `Not pushed: ${n.out.trim()} commit(s) on ${branch}.` : `Not pushed: unknown, ${branch} has no upstream.`
+}
+
+const COMMITS_MAX = 200
+
+// What happened after the handoff. Reads only: nothing is fetched, pushed or changed in the project.
+async function sinceHandoff(task: Task, handoff: string | null): Promise<Since> {
+  const paths = taskFiles(task.slug)
+  const mtime = await Deno.stat(paths.handoffMd).then(s => s.mtime?.getTime(), () => undefined)
+  const snap = await parseSnapshot(await readFile(paths.snapshotJson), handoff)
+  const at = snap ? Date.parse(snap.at) : handoffTime(handoff, mtime)
+  const from = at || Date.parse(task.created) || 0
+  const events = await readEvents(task.slug)
+  const fresh = events.filter(e => !(Date.parse(e.ts) <= from))
+  const logged = parseLog(await readFile(paths.logMd) ?? "").filter(l => l.at > from).map(l => l.line)
+  // housekeeping is not news
+  const news = fresh.filter(e => !["step.commit", "orca.sync", "route.fallback"].includes(e.type)).map(eventText)
+  const commits = fresh.filter(e => e.type === "step.commit").map(e => `${e.id ?? "?"} ${e.note ?? ""}`)
+
+  const root = checkoutOf(task)
+  const base = { at, logged, events: news, commits }
+  const inGit = isDir(root) && (await git(root, "rev-parse", "--is-inside-work-tree")).out.trim() === "true"
+  if (!inGit) {
+    const changed = !!(logged.length || news.length || commits.length)
+    return { ...base, others: [], moved: "", dirty: [], gone: [], changed, push: `${root} is not a git folder: no commits or uncommitted files to report.` }
+  }
+  // the state the handoff saw, when it was this checkout's; else only the time is left to go by
+  const was = snap?.checkout === realPath(root) ? snap.git : null
+  const mine = (was ? fresh : events).flatMap(e => e.type === "step.commit" && e.id ? [e.id] : [])
+  const theirs: { sha: string; task: string }[] = []
+  for (const e of (await loadIndex()).tasks) {
+    if (e.id === task.id) continue
+    for (const ev of await readEvents(e.slug)) if (ev.type === "step.commit" && ev.id) theirs.push({ sha: ev.id, task: e.id })
+  }
+  const ownerOf = (sha: string) => theirs.find(t => sha.startsWith(t.sha))?.task
+  const now = await readRefs(git, root) ?? { head: "", branch: "", branches: {} }
+  const tips = [...(now.head ? ["HEAD"] : []), "--branches"]
+  const range = was
+    ? ["--ignore-missing", ...tips, "--not", ...new Set([was.head, ...Object.values(was.branches)].filter(Boolean))]
+    : [`--since=@${Math.floor(from / 1000)}`, ...tips]
+  const hasCommits = !!now.head || Object.keys(now.branches).length > 0
+  const log = hasCommits ? await git(root, "log", "--no-show-signature", "-n", `${COMMITS_MAX}`, "--format=%H %s", ...range) : { ok: true, out: "" }
+  const found = log.out.split("\n").filter(Boolean)
+  let unknown = log.ok && found.length < COMMITS_MAX ? 0 : 1
+  const others = found.filter(l => !mine.some(sha => l.startsWith(sha))).map(l => {
+    const sha = l.slice(0, l.indexOf(" "))
+    const owner = ownerOf(sha)
+    if (!owner) unknown++
+    return `${sha.slice(0, 12)} ${l.slice(sha.length + 1)}${owner ? ` (${owner})` : ""}`
+  })
+  if (!log.ok) others.push("unknown: git log failed")
+  const move = was && await headMove(git, root, was, now, sha => !!ownerOf(sha))
+
+  const files = await fileStates(git, root)
+  // a file that is no longer changed because a commit took it is told by that commit
+  const taken = was?.head && now.head !== was.head
+    ? new Set((await git(root, "diff", "--name-only", "--no-renames", "--relative", "-z", was.head, "HEAD")).out.split("\0")) : new Set<string>()
+  const dirty = await sortFiles(task, root, [...files?.keys() ?? []],
+    f => was ? was.files[f] !== files!.get(f)!.state : files!.get(f)!.touched > from,
+    files && was ? Object.keys(was.files).filter(f => !files.has(f) && !taken.has(f)) : [])
+  return {
+    ...base, others, moved: move?.line ?? "", gone: dirty.gone, push: await pushState(root),
+    dirty: files ? dirty.lines : ["unknown: git status failed"],
+    changed: !!(logged.length || news.length || commits.length || unknown || move?.isNews || dirty.changed || !files),
+  }
+}
+
+// tm resume [<id>]: with a session it attaches the task, without one it only prints
+async function cmdResume(id: string): Promise<void> {
+  let { task } = await activeOrExit(id || undefined)
+  let status = "No session here: printed only, not attached."
+  if (task.status === "done") status = "This task is done: printed to read, not attached."
+  else if (POINTER_ID) {
+    task = await locked(async () => {
+      const now = (await loadTask(task.slug)) ?? task
+      const next = now.status === "paused" ? { ...now, status: "active" as const } : now
+      if (next !== now) await saveTask(next)
+      await setActive(next.id)
+      return next
+    })
+    status = "Attached to this session."
+  }
+  const paths = taskFiles(task.slug)
+  const handoff = await readFile(paths.handoffMd)
+  console.log(renderResume({
+    task, status,
+    checkout: checkoutOf(task),
+    spec: await loadSpecFor(task),
+    detail: (await loadDetails(task)).get(task.activeStep) ?? null,
+    stepFile: await readFile(paths.stepDetailMd(task.activeStep)),
+    handoff, handoffPath: paths.handoffMd,
+    log: (await readFile(paths.logMd) ?? "").split("\n").filter(Boolean),
+    since: await sinceHandoff(task, handoff),
+    warnings: warningLines(handoff),
+  }))
 }
 
 // Read-only health check of tm and its provider routing; exit 1 only on a FAIL
@@ -2872,7 +3096,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(import list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help)
+  cmds=(import list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach checkpoint resume worktree context completion help)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id": *"[^"]*"' | command sed 's/.*: *"//;s/"//')"})
   local state
   _arguments \\
@@ -2883,7 +3107,7 @@ _tm() {
     cmd) _describe 'command' cmds ;;
     arg)
       case \$words[2] in
-        show|switch|attach|worktree) _describe 'task id' ids ;;
+        show|switch|attach|checkpoint|resume|worktree) _describe 'task id' ids ;;
       esac
     ;;
   esac
@@ -2894,9 +3118,9 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help"
+  local cmds="list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach checkpoint resume worktree context completion help"
   case "\$prev" in
-    --task|show|switch|attach|worktree)
+    --task|show|switch|attach|checkpoint|resume|worktree)
       local ids
       ids=\$(tm list --json 2>/dev/null | grep -o '"id": *"[^"]*"' | sed 's/.*: *"//;s/"//')
       COMPREPLY=( \$(compgen -W "\$ids" -- "\$cur") )
@@ -2912,10 +3136,10 @@ complete -F _tm_complete tm`)
 function __tm_ids
   tm list --json 2>/dev/null | string match -r '"id": *"[^"]*"' | string replace -r '.*: *"(.*)"' '$1'
 end
-set -l cmds list new status done show switch attach worktree context completion
+set -l cmds list new status done show switch attach checkpoint resume worktree context completion
 complete -c tm -f -n "__fish_use_subcommand" -a "\$cmds"
 complete -c tm -l task -x -a "(__tm_ids)" -d "the task the command is about"
-for sub in show switch attach worktree
+for sub in show switch attach checkpoint resume worktree
   complete -c tm -f -n "__fish_seen_subcommand_from \$sub" -a "(__tm_ids)"
 end`)
   } else {
@@ -3629,7 +3853,7 @@ async function cmdImport(args: string[]): Promise<void> {
 const [cmd, ...rest] = ARGS
 
 // Help goes to stdout with exit 0, before any command runs
-const help = cliHelp(ARGS)
+const help = cliHelp(ARGS.slice(0, ARGS.length - TEXT_COUNT))  // a help flag after -- is text
 if (help !== null) { console.log(help); Deno.exit(0) }
 
 // one commit per command, also when it stops early with Deno.exit
@@ -3663,6 +3887,8 @@ switch (cmd) {
   case "spec":       await cmdSpec(rest); break
   case "plan":       await cmdPlan(rest); break
   case "handoff":    await cmdHandoff(rest); break
+  case "checkpoint": await cmdCheckpoint(rest); break
+  case "resume":     await cmdResume(rest[0] ?? TASK_FLAG); break
   case "config":     await cmdConfig(rest); break
   case "doctor":     await cmdDoctor(rest); break
   case "audit":      await cmdAudit(rest); break

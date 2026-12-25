@@ -94,6 +94,7 @@ Deno.test("[checkout] two tasks in one branch close steps at once: two commits, 
     // the user staged work that is nobody's: an edit, a deletion, a rename and a new file
     await s.write("other/edit.txt", "staged")
     await s.write("other/new.txt")
+    await s.write("other/loose.txt")   // the sixth: always more than the list of what is left shows
     await s.git(s.app, "add", "other/edit.txt", "other/new.txt")
     await s.write("other/edit.txt", "not staged")
     await s.git(s.app, "rm", "-q", "other/gone.txt")

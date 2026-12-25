@@ -101,7 +101,7 @@ export type TmEvent = {
     | "task.created" | "task.planned" | "step.status" | "spec.approved" | "spec.answered" | "spec.changed" | "evidence"
     | "run.dispatch" | "step.ask" | "step.answer" | "step.fail" | "review.verdict"
     | "pr.opened" | "pr.disposition" | "pr.replied" | "step.commit"
-    | "route.fallback" | "orca.sync"
+    | "route.fallback" | "orca.sync" | "step.changed"
   readonly step?: number
   readonly id?: string          // run.dispatch: worker dispatch id; review.verdict: the head it reviewed; step.commit: the commit
   readonly attempt?: number     // run.dispatch: 1 for the first worker on a step
@@ -154,7 +154,7 @@ export type Index = {
 export type Handoff = {
   readonly task: string        // task id
   readonly step: number        // step number this handoff covers
-  readonly updated: string     // ISO date
+  readonly updated: string     // ISO time with offset; older files hold a date only
   readonly sessionId?: string  // Claude Code session ID that wrote this handoff
   readonly decisions: readonly string[]
   readonly traps: readonly string[]
@@ -219,6 +219,8 @@ export type TaskPaths = {
   readonly commentsJson: string // .../comments.json
   readonly specMd: string      // .../spec.md
   readonly eventsJsonl: string // .../events.jsonl
+  readonly logMd: string       // .../log.md, one timestamped line per entry
+  readonly snapshotJson: string // .../handoff.snapshot.json, the checkout when the handoff was written
   evidenceMd: (n: number) => string    // .../step-N.evidence.md
   stepDetailMd: (n: number) => string  // .../step-N.md
 }

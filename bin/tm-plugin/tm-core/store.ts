@@ -30,9 +30,19 @@ export function taskPaths(home: string, slug: string): TaskPaths {
     commentsJson:  `${dir}/comments.json`,
     specMd:        `${dir}/spec.md`,
     eventsJsonl:   `${dir}/events.jsonl`,
+    logMd:         `${dir}/log.md`,
+    snapshotJson:  `${dir}/handoff.snapshot.json`,
     evidenceMd:    (n: number) => `${dir}/step-${n}.evidence.md`,
     stepDetailMd:  (n: number) => `${dir}/step-${n}.md`,
   }
+}
+
+// Local time with its offset, the form of every time a person reads in the store
+export function isoLocal(d = new Date()): string {
+  const off = -d.getTimezoneOffset()
+  const two = (n: number) => String(n).padStart(2, "0")
+  const local = new Date(d.getTime() + off * 60_000).toISOString().slice(0, -1)
+  return `${local}${off < 0 ? "-" : "+"}${two(Math.floor(Math.abs(off) / 60))}:${two(Math.abs(off) % 60)}`
 }
 
 // The per-folder store tm used before; only tm import and doctor look at it

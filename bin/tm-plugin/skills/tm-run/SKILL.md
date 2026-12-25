@@ -11,6 +11,8 @@ If `TM_ROLE=worker` is set in your environment, stop. Workers never coordinate.
 
 ## Select the task
 
+A fresh session starts with `tm resume <id>`: it prints the task and what changed since the handoff.
+
 Use the requested ID or take `task` from `tm next --json`. Keep that ID throughout the run, including after the final step when the active task can change. Work in its checkout. Before dispatch, check `tm next <id> --json` for an approved spec and its stop line. Stop if the spec is missing, stale, unapproved, has open questions or sets the stop line to `plan`. Name the task in every command: the positional id where the command takes one, else `--task <id>`. A worker or a session without an id (Copilot) holds no current task, and finishing the last step releases it from every session. In Claude Code and Codex also `tm attach <id>` for an unfinished task. Give each separate worker the brief, which carries `--task <id>`, and require it to keep that flag on every `done`, `ask` or `fail` command.
 
 For Orca-managed tasks with authorized delegation, follow the Orca section before dispatch. Include `<id>` on every Orca run and `--max 1` in Codex. Otherwise use the loop for your host.

@@ -13,6 +13,12 @@ through `tm`, not by editing its files. Tasks left in a folder's `.claude/tasks`
 by an older tm come in with `tm import <folder> --dry-run`, then `tm import
 <folder>`, when the user asks.
 
+- A fresh session starts with `tm resume <id>`: Copilot holds no current task, so always name it. it prints the task and
+  what changed since the handoff. Follow its ACTION line before other work.
+- After a milestone (commit, decision, finding, rejected approach) run
+  `tm checkpoint <id> --handoff-stdin "<one line>"` with the new handoff on
+  stdin (`## Decisions made`, `## Traps to avoid`, `## Files touched`,
+  `## Next step`); without `--handoff-stdin` it only adds the log line.
 - Inspect with `tm status`, `tm list --json`, `tm show <id>` or `tm next <id> --json`.
   Copilot has no session id, so there is no current task and `tm attach` does
   not apply: name the task in every command, with its positional id or

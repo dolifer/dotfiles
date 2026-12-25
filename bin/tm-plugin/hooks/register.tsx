@@ -109,6 +109,9 @@ function taskContext(task: Task, detail?: StepDetail | null, spec?: Spec | null,
 
   if (task.notes) lines.push("", `Task description: ${task.notes}`)
 
+  lines.push("", "After a milestone (commit, decision, finding, rejected approach) checkpoint:",
+    `\`tm checkpoint ${task.id} --handoff-stdin "<one line>"\` with the new handoff on stdin.`)
+
   if (autonomy === "guided") {
     lines.push("", "When this step is complete, tell the user to run `/tm-done`.")
   } else {
@@ -143,17 +146,20 @@ async function tm($: EngineInterface, args: readonly string[], cwd: string, task
   return runTm((argv, init) => $.process.run(argv, init), args, { cwd, sessionId: await sessionId($), taskId, stdin })
 }
 
-// The fork sees this conversation, so it can say what was decided; a failed one never costs the old handoff
-async function forkHandoff($: EngineInterface, id: string, slug: string, stepN: number, isClosing = false): Promise<string> {
+// The fork sees this conversation, so it can say what was decided; a failed one never costs the old handoff.
+// It knows nothing of what happens while it writes, so the handoff's time (asOf) is taken before.
+async function forkHandoff($: EngineInterface, id: string, slug: string, stepN: number, isClosing = false): Promise<{ written: string; asOf: string }> {
+  const asOf = new Date().toISOString()
   $.ui.toast("Writing the handoff…")
   const reply = await $.model.fork({ prompt: handoffPrompt({ id, slug, step: stepN, isClosing }) }).catch(() => null)
-  return reply?.isAnswered ? reply.text : ""
+  return { written: reply?.isAnswered ? reply.text : "", asOf }
 }
 
 async function doWriteHandoff($: EngineInterface, slug: string, id: string, stepN: number): Promise<{ ok: boolean; text: string }> {
-  const written = await forkHandoff($, id, slug, stepN)
-  const r = await tm($, ["handoff", "--from-stdin"], await read($, hereRootAtom), id, written)
-  return { ok: r.ok, text: r.ok ? r.out.split("\n")[0] : `Handoff not written: ${r.out}` }
+  const { written, asOf } = await forkHandoff($, id, slug, stepN)
+  const r = await tm($, ["handoff", "--from-stdin", "--as-of", asOf], await read($, hereRootAtom), id, written)
+  const said = r.out.split("\n").filter((l, i) => i === 0 || l.startsWith("WARNING:")).join("\n")
+  return { ok: r.ok, text: r.ok ? said : `Handoff not written: ${r.out}` }
 }
 
 // The pane and prompt show this task, or none
@@ -240,6 +246,8 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "tm-status",  description: "Show active task status" })
     await $.command.register({ name: "tm-next",    description: "Show which steps can start now and why others wait" })
     await $.command.register({ name: "tm-handoff", description: "Write handoff doc for current step" })
+    await $.command.register({ name: "tm-checkpoint", description: "Save a log line and a handoff from this conversation — /tm-checkpoint <line>" })
+    await $.command.register({ name: "tm-resume",  description: "Attach a task and load what a fresh session needs — /tm-resume <id>" })
     await $.command.register({ name: "tm-attach",  description: "Attach this session to a task — /tm-attach <id>" })
     await $.command.register({ name: "tm-switch",  description: "Switch active task (writes handoff, compacts session)" })
     await $.command.register({ name: "tm-plan",    description: "Propose steps and open questions for the active task (Sonnet)" })
@@ -456,8 +464,8 @@ export const register: Register = (on, options) => {
 
     const id    = await read($, activeTaskId)
     const stepN = await read($, activeStepN)
-    const written = await forkHandoff($, id, slug, stepN, true)
-    const done = await tm($, ["done", "--handoff-stdin"], await read($, hereRootAtom), id, written)
+    const { written, asOf } = await forkHandoff($, id, slug, stepN, true)
+    const done = await tm($, ["done", "--handoff-stdin", "--as-of", asOf], await read($, hereRootAtom), id, written)
     if (!done.ok) return { text: done.out }
     const handoff = done.out.split("\n")[0]
     const updated = await loadTask((p) => $.fs.read(p), home, slug)
@@ -492,6 +500,38 @@ export const register: Register = (on, options) => {
     const { ok, text } = await doWriteHandoff($, slug, id, stepN)
     if (!ok) return { text }
     return { text: `${text}\n${taskPaths("~", slug).handoffMd}` }
+  })
+
+  // ── /tm checkpoint ───────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-checkpoint" }, async ($, e) => {
+    await refresh($)
+    const line = (e.args ?? "").trim()
+    if (!line) return { text: "Usage: /tm-checkpoint <one line on what changed>" }
+    const id = await read($, activeTaskId)
+    if (!id) return { text: "No active task — use /tm-resume <id> first" }
+    const { written, asOf } = await forkHandoff($, id, await read($, activeTaskSlug), await read($, activeStepN))
+    const r = await tm($, ["checkpoint", id, "--handoff-stdin", "--as-of", asOf, "--", line], await read($, hereRootAtom), undefined, written)
+    return { text: r.ok ? r.out : `Checkpoint not saved: ${r.out}` }
+  })
+
+  // ── /tm resume ───────────────────────────────────────────────────────────
+
+  on("command.run", { command: "tm-resume" }, async ($, e) => {
+    await refresh($)
+    const target = e.args?.trim() || await read($, activeTaskId)
+    if (!target) return { text: "Usage: /tm-resume <task-id>" }
+    const r = await tm($, ["resume", "--", target], await read($, hereRootAtom))
+    if (!r.ok) return { text: `Not resumed: ${r.out}` }
+    await refresh($)
+    // the CLI's first three lines: the task, whether this session now holds it, and the handoff's state
+    const [head = "", status = "", state = ""] = r.out.split("\n")
+    const behind = state !== "Handoff state: current"
+    return {
+      text: `${head.replace(/^# /, "")}\n${status}\n${behind ? "The handoff is behind: see the digest Claude got." : "Handoff is current."}`,
+      isTextDisplayOnly: true,
+      context: [`The user ran /tm-resume. \`tm resume\` printed:\n\n${r.out}\n\nAct on an ACTION line if there is one, then wait for the user's next message.`],
+    }
   })
 
   // ── /tm switch ───────────────────────────────────────────────────────────

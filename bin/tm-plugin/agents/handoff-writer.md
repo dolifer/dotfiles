@@ -21,7 +21,7 @@ Write a complete `handoff.md` using this exact structure:
 ---
 task: <task-id>
 step: <step-number>
-updated: <today-iso-date>
+updated: <now, with offset, like 2030-01-02T14:03:05+02:00>
 ---
 
 # Handoff — <task-id>, entering Step <next-step-number>
