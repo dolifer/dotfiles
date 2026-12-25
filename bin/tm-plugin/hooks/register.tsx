@@ -209,26 +209,31 @@ async function loadConfig(read: (p: string) => Promise<string>, home: string): P
   } catch { return {} }
 }
 
+// Folder and settings. Needed again after a /clear: the engine empties the plugin's state
+async function setUp($: EngineInterface, seed: TmConfig): Promise<{ cwd: string; home: string }> {
+  const cwd  = await $.session.cwd()
+  const home = await homeDir($)
+  const root = await findProjectRoot((p) => $.fs.stat(p), (p) => $.fs.read(p), cwd, home)
+  update($, projectRootAtom, () => root)
+  update($, hereRootAtom, () => root)
+  // /tm-config choices survive restarts: the saved file wins over the plugin options
+  const fileCfg = await loadConfig((p) => $.fs.read(p), home)
+  update($, configAtom, () => ({ ...seed, ...fileCfg }))
+  return { cwd, home }
+}
+
 export const register: Register = (on, options) => {
 
   // plugin.json userConfig seeds defaults; ~/.tm/config.json (written by /tm-config) overrides them
   const seed = configFromPluginOptions(options)
-  let cleared = ""  // the session a /clear just ended
+  let lastSession = ""  // the session this process ran before a /clear or fork; plugin state does not survive those
 
   // ── session.start ─────────────────────────────────────────────────────────
 
   on("session.start", async ($, e, next) => {
-    const cwd  = await $.session.cwd()
-    const home = (await $.env.get("HOME")) ?? ""
-    const root = await findProjectRoot((p) => $.fs.stat(p), (p) => $.fs.read(p), cwd, home)
-    update($, projectRootAtom, () => root)
-    update($, hereRootAtom, () => root)
-
-    // /tm-config choices survive restarts: the saved file wins over the plugin options
-    const fileCfg = await loadConfig((p) => $.fs.read(p), home)
-    update($, configAtom, () => ({ ...seed, ...fileCfg }))
-
+    const { cwd, home } = await setUp($, seed)
     const sid = await sessionId($)
+    lastSession = sid
     const fresh = !(await $.session.turns().catch(() => 0))
     await followChat($, sid, cwd, fresh)
     let task = await resolveActiveTask((p) => $.fs.read(p), home, sid)
@@ -260,6 +265,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "tm-checkpoint", description: "Save a log line and a handoff from this conversation — /tm-checkpoint <line>" })
     await $.command.register({ name: "tm-resume",  description: "Attach a task and load what a fresh session needs — /tm-resume <id>" })
     await $.command.register({ name: "tm-attach",  description: "Attach this session to a task — /tm-attach <id>" })
+    await $.command.register({ name: "tm-clear",   description: "Start empty: clear the conversation and let go of the task, which stays open" })
     await $.command.register({ name: "tm-switch",  description: "Switch active task (writes handoff, compacts session)" })
     await $.command.register({ name: "tm-plan",    description: "Propose steps and open questions for the active task (Sonnet)" })
     await $.command.register({ name: "tm-audit",   description: "Show session audit findings" })
@@ -588,6 +594,20 @@ export const register: Register = (on, options) => {
     return { text: `Switched to ${entry.id}: ${entry.title}\n${handoff}. Session compacted.\nStep ${entry.activeStep}/${entry.totalSteps} active.` }
   })
 
+  // ── /tm clear: /clear keeps the task, this lets go of it first ────────────
+
+  on("command.run", { command: "tm-clear" }, async ($) => {
+    const r = await tm($, ["clear"], await read($, hereRootAtom))
+    if (!r.ok) return { text: `${r.out}\nNothing was cleared.` }
+    await showTask($, null)
+    // /clear waits for the turn this command holds, so it runs once the reply is out
+    $.clock.after(0, () => {
+      void $.command.run({ command: "clear" }).catch((e: unknown) =>
+        $.ui.toast(`the conversation was not cleared (${e instanceof Error ? e.message : e}). Run /clear`, { place: "bar", key: "tm-active" }))
+    })
+    return { text: r.out.replace("tm resume", "/tm-resume") }
+  })
+
   // ── /tm attach ───────────────────────────────────────────────────────────
 
   on("command.run", { command: "tm-attach" }, async ($, e) => {
@@ -795,20 +815,14 @@ export const register: Register = (on, options) => {
 
   // ── /clear and /resume: the session id changes, and no session.start follows ──
 
-  on("session.end", async ($, e, next) => {
-    if (e.reason === "clear") cleared = e.sessionId
-    return next(e)
-  })
-
   on("classic.SessionStart", async ($, e, next) => {
     const result = await next(e)
     if (e.source !== "clear" && e.source !== "resume" && e.source !== "fork") return result
-    // /clear keeps the task: the CLI points the new id at it. A resumed session has its own pointer.
-    const old = e.source === "clear" ? cleared : ""
-    cleared = ""
-    // A fork does not say where it came from; what this process was showing is the task it copies
-    const forked = e.source === "fork" ? await read($, activeTaskId) : ""
-    const held = forked ? { id: forked } : await resolveActiveTask((p) => $.fs.read(p), await homeDir($), old).catch(() => null)
+    // /clear and a fork keep the task: the CLI points the new id at it. A resumed session has its own pointer.
+    const old = e.source === "resume" ? "" : lastSession
+    lastSession = e.session_id
+    const { home } = await setUp($, seed)
+    const held = await resolveActiveTask((p) => $.fs.read(p), home, old).catch(() => null)
     if (held) {
       const r = await runTm((argv, init) => $.process.run(argv, init), ["attach", held.id], { cwd: await read($, hereRootAtom), sessionId: e.session_id })
       if (!r.ok) await $.ui.toast(`${held.id} not carried over: ${r.out}. Run /tm-attach ${held.id}`, { place: "bar", key: "tm-active" })

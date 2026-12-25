@@ -104,6 +104,7 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-checkpoint <line>` — add the line to the task's `log.md` and save a new handoff written from this conversation, in one step
 - `/tm-resume <id>` — start a fresh session on a task: attaches it and gives Claude the output of `tm resume`
 - `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, switch with a handoff
+- `/tm-clear` — start empty: clears the conversation and lets go of the task. The task stays open, and nothing is saved first: run `/tm-checkpoint` before it to keep a handoff. Plain `/clear` keeps the task
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
 - `/tm-doctor` — read-only health check (see Providers and Orca)
 

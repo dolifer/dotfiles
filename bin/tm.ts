@@ -3037,6 +3037,17 @@ async function cmdAttach(id: string): Promise<void> {
   console.log(`Step ${entry.activeStep}/${entry.totalSteps} active`)
 }
 
+// tm clear: this session holds no task any more; the task itself is untouched
+async function cmdClear(): Promise<void> {
+  if (!POINTER_ID) { console.log("No session here, so no task is held."); return }
+  const id = await locked(async () => {
+    const held = await readSessionPointer(pointerIo, HOME, POINTER_ID)
+    if (held) await Deno.remove(sessionPointerPath(HOME, POINTER_ID))
+    return held
+  })
+  console.log(id ? `Released ${id}. The task stays as it is; pick it up again with tm resume ${id}` : "This session holds no task.")
+}
+
 async function cmdWorktree(id: string): Promise<void> {
   if (!id) { console.error("Usage: tm worktree <task-id>"); Deno.exit(1) }
   const found = await findEntryAcrossProjects(id)
@@ -3904,6 +3915,7 @@ switch (cmd) {
   case "switch":     await cmdSwitch(rest[0] ?? TASK_FLAG, rest[0] ? TASK_FLAG : ""); break
   case "attach":     if (rest.includes("--chat")) { await cmdAttachChat(rest); break }
                      await cmdAttach(rest[0] ?? TASK_FLAG); break
+  case "clear":      await cmdClear(); break
   case "worktree":   await cmdWorktree(rest[0] ?? TASK_FLAG); break
   case "context":    await cmdContext(rest.join(" ")); break
   case "note":       await cmdNote(rest.join(" ")); break

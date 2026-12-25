@@ -42,6 +42,8 @@ const TASKS = `Tasks
   /tm-list                        all tasks with progress
   /tm-attach <id>                 work on a task from another session or repo
   /tm-switch <id>                 hand off, compact, switch to another task
+  /tm-clear                       start empty: clear the conversation, let go of the task
+                                  (it stays open; /clear alone keeps it)
   Each session holds its own task; finishing a task releases it everywhere.
   Tasks in one checkout wait for each other's owned paths; tm worktree <id>
   gives a task its own.

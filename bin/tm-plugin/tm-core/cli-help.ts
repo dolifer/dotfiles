@@ -28,6 +28,7 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   cost:       ["[--session <id>]", "context tokens used by this session"],
   switch:     ["<task-id>", "pause the active task and activate another"],
   attach:     ["<task-id> | --chat <chat-id> [--fresh]", "make a task this session's current one (--chat: for the plugin, keeps an Orca chat's task over /clear)"],
+  clear:      ["", "let go of this session's task, which stays open (/tm-clear also empties the conversation)"],
   worktree:   ["<task-id>", "create a git worktree for a task: its checks and commits run there"],
   context:    ['"<note>"', "add a note to the task's context"],
   note:       ['"<note>"', "add a note to the active step"],
