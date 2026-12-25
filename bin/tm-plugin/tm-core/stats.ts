@@ -29,8 +29,9 @@ function stepMs(n: number, status: StepStatus, events: readonly TmEvent[], now: 
   // step 1 is active from creation, and no step.status event says so
   let since: number | undefined
   if (n === 1 && (working(status) || events.some(e => e.type === "step.status" && e.step === 1))) {
-    const created = events.find(e => e.type === "task.created")
-    if (created) since = Date.parse(created.ts)
+    // a task made without steps starts step 1 when it is planned
+    const start = events.find(e => e.type === "task.planned") ?? events.find(e => e.type === "task.created")
+    if (start) since = Date.parse(start.ts)
   }
   let total = 0
   let seen = false

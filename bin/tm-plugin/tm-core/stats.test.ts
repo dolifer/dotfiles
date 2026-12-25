@@ -37,6 +37,11 @@ Deno.test("taskStats: a step back to pending keeps its time; one never started h
   assertEquals(taskStats(task("pending"), [created], now).steps[0].ms, null)
 })
 
+Deno.test("taskStats: step 1 of a task planned later starts at planning", () => {
+  const planned: TmEvent = { ts: at(48), task: "TM-001", type: "task.planned" }
+  assertEquals(taskStats(task("active"), [created, planned], now).steps[0].ms, 12 * 60_000)
+})
+
 Deno.test("formatDuration and formatStats", () => {
   assertEquals([null, 30_000, 5 * 60_000, 65 * 60_000, 25 * 3_600_000].map(formatDuration), ["-", "<1m", "5m", "1h 5m", "1d 1h"])
   const out = formatStats(taskStats(task("active"), [created], now, new Map([[1, "claude opus"]])))
