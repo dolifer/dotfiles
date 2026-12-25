@@ -3,8 +3,10 @@
 # Build the shared tm CLI and install the Codex/Copilot skills and Claude Code plugin.
 # Run via install.sh or standalone: bash scripts/tm-plugin.sh [--codex-only|--copilot-only]
 #
-# The marketplace is this clone, and Claude Code reads the plugin straight from it,
-# so changes land in new sessions without bumping the version in plugin.json.
+# `dot update` (through install.sh) and `tm update` both end here.
+#
+# plugin.json has no version on purpose: Claude Code then uses the clone's commit as the
+# version, so every new commit is an update. A fixed number would leave the old copy in place.
 set -euo pipefail
 
 DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,8 +24,21 @@ if ! command -v deno > /dev/null 2>&1; then
 fi
 
 mkdir -p "$HOME/.local/bin"
-deno compile --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca \
-  --allow-net=localhost --output "$HOME/.local/bin/tm" "$DOTFILES/bin/tm.ts"
+COMMIT="$(git -C "$DOTFILES" rev-parse --short=12 HEAD)"
+EDITED=""
+if [[ -n "$(git -C "$DOTFILES" status --porcelain -- bin)" ]]; then EDITED="+edits"; fi
+json_escape() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
+printf '{"commit":"%s","date":"%s","clone":"%s"}\n' "$COMMIT$EDITED" \
+  "$(git -C "$DOTFILES" log -1 --format=%cs)" "$(json_escape "$DOTFILES")" > "$DOTFILES/bin/tm-build.json"
+
+# Built beside the old binary and moved over it, so a failed build or a running tm breaks nothing.
+# --quiet also silences the binary's own notice about optional tools that are not installed.
+NEW_TM="$HOME/.local/bin/.tm-new-$$"
+trap 'rm -f "$NEW_TM"' EXIT
+deno compile --quiet --include "$DOTFILES/bin/tm-build.json" --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca \
+  --allow-net=localhost --output "$NEW_TM" "$DOTFILES/bin/tm.ts"
+"$NEW_TM" --version
+mv -f "$NEW_TM" "$HOME/.local/bin/tm"
 
 link_skills() {
   local dest_root="$1"
@@ -60,16 +75,27 @@ if ! command -v claude > /dev/null 2>&1; then
   exit "$skill_status"
 fi
 
-if claude plugin marketplace list 2>/dev/null | grep -q "$MARKETPLACE"; then
+# Output is captured first: with pipefail, `claude ... | grep -q` can fail although it matched
+markets="$(claude plugin marketplace list 2>/dev/null || true)"
+if grep -q "$MARKETPLACE" <<<"$markets"; then
   claude plugin marketplace update "$MARKETPLACE"
 else
   claude plugin marketplace add "$DOTFILES"
 fi
 
-if claude plugin list 2>/dev/null | grep -q "$PLUGIN"; then
+plugins="$(claude plugin list 2>/dev/null || true)"
+if grep -q "$PLUGIN" <<<"$plugins"; then
   claude plugin update "$PLUGIN"
 else
   claude plugin install "$PLUGIN" --scope user
 fi
+
+# Trust what Claude Code recorded, not the messages above
+plugins="$(claude plugin list 2>/dev/null || true)"
+if ! grep -A3 "$PLUGIN" <<<"$plugins" | grep "$COMMIT" >/dev/null; then
+  echo "Claude Code did not take tm $COMMIT (see: claude plugin list)" >&2
+  exit 1
+fi
+echo "tm $COMMIT is in place; in open Claude sessions run /reload-plugins or restart"
 
 exit "$skill_status"

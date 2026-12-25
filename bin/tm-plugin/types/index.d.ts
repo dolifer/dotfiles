@@ -9,6 +9,7 @@ declare module 'claude-code' {
       stepTitle:          string
       taskStatus:         string
       projectRoot:        string
+      hereRoot:           string
       contextPct:         number
       healthBlocked:      boolean
       healthDeferredOnce: boolean

@@ -4,6 +4,9 @@
 # Runtime task state (created by tm CLI — machine-local)
 .claude/tasks/
 
+# Build stamp embedded in the tm binary (scripts/tm-plugin.sh)
+bin/tm-build.json
+
 # Generated plugin type stubs (regenerated on plugin load)
 bin/tm-plugin/.claude-plugin/types/claude-code/
 bin/tm-plugin/.claude-plugin/types/claude-code-tools/

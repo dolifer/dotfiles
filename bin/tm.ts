@@ -69,7 +69,7 @@ import {
 import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
-import plugin from "./tm-plugin/.claude-plugin/plugin.json" with { type: "json" }
+import { buildInfo, UPDATE_SCRIPT, versionLine } from "./tm-plugin/tm-core/build.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
 import type { TaskAnalysis } from "./tm-plugin/tm-core/analyse.ts"
@@ -2864,7 +2864,7 @@ async function cmdDoctor(args: string[]): Promise<void> {
   const root = findProjectRoot()
   const report = await runDoctor({
     exec: makeOrcaExec(root, 5000), env: (k) => Deno.env.get(k), home: HOME, root, readFile,
-    version: `tm ${plugin.version} (deno ${Deno.version.deno}, ${Deno.build.target})`,
+    version: versionLine(BUILD),
     dirState: async (p) => { try { for await (const _ of Deno.readDir(p)) break; return "ok" } catch (e) { return e instanceof Deno.errors.NotFound ? "missing" : "unreadable" } },
     current: async () => {
       const hit = await resolveActiveTask()
@@ -3848,9 +3848,23 @@ async function cmdImport(args: string[]): Promise<void> {
   }
 }
 
+// ── tm version / tm update ────────────────────────────────────────────────────
+
+// scripts/tm-plugin.sh embeds tm-build.json in the binary; a run from source has no build
+const BUILD = buildInfo(() => Deno.build.standalone ? Deno.readTextFileSync(new URL("./tm-build.json", import.meta.url)) : null)
+
+// The same two steps as `dot update`, without the rest of the dotfiles install
+async function cmdUpdate(): Promise<void> {
+  const clone = BUILD?.clone ?? Deno.env.get("DOTFILES") ?? `${HOME}/.dotfiles`
+  const { code } = await new Deno.Command("sh", {
+    args: ["-c", UPDATE_SCRIPT, "tm-update", clone], stdin: "inherit", stdout: "inherit", stderr: "inherit",
+  }).output()
+  if (code !== 0) { console.error("tm update failed: see the message above"); Deno.exit(code) }
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
-const [cmd, ...rest] = ARGS
+const [cmd, ...rest] = ["--version", "-v"].includes(ARGS[0]) ? ["version"] : ARGS
 
 // Help goes to stdout with exit 0, before any command runs
 const help = cliHelp(ARGS.slice(0, ARGS.length - TEXT_COUNT))  // a help flag after -- is text
@@ -3900,6 +3914,8 @@ switch (cmd) {
   case "review":     await cmdReview(rest.find(r => !r.startsWith("--")), rest.includes("--write")); break
   case "serve":      await cmdServe(); break
   case "import":     await cmdImport(rest); break
+  case "version":    console.log(versionLine(BUILD)); break
+  case "update":     await cmdUpdate(); break
   case "token":      await cmdToken(); break
   case "analyse":
   case "analyze":    await cmdAnalyse(rest[0]); break

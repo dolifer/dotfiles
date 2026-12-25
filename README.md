@@ -58,6 +58,7 @@ The same one-liner is safe on a machine that already has `~/.dotfiles`, in any s
 
 ```sh
 dot update     # sync with origin (keeps local edits, survives rewritten history), re-run install, restart zsh
+tm update      # only the tm part of that: newest code, CLI, plugin and skills
 dot reload     # restart zsh to pick up config changes
 dot edit       # open the repo in $EDITOR (Zed by default); dot edit .zshrc for one file
 dot status     # what you've changed; dot diff to see it
