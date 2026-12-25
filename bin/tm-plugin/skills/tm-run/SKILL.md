@@ -58,7 +58,7 @@ Run `tm run <id> --json --max 1` on each pass, including retries. Workers curren
 
 ## With Orca
 
-If the user wants Orca workers (or `tm run --via orca` was used before: an `orca.json` sits in the task folder), don't start subagents. Run `tm run --via orca` instead: it starts Orca workers on each step's routed agent and model (Codex, Copilot, ...), turns questions into Orca gates for the phone, and waits for them. When it returns, act on its last stop line as above, then run it again.
+If the user wants Orca workers (or `tm run --via orca` was used before: an `orca.json` sits in the task folder, `~/.tm/tasks/<slug>/`), don't start subagents. Run `tm run --via orca` instead: it starts Orca workers on each step's routed agent and model (Codex, Copilot, ...), turns questions into Orca gates for the phone, and waits for them. When it returns, act on its last stop line as above, then run it again.
 
 ## Resuming
 

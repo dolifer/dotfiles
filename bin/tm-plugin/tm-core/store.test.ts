@@ -189,22 +189,22 @@ Deno.test("addStep: appends a pending step", () => {
 // ── path helpers ───────────────────────────────────────────────────────────────
 
 Deno.test("taskPaths: returns correct paths", () => {
-  const p = taskPaths("/home/user/project", "TM-001-test")
-  assertEquals(p.dir, "/home/user/project/.claude/tasks/TM-001-test")
-  assertEquals(p.taskMd, "/home/user/project/.claude/tasks/TM-001-test/task.md")
-  assertEquals(p.handoffMd, "/home/user/project/.claude/tasks/TM-001-test/handoff.md")
+  const p = taskPaths("/home/user", "TM-001-test")
+  assertEquals(p.dir, "/home/user/.tm/tasks/TM-001-test")
+  assertEquals(p.taskMd, "/home/user/.tm/tasks/TM-001-test/task.md")
+  assertEquals(p.handoffMd, "/home/user/.tm/tasks/TM-001-test/handoff.md")
 })
 
 Deno.test("currentFilePath: returns .current path", () => {
   assertStrictEquals(
-    currentFilePath("/home/user/project"),
-    "/home/user/project/.claude/tasks/.current"
+    currentFilePath("/home/user", "/home/user/project").replace(/-[0-9a-f]+$/, ""),
+    "/home/user/.tm/current/project"
   )
 })
 
 Deno.test("globalCurrentPath: returns global .current path", () => {
   assertStrictEquals(
     globalCurrentPath("/home/user"),
-    "/home/user/.claude/tasks/.current"
+    currentFilePath("/home/user", "/home/user")
   )
 })

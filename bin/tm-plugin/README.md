@@ -11,7 +11,7 @@ In a new Codex thread, select the skill from the `$` picker. Codex CLI 0.179.0 s
 - `$tm:tm status` shows the current task. Try `$tm:tm plan TM-007` to propose steps.
 - `$tm:tm-run TM-007` coordinates an approved auto-task. Codex uses `tm run TM-007 --json --max 1` because parallel completions can overwrite each other. Without a worker it can execute one brief inline. Independent review still requires a separate reviewer.
 
-Claude Code and Codex use the same CLI, configuration and `.claude/tasks` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane, context hooks and transcript reports stay in Claude Code.
+Claude Code and Codex use the same CLI, configuration and `~/.tm` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane, context hooks and transcript reports stay in Claude Code.
 
 ## GitHub Copilot
 
@@ -33,9 +33,32 @@ No version bump is needed after a change: Claude Code reads the plugin straight 
 
 The same script builds the `tm` CLI into `~/.local/bin/tm` with Deno (in the Brewfile), so `dot install` keeps both current. `tm help` lists the commands; `tm <command> --help` shows one. Every `/tm-<name>` command also exists as `tm <name>`, for agents (they cannot run slash commands); a test fails if one is missing.
 
-Task ids are unique across folders (`~/.claude/tasks/registry.json` keeps the last one), so `tm show TM-007` or `tm attach TM-007` works from any repo or worktree. Older duplicates resolve to the task here, else the only unfinished one; otherwise `tm` lists them and you name one as `<folder>:TM-001` (`home:TM-001` for the home folder).
+## Task store
 
-Which task is current: each session has its own pointer, `~/.claude/tasks/.sessions/<session id>` (id from `CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`), written by `new`, `attach`, `switch`, `worktree` and `/tm-new`. Two sessions in one repo no longer overwrite each other. Order: the session's pointer; only if it has none, the repo's `.current`, then `~/.claude/tasks/.current`; then the task marked active in the index. A pointer to a missing or done task goes straight to the index. Without a Claude or Codex session id (a plain terminal) the shared `.current` files are written and read as before. The CLI deletes pointers older than 30 days when it writes one.
+All tasks live in one store in your home folder, whatever project they belong to:
+
+```
+~/.tm/
+  tasks/index.json     the one index
+  tasks/<id-slug>/     task.md, spec.md, handoff.md, step-N.md, evidence, events.jsonl, context/, ...
+  config.json          what tm config saves
+  sessions/, current/  current-task pointers
+```
+
+A task remembers its project (`projectRoot`): checks, step commits, `git` and `gh` run there, never in the store, also when you call `tm` from another folder or worktree. Nothing is written into the project. Ids come from the one index, so `tm show TM-007` or `tm attach TM-007` works anywhere.
+
+Writes are atomic (temp file plus rename) and every read-modify-write holds a lock on `~/.tm/store.lock`. It is an OS lock, so a process that dies releases it. `~/.tm` is its own local git repository with one commit per write command, made with a fixed `tm` identity and without your git config, hooks or signing. tm never adds a remote or pushes; pointers, locks and temp files are not committed. If git fails, tm warns and keeps the change. Claude hooks cannot lock, so they change the store by running the `tm` CLI, which must be on `PATH`. Sandboxed agents (Codex `workspace-write`) need `~/.tm` as a writable root.
+
+Tasks from an older tm, which kept them in `.claude/tasks` inside each folder, are copied in on request:
+
+```
+tm import [<folder>] --dry-run    # report only
+tm import [<folder>]              # <folder> holds .claude/tasks; default: the nearest one
+```
+
+The originals stay untouched and tm no longer reads them. Everything in each task folder is copied; a taken id gets a new one and is reported; running it again adds nothing. Import the home folder to bring its settings too. Current-task pointers are not carried over: `tm attach <id>`.
+
+Which task is current: each session has its own pointer, `~/.tm/sessions/<session id>` (id from `CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`), written by `new`, `attach`, `switch`, `worktree` and `/tm-new`. Two sessions in one repo no longer overwrite each other. Order: the session's pointer; only if it has none, the project's shared `.current`, then the home folder's; then the project's task marked active in the index. A pointer to a missing or done task goes straight to the index. Without a Claude or Codex session id (a plain terminal) the shared `.current` files are written and read as before. The CLI deletes pointers older than 30 days when it writes one.
 
 ## Layout
 
@@ -117,7 +140,7 @@ When `tm run` starts or resumes work in Orca, it names the calling chat or termi
 
 `tm run --via orca` is the same coordinator with [Orca](https://orca.dev) workers instead of subagents (Orca 1.4 or later, in the Brewfile; the app must be running: `orca open`). No Orca account is needed on the Mac.
 
-- One Orca Run per task, one Orca Task per step; each attempt is a new worker on that step's task (`--retry-of` the earlier dispatch). Workers start in the current checkout (`--worktree current`): steps own disjoint paths, and tm's task folder lives there. The task's spec points at `orca-step-<n>.md` in the task folder, which tm rewrites at every dispatch: the brief plus how to report back through Orca.
+- One Orca Run per task, one Orca Task per step; each attempt is a new worker on that step's task (`--retry-of` the earlier dispatch). Workers start in the current checkout (`--worktree current`): steps own disjoint paths, and tm's task folder is in the store. The task's spec points at `orca-step-<n>.md` in the task folder, which tm rewrites at every dispatch: the brief plus how to report back through Orca.
 - The worker runs on the step's route (see Providers and Orca): `--agent`, `--model` and `--effort` come from it.
 - A worker's `tm ask` becomes an Orca decision gate, so the question reaches the Orca phone app. Resolve it there (or `tm ask <n> --answer`), and the step starts again with the answer. Orca opens the gate only once the asking worker has settled, so it can show up a few seconds after the question. From a shell, `orca orchestration gate-resolve` needs `--from` set to the caller terminal in `orca.json`.
 - A step whose worker could not be started goes back to pending; a step tm shows running with no Orca worker for its current attempt is started on the next pass.
@@ -196,7 +219,7 @@ Shows context usage % in the pane. At configurable thresholds:
 
 ## ADHD mode
 
-On by default: every session gets compact, action-first response rules (from `ADHD_RULES` in `hooks/register.tsx`), including skills and agents. Turn off with `/tm-config adhdMode off`; it is saved to `~/.claude/tasks/.tm-config.json` and sticks across sessions. There is no separate skill to invoke. The rules reach the main session, not subagents.
+On by default: every session gets compact, action-first response rules (from `ADHD_RULES` in `hooks/register.tsx`), including skills and agents. Turn off with `/tm-config adhdMode off`; it is saved to `~/.tm/config.json` and sticks across sessions. There is no separate skill to invoke. The rules reach the main session, not subagents.
 
 ## Work rules
 

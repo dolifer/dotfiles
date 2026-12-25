@@ -8,6 +8,11 @@ Claude's `/tm-<command>` to `tm <command>` except for `/tm-run`, which requires
 the coordinator skill. The pane, context meter, audit and transcript analysis
 are Claude-specific.
 
+Tasks live in one store, `~/.tm/tasks/`, not in the checkout; change them
+through `tm`, not by editing its files. Tasks left in a folder's `.claude/tasks`
+by an older tm come in with `tm import <folder> --dry-run`, then `tm import
+<folder>`, when the user asks.
+
 - Inspect with `tm status`, `tm list --json`, `tm show <id>` or `tm next <id> --json`.
   To work on a named task, use `tm attach <id>` and verify `tm status`.
 - Create a draft with `tm new "Title" </dev/null`. For a known plan, pass JSON

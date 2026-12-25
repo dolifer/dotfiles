@@ -1,55 +1,32 @@
-// tm-core/registry.test.ts — ids are unique across folders, and old duplicates are never guessed
+// tm-core/registry.test.ts — the one index: ids, lookup, and never overwriting a broken file
 // Run: deno test bin/tm-plugin/tm-core/registry.test.ts
 
-import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
-import { allocateId, findTask, registryPath } from "./registry.ts"
-import type { Io } from "./registry.ts"
+import { assert, assertEquals, assertStringIncludes, assertThrows } from "jsr:@std/assert"
+import { findTask, storedIndex } from "./registry.ts"
+import { nextTaskId } from "./store.ts"
 
-const index = (root: string, ...tasks: Array<[string, string, string]>) => JSON.stringify({
-  version: 1, project: "p", projectRoot: root,
-  tasks: tasks.map(([id, title, status]) => ({ id, slug: `${id}-x`, title, status, projectRoot: root })),
+const index = (...tasks: Array<[string, string]>) => storedIndex(JSON.stringify({
+  version: 1, tasks: tasks.map(([id, slug]) => ({ id, slug, title: slug, status: "active", projectRoot: "/p" })),
+}))
+
+Deno.test("[registry] a missing index is empty, a broken one throws", () => {
+  assertEquals(storedIndex(null).tasks, [])
+  assertThrows(() => storedIndex("{oops"))
 })
 
-function fake(files: Record<string, string>, dirs: Record<string, string[]> = {}): Io {
-  return {
-    read: async p => { if (p in files) return files[p]; throw new Error("missing") },
-    dirs: async p => dirs[p] ?? [],
-  }
-}
-
-const dirs = { "/h/projects": ["dot"], "/h/orca/workspaces": ["lab"], "/h/orca/workspaces/lab": ["eel", "cod"] }
-const files = {
-  "/h/.claude/tasks/index.json": index("/h", ["TM-001", "Borg", "active"]),
-  "/h/projects/dot/.claude/tasks/index.json": index("/h/projects/dot", ["TM-001", "Old", "done"]),
-  "/h/orca/workspaces/lab/eel/.claude/tasks/index.json": index("/h/orca/workspaces/lab/eel", ["TM-007", "Eel", "active"]),
-}
-const cod = "/h/orca/workspaces/lab/cod"
-
-Deno.test("[registry] a new id is above every folder's, and survives a deleted worktree", async () => {
-  const first = await allocateId(fake(files, dirs), "/h", cod)
-  assertEquals(first.id, "TM-008")
-  const later = await allocateId(fake({ [registryPath("/h")]: first.registry }), "/h", "/h")
-  assertEquals(later.id, "TM-009")
+Deno.test("[registry] a new id is above every entry and the high-water mark", () => {
+  assertEquals(nextTaskId(index(["TM-007", "TM-007-a"])), "TM-008")
+  assertEquals(nextTaskId({ ...index(["TM-002", "TM-002-a"]), last: 9 }), "TM-010")
 })
 
-Deno.test("[registry] finds a task in another worktree", async () => {
-  const r = await findTask(fake(files, dirs), "/h", cod, "TM-007")
-  assert(r.ok)
-  assertEquals(r.root, "/h/orca/workspaces/lab/eel")
-})
-
-Deno.test("[registry] duplicate ids: here wins, then the unfinished one, else ask", async () => {
-  const io = fake(files, dirs)
-  const local = await findTask(io, "/h", "/h/projects/dot", "TM-001")
-  assert(local.ok && local.entry.title === "Old")
-  const open = await findTask(io, "/h", cod, "TM-001")
-  assert(open.ok && open.entry.title === "Borg")
-  const named = await findTask(io, "/h", cod, "dot:TM-001")
-  assert(named.ok && named.entry.title === "Old")
-
-  const both = fake({ ...files, "/h/projects/dot/.claude/tasks/index.json": index("/h/projects/dot", ["TM-001", "Other", "active"]) }, dirs)
-  const r = await findTask(both, "/h", cod, "TM-001")
-  assert(!r.ok)
-  assertStringIncludes(r.error ?? "", "home:TM-001")
-  assertStringIncludes(r.error ?? "", "dot:TM-001")
+Deno.test("[registry] finds by id or slug, says when there is none or more than one", () => {
+  const idx = index(["TM-001", "TM-001-a"], ["TM-002", "TM-002-b"], ["TM-002", "TM-002-c"])
+  const bySlug = findTask(idx, "TM-002-c")
+  assert(bySlug.ok && bySlug.entry.slug === "TM-002-c")
+  assert(findTask(idx, "TM-001").ok)
+  assertEquals(findTask(idx, "TM-009"), { ok: false })
+  const two = findTask(idx, "TM-002")
+  assert(!two.ok)
+  assertStringIncludes(two.error ?? "", "TM-002-b")
+  assertStringIncludes(two.error ?? "", "TM-002-c")
 })

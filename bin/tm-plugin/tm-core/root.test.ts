@@ -86,7 +86,7 @@ Deno.test("[root] Codex threads, Claude sessions and the shell keep separate tas
     assertStringIncludes(await codex("", "status"), "TM-003")
     assertStringIncludes(await tm(repo, ["status"], "", { CLAUDE_CODE_SESSION_ID: "a" }), "TM-001")
     assertStringIncludes(await tm(repo, ["status"]), "TM-001")
-    assertEquals(Array.from(Deno.readDirSync(`${repo}/.claude/tasks/TM-002-first`)).some(f => f.name === "sessions.json"), false)
+    assertEquals(Array.from(Deno.readDirSync(`${home}/.tm/tasks/TM-002-first`)).some(f => f.name === "sessions.json"), false)
   } finally {
     await Deno.remove(home, { recursive: true })
   }

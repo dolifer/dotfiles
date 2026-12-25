@@ -1,7 +1,7 @@
 // tm-core/handoff.ts — the handoff written by /tm-handoff, /tm-done, /tm-switch and their `tm` forms.
 // A written handoff is never replaced by an empty one: without new content the old one stays, marked stale.
 
-import { parseHandoff, serialiseHandoff } from "./store.ts"
+import { parseHandoff, serialiseHandoff, taskPaths } from "./store.ts"
 
 export type HandoffStep = {
   readonly id: string
@@ -17,7 +17,7 @@ export function stubHandoff(id: string, slug: string, stepN: number): string {
   return serialiseHandoff({
     task: id, step: stepN, updated: today(),
     decisions: [], traps: [], filesTouched: [],
-    nextStepPrompt: `Resume ${id} step ${stepN + 1}.\nRead: .claude/tasks/${slug}/task.md\nRead: .claude/tasks/${slug}/handoff.md`,
+    nextStepPrompt: `Resume ${id} step ${stepN + 1}.\nRead: ${taskPaths("~", slug).taskMd}\nRead: ${taskPaths("~", slug).handoffMd}`,
   })
 }
 
@@ -64,7 +64,7 @@ Use exactly these sections, with "- " bullets in the first three:
 ## Traps to avoid
 ## Files touched
 ## Next step — paste to resume
-The last section is one fenced block that names the task and step, tells it to read .claude/tasks/${s.slug}/task.md and handoff.md, and says in 2-3 sentences what to do first.
+The last section is one fenced block that names the task and step, tells it to read ${taskPaths("~", s.slug).taskMd} and handoff.md, and says in 2-3 sentences what to do first.
 Only facts about this task, at most 400 words. Leave out secrets and tokens. Reply with the Markdown only: no frontmatter, no comments.`
 }
 

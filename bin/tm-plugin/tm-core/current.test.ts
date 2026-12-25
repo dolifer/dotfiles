@@ -69,19 +69,19 @@ Deno.test("[current] prune removes only pointers older than 30 days", async () =
 })
 
 Deno.test("[current] writing with a session id leaves legacy files untouched and uses no temp leftovers", async () => {
-  const legacy = { "/r/.claude/tasks/.current": "TM-001\n", "/h/.claude/tasks/.current": "TM-001\n" }
+  const legacy = { "/h/.tm/current/r": "TM-001\n", "/h/.tm/current/h": "TM-001\n" }
   const io = mem({ ...legacy })
   let legacyRan = false
   await setCurrent({ io, home: H, sessionId: "A", taskId: "TM-002", legacy: async () => { legacyRan = true } })
   assertEquals(legacyRan, false)
-  assertEquals(io.files["/r/.claude/tasks/.current"], "TM-001\n")
-  assertEquals(io.files["/h/.claude/tasks/.current"], "TM-001\n")
+  assertEquals(io.files["/h/.tm/current/r"], "TM-001\n")
+  assertEquals(io.files["/h/.tm/current/h"], "TM-001\n")
   assertEquals(Object.keys(io.files).sort(), [...Object.keys(legacy), `${sessionsDir(H)}/A`].sort())
   assertEquals(await readSessionPointer(io, H, "A"), "TM-002")
 })
 
 Deno.test("[current] a session id that could leave the folder is ignored or refused", async () => {
-  const io = mem({ "/h/.claude/tasks/x": "TM-002\n" })
+  const io = mem({ "/h/.tm/x": "TM-002\n" })
   assertEquals(await readSessionPointer(io, H, "../x"), null)
   assertEquals(await resolveCurrent(base(io, "../x", "TM-001")), "TM-001")
   await assertRejects(() => writeSessionPointer(io, H, "../x", "TM-002"))

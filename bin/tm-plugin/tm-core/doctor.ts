@@ -1,6 +1,7 @@
 // tm-core/doctor.ts — `tm doctor`: read-only check that tm's provider routing can run on this machine.
 // Every outside effect (orca, env, files) is injected, so it is unit-tested; tm.ts only wires the real ones.
 
+import { legacyTasksDir, storePaths } from "./store.ts"
 import { DEFAULT_PROVIDERS, STEP_KINDS, claudeFallbackModel, formatRoute, parseProviders, parseRouteSetting, pickRoute, subagentRoute, tableRoute } from "./routing.ts"
 import type { RoutingConfig, StepKind } from "./routing.ts"
 import { newestClaudeIds, orca, parseOrcaState } from "./executors/orca.ts"
@@ -78,14 +79,18 @@ export async function runDoctor(deps: DoctorDeps, opts: { provider?: string } = 
   // ── A. tm itself ──────────────────────────────────────────────────────────
   add("tm", "tm:version", "PASS", deps.version ?? "tm (version not available in this build)")
 
-  const tasksDir = `${deps.root}/.claude/tasks`
+  const tasksDir = storePaths(deps.home).tasks
   const dir = await guarded(() => deps.dirState(tasksDir), ms)
   const state = dir.ok ? dir.value : "unreadable"
   if (state === "ok") add("tm", "tm:tasks", "PASS", `task folder readable: ${tasksDir}`)
-  else if (state === "missing") add("tm", "tm:tasks", "PASS", `no task folder here yet (${tasksDir}); /tm-new creates it`)
+  else if (state === "missing") add("tm", "tm:tasks", "PASS", `no task store yet (${tasksDir}); /tm-new creates it`)
   else add("tm", "tm:tasks", "FAIL", `task folder not readable: ${tasksDir}`, `fix its permissions: chmod -R u+rwX ${tasksDir}`)
 
-  const cfgPath = `${deps.home}/.claude/tasks/.tm-config.json`
+  const old = `${legacyTasksDir(deps.root)}/index.json`
+  const oldIndex = await guarded(() => deps.readFile(old), ms)
+  if (oldIndex.ok && oldIndex.value !== null) add("tm", "tm:legacy", "INFO", `old per-folder tasks in ${legacyTasksDir(deps.root)}: tm no longer reads them`, "copy them into the store with tm import --dry-run, then tm import")
+
+  const cfgPath = storePaths(deps.home).configJson
   const rawCfg = await guarded(() => deps.readFile(cfgPath), ms)
   const cfgProblems: string[] = []
   let saved: Record<string, unknown> = {}

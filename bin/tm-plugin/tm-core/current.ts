@@ -1,5 +1,7 @@
 // tm-core/current.ts — each session has its own current-task pointer, so two sessions in one repo never overwrite each other
 
+import { storePaths } from "./store.ts"
+
 export interface PointerIo {
   read(path: string): Promise<string>  // throws when missing
   write(path: string, data: string): Promise<void>
@@ -10,7 +12,7 @@ export interface PointerIo {
 
 export const PRUNE_AFTER_MS = 30 * 24 * 3600 * 1000
 
-export const sessionsDir = (home: string) => `${home}/.claude/tasks/.sessions`
+export const sessionsDir = (home: string) => storePaths(home).sessions
 
 // A session id becomes a file name: refuse anything that could leave the folder
 export const validSessionId = (sid: string | undefined | null): sid is string =>

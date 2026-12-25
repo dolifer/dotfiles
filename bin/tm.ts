@@ -5,7 +5,7 @@
 
 import {
   parseTask, parseIndex, serialiseTask, serialiseIndex,
-  taskPaths, globalIndexPath, markStepDone, markStepActive,
+  taskPaths, storePaths, expandHome, legacyTasksDir, nextTaskId, markStepDone, markStepActive,
   indexEntryFrom, upsertIndexEntry, makeSlug,
   addStep, replanSteps, serialiseHandoff, currentFilePath, globalCurrentPath,
   serialiseStepDetail, parseStepDetail,
@@ -46,6 +46,7 @@ import {
 import type { CheckRun, Disposition, DispositionKind, PrComment } from "./tm-plugin/tm-core/pr.ts"
 import { planStepCommit } from "./tm-plugin/tm-core/commit.ts"
 import { parse as parseYaml } from "jsr:@std/yaml@1"
+import { resolve as resolvePath } from "node:path"
 import { CONFIG_DEFAULTS, formatConfig, setConfig } from "./tm-plugin/tm-core/config.ts"
 import type { TmConfig } from "./tm-plugin/tm-core/config.ts"
 import { PLAN_SYSTEM, planRequest } from "./tm-plugin/tm-core/plan.ts"
@@ -53,10 +54,11 @@ import { composeHandoff, HANDOFF_RESULT } from "./tm-plugin/tm-core/handoff.ts"
 import { isOwnRequest } from "./tm-plugin/tm-core/serve-guard.ts"
 import { transcriptCalls, contextTokens } from "./tm-plugin/tm-core/session.ts"
 import { auditCalls, formatAudit } from "./tm-plugin/tm-core/audit.ts"
-import { allocateId, findTask, registryPath, currentRef } from "./tm-plugin/tm-core/registry.ts"
+import { findTask, storedIndex } from "./tm-plugin/tm-core/registry.ts"
+import { atomicWrite, commitStore, withLock } from "./tm-plugin/tm-core/disk.ts"
+import { importTasks } from "./tm-plugin/tm-core/import.ts"
 import { readSessionPointer, resolveCurrent, setCurrent } from "./tm-plugin/tm-core/current.ts"
 import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
-import type { Io } from "./tm-plugin/tm-core/registry.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
 import plugin from "./tm-plugin/.claude-plugin/plugin.json" with { type: "json" }
@@ -73,12 +75,23 @@ const SESSION_ID = Deno.env.get("CLAUDE_CODE_SESSION_ID") || Deno.env.get("CLAUD
 const codexThread = Deno.env.get("CODEX_THREAD_ID") || Deno.env.get("CODEX_SESSION_ID")
 const POINTER_ID = SESSION_ID || (codexThread ? `codex-${codexThread}` : "")
 
-// The nearest folder with .claude/tasks or .git, else CWD
+// Set by the plugin's hooks, which change the store through this CLI: the task their session holds
+const HOOK_TASK = Deno.env.get("TM_HOOK_TASK") || ""
+
+// ── Store and project paths ───────────────────────────────────────────────────
+// Task files live in the store under HOME. A task's project is where its checks, git and gh run.
+
+const STORE = storePaths(HOME)
+const taskFiles = (slug: string) => taskPaths(HOME, slug)
+const projectOf = (t: { projectRoot: string }) => t.projectRoot ? expandHome(t.projectRoot, HOME) : findProjectRoot()
+const folderName = (path: string) => path.slice(path.lastIndexOf("/") + 1) || "unknown"
+
+// The nearest folder that is a task's project or has .git, else CWD
 function findProjectRoot(): string {
+  const known = new Set(loadIndexSync().tasks.map(t => expandHome(t.projectRoot, HOME)))
   for (const dir of rootCandidates(CWD, HOME)) {
-    for (const marker of [`${dir}/.claude/tasks`, `${dir}/.git`]) {
-      try { Deno.statSync(marker); return dir } catch { /* not at this level */ }
-    }
+    if (known.has(dir)) return dir
+    try { Deno.statSync(`${dir}/.git`); return dir } catch { /* not at this level */ }
   }
   return CWD
 }
@@ -87,63 +100,68 @@ async function readFile(path: string): Promise<string | null> {
   try { return await Deno.readTextFile(path) } catch { return null }
 }
 
-async function writeFile(path: string, content: string): Promise<void> {
-  await Deno.mkdir(path.replace(/\/[^/]+$/, ""), { recursive: true })
-  await Deno.writeTextFile(path, content)
-}
+// Every write of the CLI goes to the store: locked and atomic
+const writeFile = (path: string, content: string) => withLock(HOME, () => atomicWrite(path, content))
+const locked = <T>(fn: () => Promise<T>) => withLock(HOME, fn)
 
 // ── Index helpers ─────────────────────────────────────────────────────────────
 
-async function loadIndex(root: string): Promise<Index> {
-  const path = `${root}/.claude/tasks/index.json`
-  const raw = await readFile(path)
-  if (!raw) {
-    return { version: 1, project: root.split("/").pop() ?? "unknown", projectRoot: root, tasks: [] }
+// Only a missing index is an empty one: any other failure must stop the command before it saves
+function loadIndexSync(): Index {
+  try { return storedIndex(Deno.readTextFileSync(STORE.indexJson)) } catch (e) {
+    if (e instanceof Deno.errors.NotFound) return storedIndex(null)
+    throw e
   }
-  return parseIndex(raw) ?? { version: 1, project: "unknown", projectRoot: root, tasks: [] }
+}
+const loadIndex = async (): Promise<Index> => loadIndexSync()
+
+async function saveIndex(idx: Index): Promise<void> {
+  await writeFile(STORE.indexJson, serialiseIndex(idx))
 }
 
-async function saveIndex(root: string, idx: Index): Promise<void> {
-  await writeFile(`${root}/.claude/tasks/index.json`, serialiseIndex(idx))
-}
-
-async function loadTask(root: string, slug: string): Promise<Task | null> {
-  const paths = taskPaths(root, slug)
-  const raw = await readFile(paths.taskMd)
+async function loadTask(slug: string): Promise<Task | null> {
+  const raw = await readFile(taskFiles(slug).taskMd)
   return raw ? parseTask(raw) : null
 }
 
-async function saveTask(root: string, task: Task): Promise<void> {
-  const paths = taskPaths(root, task.slug)
-  await writeFile(paths.taskMd, serialiseTask(task))
-  const idx = await loadIndex(root)
-  await saveIndex(root, upsertIndexEntry(idx, indexEntryFrom(task)))
+async function saveTask(task: Task): Promise<void> {
+  await locked(async () => {
+    await writeFile(taskFiles(task.slug).taskMd, serialiseTask(task))
+    const idx = await loadIndex()
+    const last = Math.max(idx.last ?? 0, Number(task.id.replace(/^TM-/, "")) || 0)
+    await saveIndex({ ...upsertIndexEntry(idx, indexEntryFrom(task)), last })
+  })
+}
+
+// Change a task as it is now, not as this command read it earlier, and log the status changes
+function updateTask(task: Task, mutate: (t: Task) => Task, ts: string, note?: string): Promise<Task> {
+  return locked(async () => {
+    const before = (await loadTask(task.slug)) ?? task
+    const after = mutate(before)
+    await saveTask(after)
+    await appendEvents(after.slug, statusEvents(before, after, ts, note))
+    return after
+  })
 }
 
 // ── Active task resolution ────────────────────────────────────────────────────
 
 async function activeTask(root: string): Promise<{ task: Task; root: string } | null> {
-  const idx = await loadIndex(root)
-  const entry = idx.tasks.find(t => t.status === "active")
+  const entry = (await loadIndex()).tasks.find(t => t.status === "active" && expandHome(t.projectRoot, HOME) === root)
   if (!entry) return null
-  const task = await loadTask(root, entry.slug)
+  const task = await loadTask(entry.slug)
   return task ? { task, root } : null
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
 
-// Collect all tasks across the project + global index
+// Every task in the store; source says whose it is, seen from here
 async function allTasks(): Promise<Array<IndexEntry & { source: string }>> {
-  const root = findProjectRoot()
-  const idx = await loadIndex(root)
-  const globalIdx = await loadIndex(HOME)
-
-  return [
-    ...idx.tasks.map(t => ({ ...t, source: "project" })),
-    ...globalIdx.tasks
-      .filter(t => !idx.tasks.find(e => e.id === t.id && e.projectRoot === t.projectRoot))
-      .map(t => ({ ...t, source: "global" })),
-  ]
+  const here = findProjectRoot()
+  return (await loadIndex()).tasks.map(t => {
+    const root = expandHome(t.projectRoot, HOME)
+    return { ...t, source: root === here ? "project" : root === HOME ? "global" : folderName(root) }
+  })
 }
 
 async function cmdList(json: boolean, filter?: { status?: string; query?: string }): Promise<void> {
@@ -175,12 +193,6 @@ async function cmdSearch(query: string): Promise<void> {
   const matched: Array<{ entry: typeof entries[0]; detail?: string }> = []
 
   for (const entry of entries) {
-    const root = entry.projectRoot || findProjectRoot()
-    const idx  = await loadIndex(root)
-    const e    = idx.tasks.find(t => t.id === entry.id) ??
-                 (await loadIndex(HOME)).tasks.find(t => t.id === entry.id)
-    if (!e) continue
-
     // title / id match
     if (entry.id.toLowerCase().includes(q) || entry.title.toLowerCase().includes(q)) {
       matched.push({ entry })
@@ -188,7 +200,7 @@ async function cmdSearch(query: string): Promise<void> {
     }
 
     // step title + detail match — load task
-    const task = await loadTask(root, entry.slug)
+    const task = await loadTask(entry.slug)
     if (!task) continue
 
     for (const step of task.steps) {
@@ -196,7 +208,7 @@ async function cmdSearch(query: string): Promise<void> {
         matched.push({ entry, detail: `  step ${step.n}: ${step.title}` })
         break
       }
-      const detailRaw = await readFile(taskPaths(root, entry.slug).stepDetailMd(step.n))
+      const detailRaw = await readFile(taskFiles(entry.slug).stepDetailMd(step.n))
       if (detailRaw?.toLowerCase().includes(q)) {
         matched.push({ entry, detail: `  step ${step.n}: ${step.title}` })
         break
@@ -316,6 +328,7 @@ type NewInput = {
   title: string
   body?: string
   steps: NewStepInput[]
+  draft?: boolean    // /tm-new: no steps yet, /tm-plan adds them
   project?: string   // absolute path or ~/projects/name
   ghIssue?: number
   spec?: NewSpecInput
@@ -351,8 +364,8 @@ function checkKinds(steps: readonly (NewStepInput | Partial<GraphFields>)[]): vo
 }
 
 // Write step-N.md for each rich step; a plain-string step gets none (an old one is removed)
-async function writeStepDetails(root: string, slug: string, id: string, steps: readonly NewStepInput[], previous = 0): Promise<void> {
-  const paths = taskPaths(root, slug)
+async function writeStepDetails(slug: string, id: string, steps: readonly NewStepInput[], previous = 0): Promise<void> {
+  const paths = taskFiles(slug)
   for (const [i, s] of steps.entries()) {
     if (typeof s === "string") {
       if (i < previous) await Deno.remove(paths.stepDetailMd(i + 1)).catch(() => {})
@@ -376,16 +389,10 @@ async function createTask(input: NewInput): Promise<void> {
   // resolve project root
   let root: string
   if (input.project) {
-    root = input.project.startsWith("~/")
-      ? `${HOME}${input.project.slice(1)}`
-      : input.project
+    root = resolvePath(CWD, expandHome(input.project, HOME))
   } else {
     root = findProjectRoot()
   }
-
-  const idx  = await loadIndex(root)
-  const id   = await newTaskId(root)
-  const slug = makeSlug(id, input.title)
 
   const steps: Step[] = input.steps.map((s, i) => ({
     n: i + 1,
@@ -393,38 +400,43 @@ async function createTask(input: NewInput): Promise<void> {
     status: (i === 0 ? "active" : "pending") as Step["status"],
   }))
 
-  const task: Task = {
-    id, slug,
-    title: input.title,
-    status: "active",
-    project: idx.project,
-    projectRoot: root,
-    created: new Date().toISOString().slice(0, 10),
-    activeStep: steps.length ? 1 : 0,
-    steps,
-    ...(input.ghIssue ? { ghIssue: input.ghIssue } : {}),
-    notes: input.body ?? "",
-  }
+  // one lock from picking the id to saving it, so two tm new never get the same one
+  const { id, spec } = await locked(async () => {
+    const id   = nextTaskId(await loadIndex())
+    const slug = makeSlug(id, input.title)
+    const task: Task = {
+      id, slug,
+      title: input.title,
+      status: "active",
+      project: folderName(root),
+      projectRoot: root,
+      created: new Date().toISOString().slice(0, 10),
+      activeStep: steps.length ? 1 : 0,
+      steps,
+      ...(input.ghIssue ? { ghIssue: input.ghIssue } : {}),
+      notes: input.body ?? "",
+    }
 
-  await saveTask(root, task)
-  await setActive(id, () => writeCurrent(root, id))
-  if (SESSION_ID) await recordSession(root, slug, id, [1], "new")
+    await saveTask(task)
+    await setActive(id, () => writeCurrent(root, id))
+    if (SESSION_ID) await recordSession(task, [1], "new")
+    await writeStepDetails(slug, id, input.steps)
 
-  const paths = taskPaths(root, slug)
-  await writeStepDetails(root, slug, id, input.steps)
-
-  // every new task starts with a draft spec
-  const sp = input.spec ?? {}
-  const stopLine = sp.stopLine && isStopLine(sp.stopLine) ? sp.stopLine : undefined
-  const spec: Spec = {
-    ...emptySpec(id, input.title, sp.goal ?? input.body ?? "", stopLine),
-    nonGoals: sp.nonGoals ?? [],
-    constraints: sp.constraints ?? [],
-    acceptance: sp.acceptance ?? [],
-    openQuestions: sp.openQuestions ?? [],
-  }
-  await writeFile(paths.specMd, serialiseSpec(spec))
-  await appendEvents(root, slug, [{ ts: new Date().toISOString(), task: id, type: "task.created", note: input.title }])
+    // every new task starts with a draft spec
+    const sp = input.spec ?? {}
+    const stopLine = sp.stopLine && isStopLine(sp.stopLine) ? sp.stopLine : undefined
+    const spec: Spec = {
+      ...emptySpec(id, input.title, sp.goal ?? input.body ?? "", stopLine),
+      nonGoals: sp.nonGoals ?? [],
+      constraints: sp.constraints ?? [],
+      acceptance: sp.acceptance ?? [],
+      openQuestions: sp.openQuestions ?? [],
+    }
+    await writeFile(taskFiles(slug).specMd, serialiseSpec(spec))
+    await appendEvents(slug, [{ ts: new Date().toISOString(), task: id, type: "task.created", note: input.title }])
+    commitStore(HOME, `tm new ${id}`)
+    return { id, spec }
+  })
 
   console.log(`\n✓ ${id}: ${input.title}`)
   if (input.body) console.log(`  ${input.body.split("\n")[0]}`)
@@ -447,7 +459,7 @@ async function cmdNew(args: string[]): Promise<void> {
       console.error("--from-stdin: expected JSON on stdin")
       Deno.exit(1)
     }
-    if (!input.title || !input.steps?.length) {
+    if (!input.title || !input.steps || (!input.steps.length && !input.draft)) {
       console.error("--from-stdin: JSON must have title and steps[]")
       Deno.exit(1)
     }
@@ -528,18 +540,18 @@ async function cmdStatus(): Promise<void> {
   const root = findProjectRoot()
   const result = await resolveActiveTask(root)
   if (!result) { console.log("No active task"); return }
-  await syncWithOrca(result.root, result.task, "cheap")
-  const task = (await loadTask(result.root, result.task.slug)) ?? result.task
+  await syncWithOrca(result.task, "cheap")
+  const task = (await loadTask(result.task.slug)) ?? result.task
   const step = task.steps.find(s => s.n === task.activeStep)
   console.log(`${task.id} › step ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}`)
-  const spec = parseSpec(await readFile(taskPaths(result.root, task.slug).specMd) ?? "")
+  const spec = await loadSpecFor(task)
   if (spec) console.log(formatSpecStatus(spec))
 }
 
 // ── tm done / tm accept / tm next ───────────────────────────────────────────
 
 async function readTmConfig(): Promise<Record<string, unknown>> {
-  try { return JSON.parse(await Deno.readTextFile(`${HOME}/.claude/tasks/.tm-config.json`)) } catch { return {} }
+  try { return JSON.parse(await Deno.readTextFile(STORE.configJson)) } catch { return {} }
 }
 
 function routingCfg(cfg: Record<string, unknown>): RoutingConfig {
@@ -554,10 +566,12 @@ function plannedRoute(d: StepDetail | null | undefined, rcfg: RoutingConfig) {
 }
 
 // A fallback is written to the task's events once, so a coordinator looping on tm run does not repeat it
-async function recordFallback(root: string, task: Task, step: number, note: string): Promise<boolean> {
-  const seen = (await readEvents(root, task.slug)).some(e => e.type === "route.fallback" && e.step === step && e.note === note)
-  if (!seen) await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "route.fallback", step, note }])
-  return !seen
+function recordFallback(task: Task, step: number, note: string): Promise<boolean> {
+  return locked(async () => {
+    const seen = (await readEvents(task.slug)).some(e => e.type === "route.fallback" && e.step === step && e.note === note)
+    if (!seen) await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "route.fallback", step, note }])
+    return !seen
+  })
 }
 
 function makeOrcaExec(root: string, timeoutMs?: number): OrcaExec {
@@ -576,18 +590,24 @@ function makeOrcaExec(root: string, timeoutMs?: number): OrcaExec {
 
 // auto: at plan save, only when an Orca caller already exists; cheap: tm status/next, only for a task already linked;
 // full: tm sync and tm run --via orca. Null means Orca is absent or has nothing to do; auto and cheap never fail tm.
-async function syncWithOrca(root: string, task: Task, mode: "auto" | "cheap" | "full", exec0?: OrcaExec): Promise<SyncResult | null> {
-  const dir = taskPaths(root, task.slug).dir
+// Its own lock per task: two syncs would both create the Orca tasks
+function syncWithOrca(task: Task, mode: "auto" | "cheap" | "full", exec0?: OrcaExec): Promise<SyncResult | null> {
+  return withLock(HOME, () => syncLocked(task, mode, exec0), `orca-${task.slug}`)
+}
+
+async function syncLocked(task: Task, mode: "auto" | "cheap" | "full", exec0?: OrcaExec): Promise<SyncResult | null> {
+  const root = projectOf(task)
+  const dir = taskFiles(task.slug).dir
   const state0 = parseOrcaState(await readFile(`${dir}/orca.json`))
   if (mode === "cheap" && !state0.runId) return null
   if (!task.steps.length) return null
   const exec = exec0 ?? makeOrcaExec(root, mode === "full" ? undefined : 2000)
   if (!(await orcaReachable(exec))) return null
   try {
-    const details = await loadDetails(root, task)
+    const details = await loadDetails(task)
     const rcfg = routingCfg(await readTmConfig())
     const installed = await installedAgents(exec)
-    const latest = dispatches(await readEvents(root, task.slug))
+    const latest = dispatches(await readEvents(task.slug))
     const steps: SyncStep[] = task.steps.map(s => {
       const d = details.get(s.n) ?? null
       const r = pickRoute(d?.kind, rcfg, installed, { agent: d?.agent, model: d?.model, effort: d?.effort })
@@ -599,25 +619,25 @@ async function syncWithOrca(root: string, task: Task, mode: "auto" | "cheap" | "
     })
     const res = await syncSteps(exec, state0, {
       taskId: task.id, title: task.title, root, steps,
-      briefPath: async (n) => { const p = `${dir}/orca-step-${n}.md`; await writeFile(p, (await briefFor(task, root, n)) + "\n" + orcaFinishNote(n)); return p },
+      briefPath: async (n) => { const p = `${dir}/orca-step-${n}.md`; await writeFile(p, (await briefFor(task, n)) + "\n" + orcaFinishNote(n)); return p },
       callerEnv: Deno.env.get("ORCA_TERMINAL_HANDLE"), sessionId: Deno.env.get("ORCA_AGENT_SESSION_ID"), allowTerminal: mode === "full", registerRepo: mode === "full",
       onState: (st) => writeFile(`${dir}/orca.json`, serialiseOrcaState(st)),
     })
     // what Orca says about a step tm shows running; a step tm closed is never reopened
     for (const m of res.mirrored) {
-      const now = (await loadTask(root, task.slug)) ?? task
+      const now = (await loadTask(task.slug)) ?? task
       if (now.steps.find(x => x.n === m.n)?.status !== "running") continue
       const ts = new Date().toISOString()
-      if (m.to === "failed") await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.fail", step: m.n, note: m.note }])
-      await changeStatus(root, now, m.n, m.to, ts, m.note)
+      if (m.to === "failed") await appendEvents(task.slug, [{ ts, task: task.id, type: "step.fail", step: m.n, note: m.note }])
+      await changeStatus(now, m.n, m.to, ts, m.note)
     }
     if (res.fenced) {
-      const seen = (await readEvents(root, task.slug)).some(e => e.type === "orca.sync" && e.note === res.skipped)
-      if (!seen) await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "orca.sync", note: res.skipped }])
+      const seen = (await readEvents(task.slug)).some(e => e.type === "orca.sync" && e.note === res.skipped)
+      if (!seen) await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "orca.sync", note: res.skipped }])
     }
     const created = res.created.length
     if (res.runCreated || created || res.adopted.length) {
-      await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "orca.sync", note: `run ${res.state.runId}: ${created} task(s) created, ${res.adopted.length} adopted` }])
+      await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "orca.sync", note: `run ${res.state.runId}: ${created} task(s) created, ${res.adopted.length} adopted` }])
     }
     return res
   } catch (e) {
@@ -626,15 +646,14 @@ async function syncWithOrca(root: string, task: Task, mode: "auto" | "cheap" | "
   }
 }
 
-async function appendEvents(root: string, slug: string, events: readonly TmEvent[]): Promise<void> {
+async function appendEvents(slug: string, events: readonly TmEvent[]): Promise<void> {
   if (!events.length) return
-  const path = taskPaths(root, slug).eventsJsonl
-  await Deno.mkdir(path.replace(/\/[^/]+$/, ""), { recursive: true })
-  await Deno.writeTextFile(path, events.map(eventLine).join(""), { append: true })
+  const path = taskFiles(slug).eventsJsonl
+  await locked(async () => await writeFile(path, (await readFile(path) ?? "") + events.map(eventLine).join("")))
 }
 
-async function loadDetails(root: string, task: Task): Promise<Map<number, StepDetail | null>> {
-  const paths = taskPaths(root, task.slug)
+async function loadDetails(task: Task): Promise<Map<number, StepDetail | null>> {
+  const paths = taskFiles(task.slug)
   const out = new Map<number, StepDetail | null>()
   for (const s of task.steps) {
     const raw = await readFile(paths.stepDetailMd(s.n))
@@ -643,8 +662,8 @@ async function loadDetails(root: string, task: Task): Promise<Map<number, StepDe
   return out
 }
 
-async function loadSpecFor(root: string, task: Task): Promise<Spec | null> {
-  return parseSpec(await readFile(taskPaths(root, task.slug).specMd) ?? "")
+async function loadSpecFor(task: Task): Promise<Spec | null> {
+  return parseSpec(await readFile(taskFiles(task.slug).specMd) ?? "")
 }
 
 async function runCheck(cmd: string, cwd: string): Promise<CheckResult> {
@@ -659,7 +678,8 @@ async function runCheck(cmd: string, cwd: string): Promise<CheckResult> {
 
 // A step that closes with passing checks commits the files it owns (never pushes), so the
 // review gate and the PR see the change. Parallel workers share one index: retry on its lock.
-async function commitStep(root: string, task: Task, n: number, title: string, owns: readonly string[] | undefined, stopLine: StopLine, ts: string): Promise<void> {
+async function commitStep(task: Task, n: number, title: string, owns: readonly string[] | undefined, stopLine: StopLine, ts: string): Promise<void> {
+  const root = projectOf(task)
   const plan = planStepCommit({ enabled: (await readTmConfig()).commitSteps !== false, stopLine, taskId: task.id, step: n, title, owns })
   if (!plan.commit) { if (plan.reason !== "commitSteps is off") console.log(`  no commit: ${plan.reason}`); return }
   // Exact changed files, so a glob that matches nothing never fails the add
@@ -680,7 +700,7 @@ async function commitStep(root: string, task: Task, n: number, title: string, ow
   const c = await run("commit", "-q", "-m", plan.message, "--", ...files)
   if (c.code !== 0) { console.error(`  no commit: ${c.err.trim()}`); return }
   const sha = (await gitHead(root))?.slice(0, 12)
-  await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.commit", step: n, id: sha, note: plan.message }])
+  await appendEvents(task.slug, [{ ts, task: task.id, type: "step.commit", step: n, id: sha, note: plan.message }])
   console.log(`  ✓ committed ${sha}: ${plan.message}`)
 }
 
@@ -702,23 +722,22 @@ function setStatus(task: Task, n: number, status: Step["status"]): Task {
 //   auto-*:    evidence required; checks re-run; every acceptance item needs a proof;
 //              a review/human gate parks the step in "review" until `tm accept`
 async function cmdDone(args: string[] = []): Promise<void> {
-  const root0 = findProjectRoot()
-  const result = await resolveActiveTask(root0)
+  const result = await resolveActiveTask(findProjectRoot())
   if (!result) { console.error("No active task"); Deno.exit(1) }
   const { task, root } = result
 
   const evIdx = args.indexOf("--evidence")
   const evSrc = evIdx !== -1 ? args[evIdx + 1] : undefined
-  const nArg = args.find((a, i) => /^\d+$/.test(a) && i !== evIdx + 1)
+  const nArg = args.find((a, i) => /^\d+$/.test(a) && (evIdx === -1 || i !== evIdx + 1))
   const stepN = nArg ? parseInt(nArg) : task.activeStep
   const step = task.steps.find(s => s.n === stepN)
   if (!step) { console.error(`Step ${stepN} not found`); Deno.exit(1) }
 
-  const spec = await loadSpecFor(root, task)
+  const spec = await loadSpecFor(task)
   const autonomy: Autonomy = effectiveAutonomy(spec, (await readTmConfig()).autonomy as string | undefined)
-  const detail = (await loadDetails(root, task)).get(stepN) ?? null
+  const detail = (await loadDetails(task)).get(stepN) ?? null
   const ts = new Date().toISOString()
-  const paths = taskPaths(root, task.slug)
+  const paths = taskFiles(task.slug)
 
   if (evIdx !== -1 && !evSrc) { console.error("--evidence needs a file path or - for stdin"); Deno.exit(1) }
   if (!evSrc && autonomy !== "guided") {
@@ -752,7 +771,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
       acceptance: input.acceptance ?? [], unverified: input.unverified ?? [], sources: input.sources ?? [], notes: input.notes ?? "",
     }
     await writeFile(paths.evidenceMd(stepN), serialiseEvidence(evidence))
-    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "evidence", step: stepN, note: evidence.passed ? "checks passed" : `${failed.length} check(s) failed` }])
+    await appendEvents(task.slug, [{ ts, task: task.id, type: "evidence", step: stepN, note: evidence.passed ? "checks passed" : `${failed.length} check(s) failed` }])
 
     if (failed.length) {
       for (const f of failed) console.error(`✗ ${f.cmd} → exit ${f.code}\n${f.tail}`)
@@ -767,22 +786,27 @@ async function cmdDone(args: string[] = []): Promise<void> {
     }
     finalStatus = statusAfterEvidence(autonomy, detail?.gate)
     console.log(`✓ ${checks.length} check(s) passed · evidence in step-${stepN}.evidence.md`)
-    await commitStep(root, task, stepN, step.title, detail?.owns, spec?.stopLine ?? DEFAULT_STOP_LINE, ts)
+    await commitStep(task, stepN, step.title, detail?.owns, spec?.stopLine ?? DEFAULT_STOP_LINE, ts)
   }
 
-  if (autonomy === "guided") await writeHandoff(root, task, stepN, true)
-  const updated = finalStatus === "done"
-    ? markStepDone(task, stepN, ts.slice(0, 10))
-    : setStatus(task, stepN, "review")
-  await saveTask(root, updated)
-  await appendEvents(root, task.slug, statusEvents(task, updated, ts))
-  if (SESSION_ID) await recordSession(root, task.slug, task.id, [stepN], updated.status === "done" ? "done" : "step-done")
+  // --handoff-stdin: /tm-done passes what a model wrote from its conversation
+  const written = args.includes("--handoff-stdin") ? await new Response(Deno.stdin.readable).text() : null
+  const updated = await locked(async () => {
+    if (autonomy === "guided") {
+      const handoff = await writeHandoff(task, stepN, true, written)
+      if (written !== null) console.log(handoff)
+    }
+    const after = await updateTask(task, t => finalStatus === "done" ? markStepDone(t, stepN, ts.slice(0, 10)) : setStatus(t, stepN, "review"), ts)
+    if (SESSION_ID) await recordSession(after, [stepN], after.status === "done" ? "done" : "step-done")
+    return after
+  })
 
   if (finalStatus === "review") {
     console.log(`◐ Step ${stepN} waits for review (${detail?.gate} gate). Accept with: tm accept ${stepN}`)
   } else if (updated.status === "done") {
     console.log(`✓ ${task.id} complete — all ${task.steps.length} steps done`)
-    if (task.ghIssue) await closeGhIssue(task.ghIssue, root)
+    // /tm-done closes the issue itself, when its ghIssues setting says so
+    if (task.ghIssue && !HOOK_TASK) await closeGhIssue(task.ghIssue, root)
   } else {
     console.log(`✓ Step ${stepN} done ${whatsNext(updated, stepN)}`)
   }
@@ -792,7 +816,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
 async function cmdAccept(args: string[]): Promise<void> {
   const result = await resolveActiveTask(findProjectRoot())
   if (!result) { console.error("No active task"); Deno.exit(1) }
-  const { task, root } = result
+  const { task } = result
   const waiting = task.steps.filter(s => s.status === "review")
   const n = args[0] ? parseInt(args[0]) : waiting.length === 1 ? waiting[0].n : NaN
   if (isNaN(n)) {
@@ -802,9 +826,7 @@ async function cmdAccept(args: string[]): Promise<void> {
   const step = task.steps.find(s => s.n === n)
   if (step?.status !== "review") { console.error(`Step ${n} is not waiting for review`); Deno.exit(1) }
   const ts = new Date().toISOString()
-  const updated = markStepDone(task, n, ts.slice(0, 10))
-  await saveTask(root, updated)
-  await appendEvents(root, task.slug, statusEvents(task, updated, ts, "accepted"))
+  const updated = await updateTask(task, t => markStepDone(t, n, ts.slice(0, 10)), ts, "accepted")
   console.log(updated.status === "done"
     ? `✓ Step ${n} accepted · ${task.id} complete`
     : `✓ Step ${n} accepted ${whatsNext(updated, n)}`)
@@ -815,18 +837,17 @@ async function cmdAccept(args: string[]): Promise<void> {
 
 const IS_WORKER = Deno.env.get("TM_ROLE") === "worker"
 
-async function readEvents(root: string, slug: string): Promise<TmEvent[]> {
-  return parseEvents((await readFile(taskPaths(root, slug).eventsJsonl)) ?? "")
+async function readEvents(slug: string): Promise<TmEvent[]> {
+  return parseEvents((await readFile(taskFiles(slug).eventsJsonl)) ?? "")
 }
 
 // The task named by id (it may already be done), else the active one
 async function activeOrExit(id?: string): Promise<{ task: Task; root: string }> {
   if (id) {
-    const root = findProjectRoot()
-    const entry = (await findEntryAcrossProjects(id))?.entry
-    const task = entry ? await loadTask(entry.projectRoot || root, entry.slug) : null
-    if (!entry || !task) { console.error(`Task not found: ${id}`); Deno.exit(1) }
-    return { task, root: entry.projectRoot || root }
+    const found = await findEntryAcrossProjects(id)
+    const task = found ? await loadTask(found.entry.slug) : null
+    if (!task) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+    return { task, root: projectOf(task) }
   }
   const r = await resolveActiveTask(findProjectRoot())
   if (!r) { console.error("No active task"); Deno.exit(1) }
@@ -839,11 +860,8 @@ function stepArg(task: Task, raw: string | undefined, usage: string): number {
   return n
 }
 
-async function changeStatus(root: string, task: Task, n: number, to: Step["status"], ts: string, note?: string): Promise<Task> {
-  const updated = setStatus(task, n, to)
-  await saveTask(root, updated)
-  await appendEvents(root, task.slug, statusEvents(task, updated, ts, note))
-  return updated
+function changeStatus(task: Task, n: number, to: Step["status"], ts: string, note?: string): Promise<Task> {
+  return updateTask(task, t => setStatus(t, n, to), ts, note)
 }
 
 // A --via orca loop can make many passes in one process. Name its tab only once.
@@ -874,7 +892,7 @@ async function cmdRun(args: string[]): Promise<void> {
     const n = stepArg(task, retry, "Usage: tm run --retry <n>")
     const s = task.steps.find(x => x.n === n)!
     if (s.status !== "failed" && s.status !== "blocked") { console.error(`Step ${n} is ${s.status}, not failed or blocked`); Deno.exit(1) }
-    task = await changeStatus(root, task, n, "pending", ts, "retry")
+    task = await changeStatus(task, n, "pending", ts, "retry")
   }
 
   const redispatch = opt("--redispatch")
@@ -882,10 +900,10 @@ async function cmdRun(args: string[]): Promise<void> {
     // the worker on a running step is gone (session ended, machine slept): hand the step to a new worker
     const n = stepArg(task, redispatch, "Usage: tm run --redispatch <n>")
     if (task.steps.find(x => x.n === n)!.status !== "running") { console.error(`Step ${n} is not running`); Deno.exit(1) }
-    const prev = dispatches(await readEvents(root, task.slug)).get(n)
+    const prev = dispatches(await readEvents(task.slug)).get(n)
     const attempt = (prev?.attempt ?? 0) + 1
     const id = dispatchId(task.id, n, attempt)
-    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "run.dispatch", step: n, id, attempt, note: "redispatch" }])
+    await appendEvents(task.slug, [{ ts, task: task.id, type: "run.dispatch", step: n, id, attempt, note: "redispatch" }])
     await nameOrcaCaller(task)
     if (json) console.log(JSON.stringify({ redispatch: { n, id, attempt } }))
     else console.log(`▶ step ${n} handed to a new worker [${id}]\n    brief: tm brief ${n}`)
@@ -900,8 +918,8 @@ async function cmdRun(args: string[]): Promise<void> {
   if (via === "orca") return runViaOrca(task, root, cfg, maxParallel, args)
   if (via) { console.error(`Unknown executor: ${via} (use --via orca, or leave it out for subagents)`); Deno.exit(1) }
 
-  const pass = await runPass(task, root, cfg, maxParallel)
-  const routed = await routeSubagents(pass.plan, root, pass.task, cfg)
+  const pass = await runPass(task, cfg, maxParallel)
+  const routed = await routeSubagents(pass.plan, pass.task, cfg)
   const plan = routed.plan
 
   const reviewAgent = cfg.reviewAgent === "codex" ? "codex" : "claude"
@@ -913,7 +931,7 @@ async function cmdRun(args: string[]): Promise<void> {
 }
 
 // Without Orca every worker is a claude subagent: a step routed elsewhere runs as claude, said once per step
-async function routeSubagents(plan: RunPlan, root: string, task: Task, cfg: Record<string, unknown>): Promise<{ plan: RunPlan; notes: string[] }> {
+async function routeSubagents(plan: RunPlan, task: Task, cfg: Record<string, unknown>): Promise<{ plan: RunPlan; notes: string[] }> {
   const rcfg = routingCfg(cfg)
   const providers = rcfg.providers ?? DEFAULT_PROVIDERS
   const notes: string[] = []
@@ -923,7 +941,7 @@ async function routeSubagents(plan: RunPlan, root: string, task: Task, cfg: Reco
     const route = subagentRoute(d.kind, rcfg, { agent: d.agent && providers.includes(d.agent) ? d.agent : undefined, model: d.model, effort: d.effort })
     if (route.fallbackFrom) {
       const note = `step ${d.n}: routed to ${route.fallbackFrom}, running as claude ${route.model} (no Orca worker; tm run --via orca uses ${route.fallbackFrom})`
-      if (await recordFallback(root, task, d.n, note)) notes.push(note)
+      if (await recordFallback(task, d.n, note)) notes.push(note)
     }
     dispatch.push({ ...d, model: route.model, route })
   }
@@ -932,25 +950,26 @@ async function routeSubagents(plan: RunPlan, root: string, task: Task, cfg: Reco
 
 // One coordinator decision, with its dispatches recorded before anyone starts:
 // a restart sees the steps running and starts nothing twice
-async function runPass(task: Task, root: string, cfg: Record<string, unknown>, maxParallel: number): Promise<{ task: Task; plan: RunPlan }> {
-  const ts = new Date().toISOString()
-  const spec = await loadSpecFor(root, task)
-  const plan = decideRun(task, await loadDetails(root, task), spec, await readEvents(root, task.slug), {
-    autonomy: effectiveAutonomy(spec, cfg.autonomy as string | undefined),
-    maxParallel,
-    head: await gitHead(root),
+async function runPass(task0: Task, cfg: Record<string, unknown>, maxParallel: number): Promise<{ task: Task; plan: RunPlan }> {
+  const head = await gitHead(projectOf(task0))
+  // decide and record under one lock: two coordinators never start the same step
+  const pass = await locked(async () => {
+    let task = (await loadTask(task0.slug)) ?? task0
+    const ts = new Date().toISOString()
+    const spec = await loadSpecFor(task)
+    const plan = decideRun(task, await loadDetails(task), spec, await readEvents(task.slug), {
+      autonomy: effectiveAutonomy(spec, cfg.autonomy as string | undefined),
+      maxParallel,
+      head,
+    })
+    for (const d of plan.dispatch) {
+      await appendEvents(task.slug, [{ ts, task: task.id, type: "run.dispatch", step: d.n, id: d.id, attempt: d.attempt }])
+      task = await changeStatus(task, d.n, "running", ts, d.id)
+    }
+    return { task, plan }
   })
-  for (const d of plan.dispatch) {
-    const before = task
-    task = setStatus(task, d.n, "running")
-    await saveTask(root, task)
-    await appendEvents(root, task.slug, [
-      { ts, task: task.id, type: "run.dispatch", step: d.n, id: d.id, attempt: d.attempt },
-      ...statusEvents(before, task, ts, d.id),
-    ])
-  }
-  if (!plan.stop && (plan.dispatch.length || plan.inFlight.length)) await nameOrcaCaller(task)
-  return { task, plan }
+  if (!pass.plan.stop && (pass.plan.dispatch.length || pass.plan.inFlight.length)) await nameOrcaCaller(pass.task)
+  return pass
 }
 
 // ── tm run --via orca — the same coordinator, with Orca workers ──────────────
@@ -962,10 +981,10 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
   const started = Date.now()
   const exec = makeOrcaExec(root)
   const rcfg = routingCfg(cfg)
-  const dir = taskPaths(root, task.slug).dir
+  const dir = taskFiles(task.slug).dir
   let state: OrcaState = parseOrcaState(await readFile(`${dir}/orca.json`)) ?? EMPTY_ORCA_STATE
   const save = () => writeFile(`${dir}/orca.json`, serialiseOrcaState(state))
-  const reload = async () => (await loadTask(root, task.slug)) ?? task
+  const reload = async () => (await loadTask(task.slug)) ?? task
   let lastShown = ""
 
   try {
@@ -975,7 +994,7 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
     await save()
     console.log(`Orca run ${state.runId} · caller ${state.session ? "this agent session" : state.terminal}`)
     // Orca tasks for every step, and what Orca already knows about them, before anything starts
-    const synced = await syncWithOrca(root, task, "full", exec)
+    const synced = await syncWithOrca(task, "full", exec)
     state = { ...parseOrcaState(await readFile(`${dir}/orca.json`)), ...(state.session ? { session: true } : {}) }
     if (synced?.created.length) console.log(`Orca: ${synced.created.length} step task(s) created`)
     task = await reload()
@@ -986,39 +1005,39 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
         task = await reload()
         if (task.steps.find(s => s.n === n)?.status === "blocked") {
           const ts = new Date().toISOString()
-          await appendNote(taskPaths(root, task.slug).stepDetailMd(n), `A: ${answer}`, ts)
-          await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.answer", step: n, note: answer }])
-          task = await changeStatus(root, task, n, "pending", ts, "answered in Orca")
+          await appendNote(taskFiles(task.slug).stepDetailMd(n), `A: ${answer}`, ts)
+          await appendEvents(task.slug, [{ ts, task: task.id, type: "step.answer", step: n, note: answer }])
+          task = await changeStatus(task, n, "pending", ts, "answered in Orca")
           console.log(`✓ step ${n} answered in Orca: ${answer}`)
         }
         state = clearGate(state, n)
         await save()
       }
 
-      const pass = await runPass(await reload(), root, cfg, maxParallel)
+      const pass = await runPass(await reload(), cfg, maxParallel)
       task = pass.task
       const plan = pass.plan
       // steps tm shows running whose current attempt has no Orca worker yet (a dispatch that failed
       // half-way, or a run that stopped between tm and Orca) are started now, never twice
-      const latest = dispatches(await readEvents(root, task.slug))
+      const latest = dispatches(await readEvents(task.slug))
       const orphans = plan.inFlight
         .filter(f => f.id && state.steps[String(f.n)]?.tmDispatch !== f.id)
         .map(f => ({ n: f.n, title: f.title, id: f.id!, attempt: latest.get(f.n)?.attempt ?? 1 }))
-      const details = await loadDetails(root, task)
+      const details = await loadDetails(task)
       const installed = await installedAgents(exec)
       for (const d of [...plan.dispatch, ...orphans]) {
         const detail = details.get(d.n) ?? null
         const route = pickRoute(detail?.kind, rcfg, installed, { agent: detail?.agent, model: detail?.model, effort: detail?.effort })
         try {
           state = await dispatchStep(exec, state, {
-            step: d.n, title: d.title, brief: await briefFor(task, root, d.n), tmDispatch: d.id, taskId: task.id, kind: route.kind,
+            step: d.n, title: d.title, brief: await briefFor(task, d.n), tmDispatch: d.id, taskId: task.id, kind: route.kind,
             agent: route.agent, ...(route.model ? { model: route.model } : {}), ...(route.effort ? { effort: route.effort } : {}),
             ...(route.fallbackFrom ? { fallbackFrom: route.fallbackFrom } : {}),
-            onFallback: async (note) => { await recordFallback(root, task, d.n, note); console.log(`  note: ${note}`) },
+            onFallback: async (note) => { await recordFallback(task, d.n, note); console.log(`  note: ${note}`) },
           }, async (text) => { const p = `${dir}/orca-step-${d.n}.md`; await writeFile(p, text); return p })
         } catch (e) {
           // no worker behind it: put the step back so the next pass can start it
-          task = await changeStatus(root, await reload(), d.n, "pending", new Date().toISOString(), "orca dispatch failed")
+          task = await changeStatus(await reload(), d.n, "pending", new Date().toISOString(), "orca dispatch failed")
           throw e
         }
         await save()
@@ -1037,6 +1056,7 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
 
       const shown = formatRun(plan)
       if (shown !== lastShown) { console.log(shown); lastShown = shown }
+      commitStore(HOME, `tm run ${task.id}`)     // a long loop commits each pass
       if (once) return
 
       const gatesOpen = gatesWaiting > 0 || Object.values(state.steps).some(s => s.gateId)
@@ -1062,9 +1082,9 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
         if (m.payload?.outcome === "failed" && status === "running") {
           const ts = new Date().toISOString()
           const reason = (m.body || m.subject || "worker reported failure").trim()
-          await appendNote(taskPaths(root, task.slug).stepDetailMd(n), `Failed: ${reason}`, ts)
-          await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: reason }])
-          await changeStatus(root, task, n, "failed", ts, "orca worker failed")
+          await appendNote(taskFiles(task.slug).stepDetailMd(n), `Failed: ${reason}`, ts)
+          await appendEvents(task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: reason }])
+          await changeStatus(task, n, "failed", ts, "orca worker failed")
         }
         console.log(`· step ${n}: ${m.type}${m.payload?.outcome ? ` ${m.payload.outcome}` : ""}`)
       }
@@ -1081,9 +1101,9 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
 // tm sync [<task-id>] — create the Orca Run and one Orca Task per step, mirror Orca's status back. Needs Orca; tm works without it.
 async function cmdSync(args: string[]): Promise<void> {
   if (IS_WORKER) { console.error("tm sync is for the coordinator; a worker (TM_ROLE=worker) cannot sync"); Deno.exit(1) }
-  const { task, root } = await activeOrExit(args.find(a => !a.startsWith("--")))
+  const { task } = await activeOrExit(args.find(a => !a.startsWith("--")))
   try {
-    const r = await syncWithOrca(root, task, "full")
+    const r = await syncWithOrca(task, "full")
     if (!r) { console.log("Orca is not running or not installed: nothing to sync (tm works without it)."); return }
     if (r.skipped) { console.log(`Nothing synced: ${r.skipped}`); return }
     console.log(`Orca run ${r.state.runId}${r.runCreated ? " (created)" : ""} · caller ${r.state.session ? "this agent session" : r.state.terminal}`)
@@ -1101,14 +1121,14 @@ async function cmdSync(args: string[]): Promise<void> {
 
 // tm brief <n> — self-contained brief for the worker on step n
 async function cmdBrief(args: string[]): Promise<void> {
-  const { task, root } = await activeOrExit()
+  const { task } = await activeOrExit()
   const n = stepArg(task, args[0] ?? String(task.activeStep), "Usage: tm brief <n>")
-  console.log(await briefFor(task, root, n))
+  console.log(await briefFor(task, n))
 }
 
-async function briefFor(task: Task, root: string, n: number): Promise<string> {
-  const paths = taskPaths(root, task.slug)
-  const details = await loadDetails(root, task)
+async function briefFor(task: Task, n: number): Promise<string> {
+  const paths = taskFiles(task.slug)
+  const details = await loadDetails(task)
   const detail = details.get(n) ?? null
   const deps = []
   for (const d of effectiveDeps(n, detail)) {
@@ -1118,7 +1138,7 @@ async function briefFor(task: Task, root: string, n: number): Promise<string> {
     deps.push({ n: d, title: task.steps.find(s => s.n === d)?.title ?? "", evidence })
   }
   return buildBrief({
-    task, step: n, detail, spec: await loadSpecFor(root, task),
+    task, step: n, detail, spec: await loadSpecFor(task),
     stepNotes: section((await readFile(paths.stepDetailMd(n))) ?? "", "Notes"), deps,
   })
 }
@@ -1126,10 +1146,10 @@ async function briefFor(task: Task, root: string, n: number): Promise<string> {
 // tm ask <n> <question>           (worker) park the step until the user answers
 // tm ask <n> --answer <text>      (coordinator) record the answer; the next tm run starts a new worker with it
 async function cmdAsk(args: string[]): Promise<void> {
-  const { task, root } = await activeOrExit()
+  const { task } = await activeOrExit()
   const n = stepArg(task, args[0], "Usage: tm ask <n> <question>  |  tm ask <n> --answer <text>")
   const ts = new Date().toISOString()
-  const paths = taskPaths(root, task.slug)
+  const paths = taskFiles(task.slug)
   const answering = args[1] === "--answer"
   const text = args.slice(answering ? 2 : 1).join(" ").trim()
   if (!text) { console.error(answering ? "Usage: tm ask <n> --answer <text>" : "Usage: tm ask <n> <question>"); Deno.exit(1) }
@@ -1138,34 +1158,36 @@ async function cmdAsk(args: string[]): Promise<void> {
   if (answering) {
     if (status !== "blocked") { console.error(`Step ${n} has no open question`); Deno.exit(1) }
     await appendNote(paths.stepDetailMd(n), `A: ${text}`, ts)
-    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.answer", step: n, note: text }])
-    await changeStatus(root, task, n, "pending", ts, "answered")
+    await appendEvents(task.slug, [{ ts, task: task.id, type: "step.answer", step: n, note: text }])
+    await changeStatus(task, n, "pending", ts, "answered")
     console.log(`✓ Step ${n} answered; the next tm run starts it again with the answer in its brief`)
     return
   }
   await appendNote(paths.stepDetailMd(n), `Q: ${text}`, ts)
-  await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.ask", step: n, note: text }])
-  await changeStatus(root, task, n, "blocked", ts, "question")
+  await appendEvents(task.slug, [{ ts, task: task.id, type: "step.ask", step: n, note: text }])
+  await changeStatus(task, n, "blocked", ts, "question")
   console.log(`? Step ${n} waits for an answer: ${text}`)
 }
 
 // tm fail <n> <reason> — the worker cannot finish; tm run --retry <n> puts it back
 async function cmdFail(args: string[]): Promise<void> {
-  const { task, root } = await activeOrExit()
+  const { task } = await activeOrExit()
   const n = stepArg(task, args[0], "Usage: tm fail <n> <reason>")
   const reason = args.slice(1).join(" ").trim()
   if (!reason) { console.error("Usage: tm fail <n> <reason>"); Deno.exit(1) }
   const ts = new Date().toISOString()
-  await appendNote(taskPaths(root, task.slug).stepDetailMd(n), `Failed: ${reason}`, ts)
-  await appendEvents(root, task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: reason }])
-  await changeStatus(root, task, n, "failed", ts, "failed")
+  await appendNote(taskFiles(task.slug).stepDetailMd(n), `Failed: ${reason}`, ts)
+  await appendEvents(task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: reason }])
+  await changeStatus(task, n, "failed", ts, "failed")
   console.log(`✗ Step ${n} failed: ${reason}\n  Retry after a fix: tm run --retry ${n}`)
 }
 
-async function appendNote(path: string, note: string, ts: string): Promise<void> {
-  const existing = (await readFile(path)) ?? ""
-  const sep = existing.includes("## Notes") ? "" : `${existing ? "\n\n" : ""}## Notes`
-  await writeFile(path, existing.trimEnd() + `${sep}\n- ${ts.slice(0, 16)}: ${note}\n`)
+function appendNote(path: string, note: string, ts: string): Promise<void> {
+  return locked(async () => {
+    const existing = (await readFile(path)) ?? ""
+    const sep = existing.includes("## Notes") ? "" : `${existing ? "\n\n" : ""}## Notes`
+    await writeFile(path, existing.trimEnd() + `${sep}\n- ${ts.slice(0, 16)}: ${note}\n`)
+  })
 }
 
 // ── tm reviewer — the review gate before the first push ──────────────────────
@@ -1209,13 +1231,13 @@ async function cmdReviewer(args: string[]): Promise<void> {
   if (sub === "brief") {
     const base = await reviewBase(root, explicitBase)
     const range = `${base}...${head}`
-    const spec = await loadSpecFor(root, task)
+    const spec = await loadSpecFor(task)
     const checks = []
     for (const s of task.steps) {
-      const ev = await readFile(taskPaths(root, task.slug).evidenceMd(s.n))
+      const ev = await readFile(taskFiles(task.slug).evidenceMd(s.n))
       checks.push({ step: s.n, passed: ev === null ? null : /\npassed: true\n/.test(ev) })
     }
-    const details = await loadDetails(root, task)
+    const details = await loadDetails(task)
     const stepAcceptance = task.steps.map(s => ({ step: s.n, title: s.title, items: details.get(s.n)?.acceptance ?? [] }))
     console.log(buildReviewerBrief({
       task, goal: spec?.goal, acceptance: spec?.acceptance ?? [], stepAcceptance, base, head,
@@ -1239,7 +1261,7 @@ async function cmdReviewer(args: string[]): Promise<void> {
     }
     for (const r of verdict.rejected) console.error(`  discarded (${r.why}): ${JSON.stringify(r.finding).slice(0, 120)}`)
     const blocking = verdict.findings.filter(f => f.severity === "blocking")
-    const paths = taskPaths(root, task.slug)
+    const paths = taskFiles(task.slug)
     const report = [
       `---\ntask: ${task.id}\nhead: ${head}\ndate: ${ts}\nblocking: ${blocking.length}\n---\n`,
       "## Findings",
@@ -1248,22 +1270,23 @@ async function cmdReviewer(args: string[]): Promise<void> {
       "",
     ].join("\n")
     await writeFile(`${paths.dir}/review.md`, report)
-    await appendEvents(root, task.slug, [{
+    await appendEvents(task.slug, [{
       ts, task: task.id, type: "review.verdict", id: head, note: blocking.length ? `${blocking.length} blocking` : "passed",
     }])
     for (const f of verdict.findings.filter(f => f.severity === "nit")) console.log(`  nit: ${formatFinding(f)}`)
     if (!blocking.length) { console.log(`✓ Review passed for ${head.slice(0, 12)}: the push may go ahead (review.md)`); return }
 
     // blocking findings reopen the steps that own them; the next tm run hands them back to workers
-    const { byStep, unrouted } = routeFindings(blocking, task, await loadDetails(root, task))
-    let updated: Task = task
-    for (const [n, fs] of byStep) {
-      for (const f of fs) await appendNote(paths.stepDetailMd(n), `Review: ${formatFinding(f)}`, ts)
-      updated = setStatus(updated, n, "pending")
-    }
-    if (byStep.size) updated = { ...updated, status: "active" }
-    await saveTask(root, updated)
-    await appendEvents(root, task.slug, statusEvents(task, updated, ts, "review"))
+    const { byStep, unrouted } = routeFindings(blocking, task, await loadDetails(task))
+    await locked(async () => {
+      for (const [n, fs] of byStep) {
+        for (const f of fs) await appendNote(paths.stepDetailMd(n), `Review: ${formatFinding(f)}`, ts)
+      }
+      await updateTask(task, t => {
+        const reopened = [...byStep.keys()].reduce((u, n) => setStatus(u, n, "pending"), t)
+        return byStep.size ? { ...reopened, status: "active" } : reopened
+      }, ts, "review")
+    })
     for (const [n, fs] of byStep) console.log(`↺ step ${n} reopened: ${fs.length} blocking finding(s)`)
     for (const f of unrouted) console.log(`! not owned by any step, for the coordinator: ${formatFinding(f)}`)
     console.log(`✗ Review blocked the push: ${blocking.length} blocking finding(s) (review.md). Next: tm run`)
@@ -1313,13 +1336,13 @@ async function cmdPr(args: string[]): Promise<void> {
   const [sub, ...rest] = args
   const opt = (name: string) => { const i = rest.indexOf(name); return i === -1 ? undefined : rest[i + 1] }
   const { task, root } = await activeOrExit(rest.find(a => /^[A-Z]+-\d+$/.test(a)))
-  const events = await readEvents(root, task.slug)
+  const events = await readEvents(task.slug)
   const ts = new Date().toISOString()
   const cfg = await readTmConfig()
 
   if (sub === "open") {
-    const spec = await loadSpecFor(root, task)
-    const plan = decideRun(task, await loadDetails(root, task), spec, events, {
+    const spec = await loadSpecFor(task)
+    const plan = decideRun(task, await loadDetails(task), spec, events, {
       autonomy: "auto-task", head: await gitHead(root),
     })
     if (plan.stop?.kind !== "pr") {
@@ -1331,10 +1354,10 @@ async function cmdPr(args: string[]): Promise<void> {
     if (!branch || branch === "HEAD" || branch === base) { console.error(`Open the PR from a feature branch, not ${branch || "a detached HEAD"}`); Deno.exit(1) }
     const evidence = []
     for (const s of task.steps) {
-      const ev = await readFile(taskPaths(root, task.slug).evidenceMd(s.n))
+      const ev = await readFile(taskFiles(task.slug).evidenceMd(s.n))
       evidence.push({ step: s.n, passed: ev === null ? null : /\npassed: true\n/.test(ev), notes: ev ? section(ev, "Notes") : "" })
     }
-    const review = (await readFile(`${taskPaths(root, task.slug).dir}/review.md`)) ?? ""
+    const review = (await readFile(`${taskFiles(task.slug).dir}/review.md`)) ?? ""
     const template = (await readFile(`${root}/.github/pull_request_template.md`)) ?? (await readFile(`${root}/.github/PULL_REQUEST_TEMPLATE.md`)) ?? undefined
     const title = opt("--title") ?? task.title
     const body = buildPrBody({ task, spec, evidence, reviewFindings: (review.match(/^- \[nit\]/gm) ?? []).length, ...(template ? { template } : {}) })
@@ -1343,12 +1366,12 @@ async function cmdPr(args: string[]): Promise<void> {
 
     const push = await git(root, "push", "-u", "origin", "HEAD")
     if (!push.ok) { console.error("git push failed"); Deno.exit(1) }
-    const bodyFile = `${taskPaths(root, task.slug).dir}/pr-body.md`
+    const bodyFile = `${taskFiles(task.slug).dir}/pr-body.md`
     await writeFile(bodyFile, body)
     const created = await sh(root, "gh", ["pr", "create", "--title", title, "--body-file", bodyFile, "--base", base, "--head", branch, ...(rest.includes("--draft") ? ["--draft"] : [])])
     const url = created.out.match(/https:\/\/\S+\/pull\/\d+/)?.[0]
     if (!created.ok || !url) { console.error(`gh pr create failed: ${(created.err || created.out).trim()}`); Deno.exit(1) }
-    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "pr.opened", id: url }])
+    await appendEvents(task.slug, [{ ts, task: task.id, type: "pr.opened", id: url }])
     console.log(`✓ PR opened: ${url}\n  Merging is yours. Tend it with: tm pr status`)
     return
   }
@@ -1385,7 +1408,7 @@ async function cmdPr(args: string[]): Promise<void> {
       Deno.exit(1)
     }
     const d: Disposition = { comment: id, kind: kind as DispositionKind, text: text.join(" ").trim() }
-    await appendEvents(root, task.slug, [{ ts, task: task.id, type: "pr.disposition", id: String(id), note: JSON.stringify(d) }])
+    await appendEvents(task.slug, [{ ts, task: task.id, type: "pr.disposition", id: String(id), note: JSON.stringify(d) }])
     console.log(`✓ #${id}: ${kind}. Replies go out with the next tm pr push.`)
     return
   }
@@ -1415,7 +1438,7 @@ async function cmdPr(args: string[]): Promise<void> {
         ? await sh(root, "gh", ["api", "-X", "POST", `repos/${p.owner}/${p.repo}/pulls/${p.n}/comments/${d.comment}/replies`, "-f", `body=${text}`])
         : await sh(root, "gh", ["api", "-X", "POST", `repos/${p.owner}/${p.repo}/issues/${p.n}/comments`, "-f", `body=${c ? `> ${c.body.split("\n")[0].slice(0, 200)}\n\n` : ""}${text}`])
       if (!r.ok) { console.error(`reply to #${d.comment} failed: ${r.err.trim()}`); continue }
-      await appendEvents(root, task.slug, [{ ts, task: task.id, type: "pr.replied", id: String(d.comment), ...(issue ? { note: issue } : {}) }])
+      await appendEvents(task.slug, [{ ts, task: task.id, type: "pr.replied", id: String(d.comment), ...(issue ? { note: issue } : {}) }])
       console.log(`↩ #${d.comment}: ${text}`)
     }
     console.log("✓ Repairs pushed as one batch")
@@ -1430,24 +1453,21 @@ async function cmdPr(args: string[]): Promise<void> {
 async function cmdNext(args: string[]): Promise<void> {
   const json = args.includes("--json")
   const id = args.find(a => !a.startsWith("--"))
-  let root = findProjectRoot()
   let task: Task | null = null
   if (id) {
     const entry = (await findEntryAcrossProjects(id))?.entry
     if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
-    root = entry.projectRoot || root
-    task = await loadTask(root, entry.slug)
+    task = await loadTask(entry.slug)
   } else {
-    const r = await resolveActiveTask(root)
-    if (r) { task = r.task; root = r.root }
+    task = (await resolveActiveTask(findProjectRoot()))?.task ?? null
   }
   if (!task) { console.error("No active task"); Deno.exit(1) }
 
-  const spec = await loadSpecFor(root, task)
+  const spec = await loadSpecFor(task)
   const autonomy = effectiveAutonomy(spec, (await readTmConfig()).autonomy as string | undefined)
-  await syncWithOrca(root, task, "cheap")
-  task = (await loadTask(root, task.slug)) ?? task
-  const details = await loadDetails(root, task)
+  await syncWithOrca(task, "cheap")
+  task = (await loadTask(task.slug)) ?? task
+  const details = await loadDetails(task)
   const rcfg = routingCfg(await readTmConfig())
   const found = nextSteps(task, details, spec)
   const next = { ...found, ready: found.ready.map(r => ({ ...r, route: plannedRoute(details.get(r.n), rcfg) })) }
@@ -1478,16 +1498,16 @@ async function closeGhIssue(issue: number, root: string): Promise<void> {
 async function cmdShow(id: string): Promise<void> {
   const found = await locate(id)
   if (!found) { console.error(`Task not found: ${id}`); Deno.exit(1) }
-  const { entry, root } = found
+  const { entry } = found
 
-  const task = await loadTask(root, entry.slug)
+  const task = await loadTask(entry.slug)
   if (!task) { console.error("task.md not found"); Deno.exit(1) }
 
   console.log(`\n${task.id} — ${task.title}  [${task.status}]`)
   console.log(`Project: ${task.project}  |  Created: ${task.created}`)
   if (task.notes) console.log(`\n${task.notes}`)
 
-  const paths = taskPaths(root, task.slug)
+  const paths = taskFiles(task.slug)
   console.log("")
   for (const s of task.steps) {
     const mark = s.status === "done" ? "✓" : s.status === "active" ? "▶" : "○"
@@ -2085,11 +2105,11 @@ document.addEventListener('keydown', e => {
 </script>`
 }
 
-async function buildTaskHtml(root: string, slug: string): Promise<{ html: string; threads: Thread[]; taskId: string }> {
-  const task = await loadTask(root, slug)
+async function buildTaskHtml(slug: string): Promise<{ html: string; threads: Thread[]; taskId: string }> {
+  const task = await loadTask(slug)
   if (!task) throw new Error("task.md not found")
 
-  const paths = taskPaths(root, task.slug)
+  const paths = taskFiles(task.slug)
   const sections: Array<{ id: string; heading: string; html: string; plainText: string }> = []
   let hasMermaidFallback = false
 
@@ -2138,12 +2158,14 @@ async function buildTaskHtml(root: string, slug: string): Promise<{ html: string
     sections.push({ id: "handoff", heading: "Handoff", html, plainText: htmlToPlainText(html) })
   }
 
-  const commentsRaw = await readFile(paths.commentsJson)
-  const rawComments = (commentsRaw ? parseComments(commentsRaw) : null) ?? emptyComments(task.id)
   const sectionTexts: Record<string, string> = {}
   for (const s of sections) sectionTexts[s.id] = s.plainText
-  const comments = reconcileThreads(rawComments, sectionTexts)
-  if (commentsRaw) await writeFile(paths.commentsJson, serialiseComments(comments))
+  const comments = await locked(async () => {
+    const commentsRaw = await readFile(paths.commentsJson)
+    const reconciled = reconcileThreads((commentsRaw ? parseComments(commentsRaw) : null) ?? emptyComments(task.id), sectionTexts)
+    if (commentsRaw) await writeFile(paths.commentsJson, serialiseComments(reconciled))
+    return reconciled
+  })
 
   const threads = [...comments.threads] as Thread[]
   return { html: exportHtml(task, sections, threads, hasMermaidFallback), threads, taskId: task.id }
@@ -2152,10 +2174,10 @@ async function buildTaskHtml(root: string, slug: string): Promise<{ html: string
 async function cmdExport(id: string): Promise<void> {
   const found = await locate(id)
   if (!found) { console.error(`Task not found: ${id ?? "(active)"}`); Deno.exit(1) }
-  const { entry, root } = found
+  const { entry } = found
 
-  const { html } = await buildTaskHtml(root, entry.slug)
-  const outPath = `${taskPaths(root, entry.slug).dir}/review.html`
+  const { html } = await buildTaskHtml(entry.slug)
+  const outPath = `${taskFiles(entry.slug).dir}/review.html`
   await writeFile(outPath, html)
   console.log(`✓ Exported to ${outPath}`)
   console.log(`  open "${outPath}"`)
@@ -2169,12 +2191,12 @@ async function cmdExport(id: string): Promise<void> {
 async function cmdReview(id: string | undefined, write: boolean): Promise<void> {
   const found = await locate(id)
   if (!found) { console.error(`Task not found: ${id ?? "(active)"}`); Deno.exit(1) }
-  const { entry, root } = found
+  const { entry } = found
 
-  const task = await loadTask(root, entry.slug)
+  const task = await loadTask(entry.slug)
   if (!task) { console.error("task.md not found"); Deno.exit(1) }
 
-  const paths = taskPaths(root, task.slug)
+  const paths = taskFiles(task.slug)
 
   if (write) {
     // Read JSON array from stdin: [{id, text}]
@@ -2185,15 +2207,17 @@ async function cmdReview(id: string | undefined, write: boolean): Promise<void> 
     let replies: Array<{ id: string; text: string }> = []
     try { replies = JSON.parse(raw.trim()) } catch { console.error("Invalid JSON on stdin"); Deno.exit(1) }
 
-    const commentsRaw = await readFile(paths.commentsJson)
-    let comments = (commentsRaw ? parseComments(commentsRaw) : null) ?? emptyComments(task.id)
-    const ts = new Date().toLocaleString("sv").slice(0, 16)
+    await locked(async () => {
+      const commentsRaw = await readFile(paths.commentsJson)
+      let comments = (commentsRaw ? parseComments(commentsRaw) : null) ?? emptyComments(task.id)
+      const ts = new Date().toLocaleString("sv").slice(0, 16)
 
-    for (const { id: tid, text } of replies) {
-      comments = replyToThread(comments, tid, { role: "claude", ts, text })
-      comments = setThreadStatus(comments, tid, "resolved")
-    }
-    await writeFile(paths.commentsJson, serialiseComments(comments))
+      for (const { id: tid, text } of replies) {
+        comments = replyToThread(comments, tid, { role: "claude", ts, text })
+        comments = setThreadStatus(comments, tid, "resolved")
+      }
+      await writeFile(paths.commentsJson, serialiseComments(comments))
+    })
     console.log(`✓ Wrote ${replies.length} Claude reply(ies) to ${paths.commentsJson}`)
     // Re-export HTML
     await cmdExport(task.id)
@@ -2226,7 +2250,6 @@ async function cmdStep(args: string[]): Promise<void> {
   const cleanArgs = args.filter(a => a !== "--from-stdin")
 
   // resolve task + step number
-  let root = findProjectRoot()
   let task: Task | null = null
   let stepN: number
 
@@ -2234,15 +2257,13 @@ async function cmdStep(args: string[]): Promise<void> {
     // tm step TM-001 2
     const entry = (await findEntryAcrossProjects(cleanArgs[0]))?.entry
     if (!entry) { console.error(`Task not found: ${cleanArgs[0]}`); Deno.exit(1) }
-    root = entry.projectRoot || root
-    task = await loadTask(root, entry.slug)
+    task = await loadTask(entry.slug)
     stepN = parseInt(cleanArgs[1])
   } else {
     // tm step 2  — active task
-    const result = await resolveActiveTask(root)
+    const result = await resolveActiveTask(findProjectRoot())
     if (!result) { console.error("No active task"); Deno.exit(1) }
     task = result.task
-    root = result.root
     stepN = parseInt(cleanArgs[0])
   }
 
@@ -2250,7 +2271,7 @@ async function cmdStep(args: string[]): Promise<void> {
   const step = task.steps.find(s => s.n === stepN)
   if (!step) { console.error(`Step ${stepN} not found`); Deno.exit(1) }
 
-  const paths = taskPaths(root, task.slug)
+  const paths = taskFiles(task.slug)
   const detailPath = paths.stepDetailMd(stepN)
 
   if (fromStdin) {
@@ -2262,18 +2283,20 @@ async function cmdStep(args: string[]): Promise<void> {
       Deno.exit(1)
     }
     checkKinds([patch])
-    const existing = await readFile(detailPath)
-    const base = existing ? parseStepDetail(existing, task.id) : null
-    const detail: StepDetail = {
-      step: stepN,
-      task: task.id,
-      title: step.title,
-      body: patch.body ?? base?.body,
-      acceptance: patch.acceptance ?? base?.acceptance ?? [],
-      refs: patch.refs ?? base?.refs ?? [],
-      ...stepGraphFields({ ...base, ...patch }),
-    }
-    await writeFile(detailPath, serialiseStepDetail(detail))
+    await locked(async () => {
+      const existing = await readFile(detailPath)
+      const base = existing ? parseStepDetail(existing, task.id) : null
+      const detail: StepDetail = {
+        step: stepN,
+        task: task.id,
+        title: step.title,
+        body: patch.body ?? base?.body,
+        acceptance: patch.acceptance ?? base?.acceptance ?? [],
+        refs: patch.refs ?? base?.refs ?? [],
+        ...stepGraphFields({ ...base, ...patch }),
+      }
+      await writeFile(detailPath, serialiseStepDetail(detail))
+    })
     console.log(`✓ step-${stepN}.md written`)
     return
   }
@@ -2318,16 +2341,13 @@ async function cmdPlan(args: string[]): Promise<void> {
   const usage = "Usage: tm plan [<task-id>] --from-stdin   (JSON: {steps: [{title, kind?, agent?, model?, effort?, ...}], goal?, openQuestions?})"
   const save = args.includes("--from-stdin")
   const idArg = args.find(a => /^[A-Z]+-\d+/.test(a))
-  let root = findProjectRoot()
   let task: Task | null = null
   if (idArg) {
     const entry = (await findEntryAcrossProjects(idArg))?.entry
     if (!entry) { console.error(`Task not found: ${idArg}`); Deno.exit(1) }
-    root = entry.projectRoot || root
-    task = await loadTask(root, entry.slug)
+    task = await loadTask(entry.slug)
   } else {
-    const result = await resolveActiveTask(root)
-    if (result) { task = result.task; root = result.root }
+    task = (await resolveActiveTask(findProjectRoot()))?.task ?? null
   }
   if (!task) { console.error("No active task. Start one with /tm-new <title> or tm new."); Deno.exit(1) }
 
@@ -2341,28 +2361,31 @@ async function cmdPlan(args: string[]): Promise<void> {
   let input: { steps?: NewStepInput[]; goal?: string; openQuestions?: string[] }
   try { input = JSON.parse(raw) } catch { console.error(`--from-stdin: expected JSON. ${usage}`); Deno.exit(1) }
   checkKinds(input.steps ?? [])
-  const r = replanSteps(task, (input.steps ?? []).map(stepTitle))
-  if (!r.ok) { console.error(`Not planned: ${r.error}`); Deno.exit(1) }
+  const { r, spec } = await locked(async () => {
+    const now = (await loadTask(task.slug)) ?? task
+    const r = replanSteps(now, (input.steps ?? []).map(stepTitle))
+    if (!r.ok) { console.error(`Not planned: ${r.error}`); Deno.exit(1) }
 
-  await saveTask(root, r.task)
-  await writeStepDetails(root, task.slug, task.id, input.steps!, task.steps.length)
+    await saveTask(r.task)
+    await writeStepDetails(now.slug, now.id, input.steps!, now.steps.length)
 
-  const specPath = taskPaths(root, task.slug).specMd
-  let spec = parseSpec(await readFile(specPath) ?? "") ?? emptySpec(task.id, task.title, task.notes)
-  if (input.goal?.trim() && !spec.goal.trim()) spec = setGoal(spec, input.goal)
-  for (const q of input.openQuestions ?? []) if (q.trim() && !spec.openQuestions.includes(q.trim())) spec = addQuestion(spec, q)
-  await writeFile(specPath, serialiseSpec(spec))
-  await appendEvents(root, task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "task.planned", note: `${r.task.steps.length} steps` }])
+    let spec = await loadSpecFor(now) ?? emptySpec(now.id, now.title, now.notes)
+    if (input.goal?.trim() && !spec.goal.trim()) spec = setGoal(spec, input.goal)
+    for (const q of input.openQuestions ?? []) if (q.trim() && !spec.openQuestions.includes(q.trim())) spec = addQuestion(spec, q)
+    await writeFile(taskFiles(now.slug).specMd, serialiseSpec(spec))
+    await appendEvents(now.slug, [{ ts: new Date().toISOString(), task: now.id, type: "task.planned", note: `${r.task.steps.length} steps` }])
+    return { r, spec }
+  })
 
   console.log(`✓ ${task.id}: ${r.task.steps.length} steps planned`)
   const rcfg = routingCfg(await readTmConfig())
-  const planned = await loadDetails(root, r.task)
+  const planned = await loadDetails(r.task)
   for (const s of r.task.steps) {
     const d = planned.get(s.n) ?? null
     const route = d?.kind || d?.agent || d?.model ? `  · ${plannedRoute(d, rcfg).kind}: ${formatRoute(plannedRoute(d, rcfg))}` : ""
     console.log(`  ${s.status === "active" ? "▶" : "○"} ${s.n}. ${s.title}${route}`)
   }
-  const orca = await syncWithOrca(root, r.task, "auto")
+  const orca = await syncWithOrca(r.task, "auto")
   if (orca?.created.length) console.log(`  Orca: run ${orca.state.runId}, ${orca.created.length} task(s) created`)
   console.log(`  ${formatSpecStatus(spec)}`)
   console.log(`\nNext: /tm-spec to review the spec${spec.openQuestions.length ? ", answer each question with /tm-spec answer <n> <text>" : ""}${spec.goal.trim() ? "" : ", set the goal with /tm-spec goal <text>"}, then /tm-spec approve`)
@@ -2377,28 +2400,27 @@ async function cmdPlan(args: string[]): Promise<void> {
 // tm spec [<task-id>] autonomy <level>    guided | auto-step | auto-task | default (follow /tm-config)
 // tm spec [<task-id>] goal <text>         set the goal
 
-async function cmdSpec(args: string[]): Promise<void> {
-  let root = findProjectRoot()
+const cmdSpec = (args: string[]) => locked(() => specCommand(args))
+
+async function specCommand(args: string[]): Promise<void> {
   let task: Task | null = null
   let rest = args
   if (args[0] && /^[A-Z]+-\d+/.test(args[0])) {
     const entry = (await findEntryAcrossProjects(args[0]))?.entry
     if (!entry) { console.error(`Task not found: ${args[0]}`); Deno.exit(1) }
-    root = entry.projectRoot || root
-    task = await loadTask(root, entry.slug)
+    task = await loadTask(entry.slug)
     rest = args.slice(1)
   } else {
-    const result = await resolveActiveTask(root)
-    if (result) { task = result.task; root = result.root }
+    task = (await resolveActiveTask(findProjectRoot()))?.task ?? null
   }
   if (!task) { console.error("No active task"); Deno.exit(1) }
 
-  const path = taskPaths(root, task.slug).specMd
+  const path = taskFiles(task.slug).specMd
   const spec = parseSpec(await readFile(path) ?? "") ?? emptySpec(task.id, task.title, task.notes)
   const today = new Date().toISOString().slice(0, 10)
   const save = async (next: Spec, msg: string, type: TmEvent["type"] = "spec.changed") => {
     await writeFile(path, serialiseSpec(next))
-    await appendEvents(root, task!.slug, [{ ts: new Date().toISOString(), task: task!.id, type, note: msg }])
+    await appendEvents(task!.slug, [{ ts: new Date().toISOString(), task: task!.id, type, note: msg }])
     console.log(`✓ ${msg}`)
     console.log(`  ${formatSpecStatus(next)}`)
   }
@@ -2459,22 +2481,22 @@ async function cmdSwitch(id: string): Promise<void> {
   if (!id) { console.error("Usage: tm switch <task-id>"); Deno.exit(1) }
   const found = await findEntryAcrossProjects(id)
   if (!found) { console.error(`Task not found: ${id}`); Deno.exit(1) }
-  const { entry } = found
-  const root = entry.projectRoot || found.root
+  const { entry, root } = found
 
-  // Pause the current active task
-  const current = await resolveActiveTask(root)
-  if (current && current.root === root && current.task.id !== entry.id) {
-    const paused = { ...current.task, status: "paused" as const }
-    await writeHandoff(root, current.task, current.task.activeStep)
-    await saveTask(root, paused)
-  }
+  const task = await locked(async () => {
+    // Pause the current active task
+    const current = await resolveActiveTask(root)
+    if (current && current.root === root && current.task.id !== entry.id) {
+      await writeHandoff(current.task, current.task.activeStep)
+      await saveTask({ ...current.task, status: "paused" })
+    }
 
-  // Activate the target task
-  const task = await loadTask(root, entry.slug)
-  if (!task) { console.error("task.md not found"); Deno.exit(1) }
-  const activated = { ...task, status: "active" as const }
-  await saveTask(root, activated)
+    // Activate the target task
+    const task = await loadTask(entry.slug)
+    if (!task) { console.error("task.md not found"); Deno.exit(1) }
+    await saveTask({ ...task, status: "active" })
+    return task
+  })
   await setActive(entry.id, () => writeCurrent(root, entry.id))
   console.log(`Switched to ${id}: ${task.title}`)
   console.log(`Step ${task.activeStep}/${task.steps.length} active`)
@@ -2482,18 +2504,21 @@ async function cmdSwitch(id: string): Promise<void> {
 
 // ── tm handoff / config / audit / cost ──────────────────────────────────────
 
-async function writeHandoff(root: string, task: Task, stepN: number, isClosing = false): Promise<string> {
-  // The CLI has no conversation to write from: it keeps the handoff that is there
-  const path = taskPaths(root, task.slug).handoffMd
-  const { text, kind } = composeHandoff({ id: task.id, slug: task.slug, step: stepN, isClosing }, await readFile(path), null)
-  await writeFile(path, text)
-  return HANDOFF_RESULT[kind]
+// written: a handoff body a model wrote from its conversation; a terminal has none, and keeps what is there
+function writeHandoff(task: Task, stepN: number, isClosing = false, written: string | null = null): Promise<string> {
+  return locked(async () => {
+    const path = taskFiles(task.slug).handoffMd
+    const { text, kind } = composeHandoff({ id: task.id, slug: task.slug, step: stepN, isClosing }, await readFile(path), written)
+    await writeFile(path, text)
+    return HANDOFF_RESULT[kind]
+  })
 }
 
-async function cmdHandoff(): Promise<void> {
-  const { task, root } = await activeOrExit()
-  const result = await writeHandoff(root, task, task.activeStep)
-  console.log(`${result}\n${taskPaths(root, task.slug).handoffMd}`)
+async function cmdHandoff(args: string[]): Promise<void> {
+  const { task } = await activeOrExit()
+  const written = args.includes("--from-stdin") ? await new Response(Deno.stdin.readable).text() : null
+  const result = await writeHandoff(task, task.activeStep, false, written)
+  console.log(`${result}\n${taskFiles(task.slug).handoffMd}`)
 }
 
 // Read-only health check of tm and its provider routing; exit 1 only on a FAIL
@@ -2510,7 +2535,7 @@ async function cmdDoctor(args: string[]): Promise<void> {
       const hit = await resolveActiveTask(root)
       if (!hit) return { mode: "none" }
       const viaPointer = !!(await readSessionPointer(pointerIo, HOME, POINTER_ID))
-      return { mode: viaPointer ? "session" : "legacy", id: hit.task.id, dir: taskPaths(hit.root, hit.task.slug).dir }
+      return { mode: viaPointer ? "session" : "legacy", id: hit.task.id, dir: taskFiles(hit.task.slug).dir }
     },
   }, { provider })
   console.log(args.includes("--json") ? JSON.stringify(report, null, 2) : formatDoctor(report))
@@ -2519,7 +2544,7 @@ async function cmdDoctor(args: string[]): Promise<void> {
 
 // Shows the defaults plus what tm config saved; plugin.json userConfig seeds are not visible here
 async function cmdConfig(args: string[]): Promise<void> {
-  const saved = await readTmConfig()
+  let saved = await readTmConfig()
   const cfg = { ...CONFIG_DEFAULTS, ...saved } as TmConfig
   if (!args.length) { console.log(formatConfig(cfg, "tm config")); return }
   const [key, ...rest] = args
@@ -2528,7 +2553,10 @@ async function cmdConfig(args: string[]): Promise<void> {
   if (IS_WORKER) { console.error("A worker cannot change tm config"); Deno.exit(1) }
   const set = setConfig(cfg, key, raw)
   if (!set.ok) { console.error(set.error); Deno.exit(1) }
-  await writeFile(`${HOME}/.claude/tasks/.tm-config.json`, JSON.stringify({ ...saved, [key]: set.stored }, null, 2))
+  await locked(async () => {
+    saved = await readTmConfig()
+    await writeFile(STORE.configJson, JSON.stringify({ ...saved, [key]: set.stored }, null, 2))
+  })
   console.log(`✓ ${key} = ${set.value}  (new Claude Code sessions pick it up)`)
 }
 
@@ -2561,12 +2589,12 @@ async function cmdCost(args: string[]): Promise<void> {
 // ── .current helpers ──────────────────────────────────────────────────────────
 
 async function readCurrent(root: string): Promise<string | null> {
-  const raw = await readFile(currentFilePath(root))
+  const raw = await readFile(currentFilePath(HOME, root))
   return raw?.trim() || null
 }
 
 async function writeCurrent(root: string, taskId: string): Promise<void> {
-  await writeFile(currentFilePath(root), taskId + "\n")
+  await writeFile(currentFilePath(HOME, root), taskId + "\n")
 }
 
 async function readGlobalCurrent(): Promise<string | null> {
@@ -2596,18 +2624,15 @@ const setActive = (taskId: string, legacy: () => Promise<void>) =>
 
 // Resolve active task: session pointer → .current (only if the session has no pointer) → global .current → index active → null
 async function resolveActiveTask(root: string): Promise<{ task: Task; root: string } | null> {
-  const byRef = async (id: string) => {
-    const idx = await loadIndex(root)
-    const entry = idx.tasks.find(t => t.id === id || t.slug === id)
-    if (entry) {
-      const taskRoot = entry.projectRoot || root
-      const task = await loadTask(taskRoot, entry.slug)
-      return task ? { task, root: taskRoot } : null
-    }
-    const r = await findTask(io, HOME, root, id)
-    const task = r.ok ? await loadTask(r.root, r.entry.slug) : null
-    return r.ok && task ? { task, root: r.root } : null
+  const byEntry = async (entry: IndexEntry) => {
+    const task = await loadTask(entry.slug)
+    return task ? { task, root: projectOf(task) } : null
   }
+  const byRef = async (id: string) => {
+    const r = findTask(await loadIndex(), id)
+    return r.ok ? byEntry(r.entry) : null
+  }
+  if (HOOK_TASK) return byRef(HOOK_TASK)
   return resolveCurrent({
     io: pointerIo, home: HOME, sessionId: POINTER_ID,
     byId: async (id) => { const f = await byRef(id); return f && f.task.status !== "done" ? f : null },
@@ -2615,46 +2640,26 @@ async function resolveActiveTask(root: string): Promise<{ task: Task; root: stri
       const localId = await readCurrent(root)
       const local = localId ? await byRef(localId) : null
       if (local) return local
+      // the home folder's .current reaches only the tasks of the home folder
       const globalId = await readGlobalCurrent()
-      if (globalId) {
-        const globalIdx = await loadIndex(HOME)
-        const entry = globalIdx.tasks.find(t => t.id === globalId)
-        if (entry?.projectRoot) {
-          const task = await loadTask(entry.projectRoot, entry.slug)
-          if (task) return { task, root: entry.projectRoot }
-        }
-      }
-      return null
+      const entry = (await loadIndex()).tasks.find(t => t.id === globalId && expandHome(t.projectRoot, HOME) === HOME)
+      return entry ? byEntry(entry) : null
     },
     fallback: () => activeTask(root),
   })
 }
 
-// The task named by id, else the active one, with the folder it lives in
+// The task named by id, else the active one, with its project
 async function locate(id?: string): Promise<{ entry: { id: string; slug: string }; root: string } | null> {
-  if (id) {
-    const found = await findEntryAcrossProjects(id)
-    return found && { entry: found.entry, root: found.entry.projectRoot || found.root }
-  }
+  if (id) return findEntryAcrossProjects(id)
   const active = await resolveActiveTask(findProjectRoot())
   return active && { entry: active.task, root: active.root }
 }
 
-const io: Io = {
-  read: (p) => Deno.readTextFile(p),
-  dirs: async (p) => (await Array.fromAsync(Deno.readDir(p))).filter(e => e.isDirectory).map(e => e.name),
-}
-
-async function newTaskId(root: string): Promise<string> {
-  const { id, registry } = await allocateId(io, HOME, root)
-  await writeFile(registryPath(HOME), registry)
-  return id
-}
-
-// A task in any folder. Stops the command when the id fits several.
+// A task of any project. Stops the command when the ref fits several.
 async function findEntryAcrossProjects(id: string): Promise<{ entry: IndexEntry; root: string } | null> {
-  const r = await findTask(io, HOME, findProjectRoot(), id)
-  if (r.ok) return r
+  const r = findTask(await loadIndex(), id)
+  if (r.ok) return { entry: r.entry, root: projectOf(r.entry) }
   if (r.error) { console.error(r.error); Deno.exit(1) }
   return null
 }
@@ -2664,15 +2669,10 @@ async function cmdNote(note: string): Promise<void> {
   const root = findProjectRoot()
   const result = await resolveActiveTask(root)
   if (!result) { console.error("No active task"); Deno.exit(1) }
-  const { task, root: taskRoot } = result
+  const { task } = result
 
-  const paths = taskPaths(taskRoot, task.slug)
   const stepN = task.activeStep
-  const path  = paths.stepDetailMd(stepN)
-  const existing = await readFile(path) ?? ""
-  const ts = new Date().toISOString().replace("T", " ").slice(0, 16)
-  const separator = existing.includes("## Notes") ? "" : "\n\n## Notes"
-  await writeFile(path, existing.trimEnd() + `${separator}\n- ${ts}: ${note}\n`)
+  await appendNote(taskFiles(task.slug).stepDetailMd(stepN), note, new Date().toISOString().replace("T", " "))
   console.log(`✓ Note added to step ${stepN}`)
 }
 
@@ -2684,10 +2684,9 @@ async function cmdAttach(id: string): Promise<void> {
   const { entry, root } = result
 
   const here = findProjectRoot()
-  const ref = here !== root ? currentRef(here, HOME, root, entry.id) : entry.id
-  await setActive(ref, async () => {
+  await setActive(entry.id, async () => {
     await writeCurrent(root, entry.id)
-    if (here !== root) await writeCurrent(here, ref)
+    if (here !== root) await writeCurrent(here, entry.id)
     await writeGlobalCurrent(entry.id)
   })
   console.log(`Attached to ${entry.id}: ${entry.title}`)
@@ -2696,13 +2695,12 @@ async function cmdAttach(id: string): Promise<void> {
 
 async function cmdWorktree(id: string): Promise<void> {
   if (!id) { console.error("Usage: tm worktree <task-id>"); Deno.exit(1) }
-  const root = findProjectRoot()
-  const idx  = await loadIndex(root)
-  const entry = idx.tasks.find(t => t.id === id || t.slug === id)
-  if (!entry) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+  const found = await findEntryAcrossProjects(id)
+  if (!found) { console.error(`Task not found: ${id}`); Deno.exit(1) }
+  const { entry, root } = found
 
   const branch    = `task/${entry.id.toLowerCase()}`
-  const worktree  = `${root}/../${root.split("/").pop()}-${entry.id.toLowerCase()}`
+  const worktree  = `${root}-${entry.id.toLowerCase()}`
 
   console.log(`→ Creating worktree at ${worktree} on branch ${branch}`)
 
@@ -2732,10 +2730,10 @@ async function cmdWorktree(id: string): Promise<void> {
   })
 
   // update index entry with worktree path
-  const updated = { ...idx, tasks: idx.tasks.map(t =>
-    t.id === entry!.id ? { ...t, worktreePath: worktree } : t
-  )}
-  await saveIndex(root, updated)
+  await locked(async () => {
+    const idx = await loadIndex()
+    await saveIndex({ ...idx, tasks: idx.tasks.map(t => t.id === entry.id ? { ...t, worktreePath: worktree } : t) })
+  })
 
   console.log(`✓ Worktree created: ${worktree}`)
   console.log(`  Branch: ${branch}`)
@@ -2748,12 +2746,10 @@ async function cmdContext(note: string): Promise<void> {
   const root = findProjectRoot()
   const result = await resolveActiveTask(root)
   if (!result) { console.error("No active task"); Deno.exit(1) }
-  const { task, root: taskRoot } = result
+  const { task } = result
 
-  const paths = taskPaths(taskRoot, task.slug)
-  const file = `${paths.contextDir}/${new Date().toISOString().slice(0, 10)}.md`
-  const existing = await readFile(file) ?? ""
-  await writeFile(file, existing + `\n- ${note}\n`)
+  const file = `${taskFiles(task.slug).contextDir}/${new Date().toISOString().slice(0, 10)}.md`
+  await locked(async () => await writeFile(file, (await readFile(file) ?? "") + `\n- ${note}\n`))
   console.log(`Note added to ${task.slug}/context/`)
 }
 
@@ -2764,7 +2760,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help)
+  cmds=(import list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach worktree context completion help)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id":"[^"]*"' | command sed 's/"id":"//;s/"//')"})
   local state
   _arguments \\
@@ -3159,16 +3155,16 @@ async function cmdServe(): Promise<void> {
   // Track file mtimes for /version polling
   const mtimes: Map<string, number> = new Map()
 
-  async function getTaskMtime(slug: string, projRoot: string): Promise<number> {
-    const paths = taskPaths(projRoot, slug)
+  async function getTaskMtime(slug: string): Promise<number> {
+    const paths = taskFiles(slug)
     try {
       const stat = await Deno.stat(paths.taskMd)
       return stat.mtime?.getTime() ?? Date.now()
     } catch { return 0 }
   }
 
-  async function findTaskEntry(id: string): Promise<{ entry: IndexEntry; root: string } | null> {
-    const r = await findTask(io, HOME, root, id)
+  async function findTaskEntry(id: string): Promise<{ entry: IndexEntry } | null> {
+    const r = findTask(await loadIndex(), id)
     return r.ok ? r : null
   }
 
@@ -3216,7 +3212,7 @@ async function cmdServe(): Promise<void> {
       if (!id) return new Response("missing task", { status: 400, headers: base })
       const found = await findTaskEntry(id)
       if (!found) return new Response("not found", { status: 404, headers: base })
-      const mtime = await getTaskMtime(found.entry.slug, found.root)
+      const mtime = await getTaskMtime(found.entry.slug)
       return Response.json({ version: mtime }, { headers: base })
     }
 
@@ -3227,8 +3223,7 @@ async function cmdServe(): Promise<void> {
       const found = await findTaskEntry(id)
       if (!found) return new Response("not found", { status: 404, headers: base })
       const md = await req.text()
-      const paths = taskPaths(found.root, found.entry.slug)
-      await Deno.writeTextFile(paths.taskMd, md)
+      await writeFile(taskFiles(found.entry.slug).taskMd, md)
       mtimes.set(id, Date.now())
       return Response.json({ ok: true }, { headers: base })
     }
@@ -3242,9 +3237,12 @@ async function cmdServe(): Promise<void> {
       const { status } = await req.json() as { status: string }
       const validStatuses = ["active", "paused", "done", "pending"]
       if (!validStatuses.includes(status)) return new Response("invalid status", { status: 400, headers: base })
-      const task = await loadTask(found.root, found.entry.slug)
-      if (!task) return new Response("task.md not found", { status: 404, headers: base })
-      await saveTask(found.root, { ...task, status: status as Task["status"] })
+      const saved = await locked(async () => {
+        const task = await loadTask(found.entry.slug)
+        if (task) await saveTask({ ...task, status: status as Task["status"] })
+        return !!task
+      })
+      if (!saved) return new Response("task.md not found", { status: 404, headers: base })
       return Response.json({ ok: true, status }, { headers: base })
     }
 
@@ -3254,20 +3252,21 @@ async function cmdServe(): Promise<void> {
       if (!input.title || !input.steps?.length) {
         return new Response("title and steps required", { status: 400, headers: base })
       }
-      const idx = await loadIndex(root)
-      const id = await newTaskId(root)
-      const slug = makeSlug(id, input.title)
       const steps: Step[] = input.steps.map((s, i) => ({
         n: i + 1, title: s, status: (i === 0 ? "active" : "pending") as Step["status"],
       }))
-      const task: Task = {
-        id, slug, title: input.title, status: "active",
-        project: idx.project, projectRoot: root,
-        created: new Date().toISOString().slice(0, 10),
-        activeStep: 1, steps,
-        notes: input.body ?? "",
-      }
-      await saveTask(root, task)
+      const { id, slug } = await locked(async () => {
+        const id = nextTaskId(await loadIndex())
+        const slug = makeSlug(id, input.title)
+        await saveTask({
+          id, slug, title: input.title, status: "active",
+          project: folderName(root), projectRoot: root,
+          created: new Date().toISOString().slice(0, 10),
+          activeStep: 1, steps,
+          notes: input.body ?? "",
+        })
+        return { id, slug }
+      })
       return Response.json({ id, slug }, { headers: base })
     }
 
@@ -3277,7 +3276,7 @@ async function cmdServe(): Promise<void> {
       const found = await findTaskEntry(id)
       if (!found) return new Response("not found", { status: 404, headers: base })
       try {
-        const { html, threads, taskId } = await buildTaskHtml(found.root, found.entry.slug)
+        const { html, threads, taskId } = await buildTaskHtml(found.entry.slug)
         const rich = richScript(threads, taskId, `http://${req.headers.get("Host")}`, token)
         const page = html.replace("</body>", `${rich}\n</body>`)
         return new Response(page, { headers: { ...base, "Content-Type": "text/html" } })
@@ -3292,7 +3291,7 @@ async function cmdServe(): Promise<void> {
       const found = await findTaskEntry(id)
       if (!found) return new Response("not found", { status: 404, headers: base })
       try {
-        const { html, taskId } = await buildTaskHtml(found.root, found.entry.slug)
+        const { html, taskId } = await buildTaskHtml(found.entry.slug)
         const pdf = url.searchParams.get("pdf") === "1"
 
         if (pdf) {
@@ -3330,48 +3329,41 @@ async function cmdServe(): Promise<void> {
     return new Response("not found", { status: 404, headers: base })
   }
 
-  Deno.serve({ port: TM_PORT, hostname: "localhost" }, handler)
+  Deno.serve({ port: TM_PORT, hostname: "localhost" }, async (req) => {
+    const res = await handler(req)
+    commitStore(HOME, `tm serve ${req.method} ${new URL(req.url).pathname}`)
+    return res
+  })
 }
 
 // ── Session tracking helper ───────────────────────────────────────────────────
 
-async function recordSession(root: string, slug: string, taskId: string, steps: number[], note: string): Promise<void> {
+async function recordSession(task: Task, steps: number[], note: string): Promise<void> {
   if (!SESSION_ID) return
-  const paths  = taskPaths(root, slug)
-  const logPath = sessionLogPath(paths.dir)
-  const raw    = await readFile(logPath)
-  const log    = raw ? parseSessionLog(raw) : null
+  const logPath = sessionLogPath(taskFiles(task.slug).dir)
   const ref: SessionRef = {
     sessionId:   SESSION_ID,
     startedAt:   new Date().toISOString(),
-    projectRoot: root,
+    projectRoot: projectOf(task),
     steps,
     note,
   }
-  await writeFile(logPath, serialiseSessionLog(appendSession(log, taskId, ref)))
+  await locked(async () => {
+    const raw = await readFile(logPath)
+    await writeFile(logPath, serialiseSessionLog(appendSession(raw ? parseSessionLog(raw) : null, task.id, ref)))
+  })
 }
 
 // ── tm analyse ────────────────────────────────────────────────────────────────
 
 async function cmdAnalyse(id?: string): Promise<void> {
-  // Resolve task
+  // the named task, else the active one here, then in the home folder
   const root = findProjectRoot()
-  const idx  = await loadIndex(root)
-  const entry = id
-    ? idx.tasks.find(t => t.id === id || t.slug === id || t.id.toLowerCase() === id?.toLowerCase())
-    : idx.tasks.find(t => t.status === "active")
-
-  // Also check global index if not found locally
-  let taskEntry = entry
-  let taskRoot  = root
-  if (!taskEntry) {
-    // try global
-    const globalIdx = await loadIndex(HOME)
-    const ge = id
-      ? globalIdx.tasks.find(t => t.id === id || t.slug === id)
-      : globalIdx.tasks.find(t => t.status === "active")
-    if (ge) { taskEntry = ge; taskRoot = ge.projectRoot }
-  }
+  const { tasks } = await loadIndex()
+  const activeIn = (dir: string) => tasks.find(t => t.status === "active" && expandHome(t.projectRoot, HOME) === dir)
+  const taskEntry = id
+    ? tasks.find(t => t.slug === id || t.id.toLowerCase() === id.toLowerCase())
+    : activeIn(root) ?? activeIn(HOME)
 
   if (!taskEntry) {
     console.error(id ? `Task not found: ${id}` : "No active task")
@@ -3380,7 +3372,7 @@ async function cmdAnalyse(id?: string): Promise<void> {
 
   console.log(`\n🔍 Analysing ${taskEntry.id}: ${taskEntry.title}`)
 
-  const paths   = taskPaths(taskRoot, taskEntry.slug)
+  const paths   = taskFiles(taskEntry.slug)
   const logPath = sessionLogPath(paths.dir)
   const logRaw  = await readFile(logPath)
   const log     = logRaw ? parseSessionLog(logRaw) : null
@@ -3504,6 +3496,19 @@ function printAnalysis(a: TaskAnalysis): void {
   console.log(`\n${"═".repeat(60)}\n`)
 }
 
+// tm import [<folder>] [--dry-run] — the folder that holds the old task folder; default: the nearest one
+async function cmdImport(args: string[]): Promise<void> {
+  const given = args.find(a => !a.startsWith("--"))
+  const hasOld = (dir: string) => { try { return Deno.statSync(legacyTasksDir(dir)).isDirectory } catch { return false } }
+  const folder = given ? expandHome(given, HOME) : rootCandidates(CWD, HOME).find(hasOld) ?? CWD
+  try {
+    console.log((await importTasks(HOME, await Deno.realPath(folder), args.includes("--dry-run"))).join("\n"))
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : e)
+    Deno.exit(1)
+  }
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 const [cmd, ...rest] = Deno.args
@@ -3511,6 +3516,9 @@ const [cmd, ...rest] = Deno.args
 // Help goes to stdout with exit 0, before any command runs
 const help = cliHelp(Deno.args)
 if (help !== null) { console.log(help); Deno.exit(0) }
+
+// one commit per command, also when it stops early with Deno.exit
+addEventListener("unload", () => commitStore(HOME, `tm ${cmd}`))
 
 switch (cmd) {
   case "list":       await cmdList(rest.includes("--json"), {
@@ -3539,7 +3547,7 @@ switch (cmd) {
   case "step":       await cmdStep(rest); break
   case "spec":       await cmdSpec(rest); break
   case "plan":       await cmdPlan(rest); break
-  case "handoff":    await cmdHandoff(); break
+  case "handoff":    await cmdHandoff(rest); break
   case "config":     await cmdConfig(rest); break
   case "doctor":     await cmdDoctor(rest); break
   case "audit":      await cmdAudit(rest); break
@@ -3550,6 +3558,7 @@ switch (cmd) {
   case "export":     await cmdExport(rest[0]); break
   case "review":     await cmdReview(rest.find(r => !r.startsWith("--")), rest.includes("--write")); break
   case "serve":      await cmdServe(); break
+  case "import":     await cmdImport(rest); break
   case "token":      await cmdToken(); break
   case "analyse":
   case "analyze":    await cmdAnalyse(rest[0]); break

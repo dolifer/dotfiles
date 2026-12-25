@@ -32,6 +32,7 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   search:     ["<query>", "find tasks by id, title or step text"],
   export:     ["[<task-id>]", "export a task to HTML"],
   review:     ["[<task-id>] [--write]", "answer open review comments"],
+  import:     ["[<folder>] [--dry-run]", "copy tasks from an old per-folder task folder into the store"],
   serve:      ["", "local dashboard on port 7373"],
   token:      ["", "print the serve token"],
   analyse:    ["[<task-id>]", "session efficiency report (also: analyze)"],

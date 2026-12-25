@@ -6,14 +6,28 @@ import { isStepKind } from "./routing.ts"
 
 // ── Path resolution ──────────────────────────────────────────────────────────
 
-export function taskPaths(projectRoot: string, slug: string): TaskPaths {
-  const dir = `${projectRoot}/.claude/tasks/${slug}`
+// The store is one folder in the home folder. Every path into it is built here, from home.
+// A task's projectRoot is where its code lives (checks, git, gh); it never holds task files.
+
+export function storePaths(home: string) {
+  const root = `${home}/.tm`
+  return {
+    root,
+    tasks:      `${root}/tasks`,
+    indexJson:  `${root}/tasks/index.json`,
+    configJson: `${root}/config.json`,
+    sessions:   `${root}/sessions`,    // per-session current-task pointers
+    current:    `${root}/current`,     // shared .current pointers, one per project
+  }
+}
+
+export function taskPaths(home: string, slug: string): TaskPaths {
+  const dir = `${storePaths(home).tasks}/${slug}`
   return {
     dir,
     taskMd:        `${dir}/task.md`,
     handoffMd:     `${dir}/handoff.md`,
     contextDir:    `${dir}/context`,
-    indexJson:     `${projectRoot}/.claude/tasks/index.json`,
     commentsJson:  `${dir}/comments.json`,
     specMd:        `${dir}/spec.md`,
     eventsJsonl:   `${dir}/events.jsonl`,
@@ -22,8 +36,13 @@ export function taskPaths(projectRoot: string, slug: string): TaskPaths {
   }
 }
 
+// The per-folder store tm used before; only tm import and doctor look at it
+export const legacyTasksDir = (folder: string) => `${folder}/.claude/tasks`
+
+export const expandHome = (path: string, home: string) => path === "~" || path.startsWith("~/") ? home + path.slice(1) : path
+
 // Folders to search for the project root, nearest first. The home folder is left out unless
-// you are in it: ~/.claude/tasks holds the home tasks, and would swallow every repo below it.
+// you are in it: a home folder under git would swallow every folder below it.
 export function rootCandidates(cwd: string, home: string): string[] {
   const out: string[] = []
   for (let dir = cwd; dir && dir !== "/"; dir = dir.slice(0, dir.lastIndexOf("/"))) {
@@ -33,16 +52,16 @@ export function rootCandidates(cwd: string, home: string): string[] {
   return out
 }
 
-export function globalIndexPath(home: string): string {
-  return `${home}/.claude/tasks/index.json`
-}
-
-export function currentFilePath(root: string): string {
-  return `${root}/.claude/tasks/.current`
+// The shared .current file of a project. Projects are told apart by a hash of their path.
+export function currentFilePath(home: string, projectRoot: string): string {
+  let hash = 0x811c9dc5
+  for (const c of projectRoot) hash = Math.imul(hash ^ c.codePointAt(0)!, 0x01000193) >>> 0
+  const name = projectRoot.slice(projectRoot.lastIndexOf("/") + 1).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 40)
+  return `${storePaths(home).current}/${name}-${hash.toString(16)}`
 }
 
 export function globalCurrentPath(home: string): string {
-  return `${home}/.claude/tasks/.current`
+  return currentFilePath(home, home)
 }
 
 // ── task.md parsing ──────────────────────────────────────────────────────────
@@ -179,13 +198,15 @@ export function indexEntryFrom(t: Task, worktreePath?: string): IndexEntry {
     created:      t.created,
     ghIssue:      t.ghIssue,
     projectRoot:  t.projectRoot,
-    worktreePath,
+    ...(worktreePath ? { worktreePath } : {}),
   }
 }
 
 export function upsertIndexEntry(idx: Index, entry: IndexEntry): Index {
+  const old = idx.tasks.find(e => e.id === entry.id)
   const tasks = idx.tasks.filter(e => e.id !== entry.id)
-  return { ...idx, tasks: [...tasks, entry] }
+  // fields the task file does not hold (worktreePath, importedFrom) stay
+  return { ...idx, tasks: [...tasks, { ...old, ...entry }] }
 }
 
 // ── step mutations (pure — return new Task) ──────────────────────────────────
@@ -401,7 +422,7 @@ export function nextTaskId(idx: Index): string {
   const nums = idx.tasks
     .map(e => parseInt(e.id.replace(/^TM-/, "")))
     .filter(n => !isNaN(n))
-  const max = nums.length ? Math.max(...nums) : 0
+  const max = Math.max(idx.last ?? 0, ...nums)
   return `TM-${String(max + 1).padStart(3, "0")}`
 }
 

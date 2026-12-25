@@ -139,12 +139,14 @@ export type IndexEntry = {
   readonly ghIssue?: number
   readonly worktreePath?: string  // absolute path to git worktree for this task
   readonly projectRoot: string    // repo root this task belongs to
+  readonly importedFrom?: string  // old task folder tm import copied it from
 }
 
 export type Index = {
   readonly version: 1
-  readonly project: string
-  readonly projectRoot: string
+  readonly last?: number          // highest id number handed out
+  readonly project?: string       // only in old per-folder indexes
+  readonly projectRoot?: string   // only in old per-folder indexes
   readonly tasks: readonly IndexEntry[]
 }
 
@@ -209,11 +211,10 @@ export type ReviewComments = {
 
 // Path helpers — resolved at runtime, never stored
 export type TaskPaths = {
-  readonly dir: string         // <root>/.claude/tasks/<slug>/
+  readonly dir: string         // <home>/.tm/tasks/<slug>/
   readonly taskMd: string      // .../task.md
   readonly handoffMd: string   // .../handoff.md
   readonly contextDir: string  // .../context/
-  readonly indexJson: string   // <root>/.claude/tasks/index.json
   readonly commentsJson: string // .../comments.json
   readonly specMd: string      // .../spec.md
   readonly eventsJsonl: string // .../events.jsonl
