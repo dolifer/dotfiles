@@ -66,7 +66,7 @@ The active task belongs to a session, never to a repo, branch or worktree. Sessi
 - `--task <id>` names the task of one command, with or without a session. Commands that take a positional id still do.
 - Without a session id (a plain terminal, Copilot) nothing is assumed. At a terminal tm offers a short list of unfinished tasks, this project's first; elsewhere it exits 1 and lists them. `attach` has nothing to attach there.
 - One exception: inside a folder `tm worktree` made, when exactly one unfinished task records it, a command without a session id uses that task and says so on stderr, and a new Claude Code session started there attaches to it.
-- `/clear` gives the session a new id; the plugin carries the task over with `tm attach`. A resumed session keeps its own. In Orca, `/clear` starts a new Claude Code process instead, so there the plugin follows the chat's id (`ORCA_AGENT_SESSION_ID`): a new session takes the task that the chat's last session held.
+- `/clear` starts a new conversation without a task; the task itself stays open (`/tm-resume <id>` picks it up). `/tm-switch`, `/compact` and a fork keep one. In a `tm worktree` folder a newly started session begins on that worktree's task.
 - Finishing a task (last step done, or status `done` from any command or `tm serve`) removes it from every session's pointer. A session that held it then has no task and says so; read the finished task by id.
 
 The CLI deletes pointers older than 30 days when it writes one. The shared `current` files of older versions are no longer read.
@@ -103,7 +103,8 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-handoff` — write the handoff now, from this conversation (decisions, traps, files touched, next-step prompt). If that gives nothing, the previous handoff stays and gets a `stale:` date; a filled handoff is never replaced by an empty one. `tm handoff` in a terminal has no conversation, so it only does the second part
 - `/tm-checkpoint <line>` — add the line to the task's `log.md` and save a new handoff written from this conversation, in one step
 - `/tm-resume <id>` — start a fresh session on a task: attaches it and gives Claude the output of `tm resume`
-- `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, switch with a handoff
+- `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, or switch: saves the handoff, clears the conversation and resumes the other task in the same session
+- A `/tm-…` command pasted with a space or an empty line before the slash still runs. Claude Code then shows its output as "Prompt dropped by a hook: tm: …"
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
 - `tm stats [<id>] [--json]` — done/blocked/failed, clock time, retries and planned route per step. The tm pane shows the same numbers; `orca-panel/` is an Orca sidebar panel for them
 - `/tm-doctor` — read-only health check (see Providers and Orca)
