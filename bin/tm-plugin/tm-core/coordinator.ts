@@ -6,6 +6,7 @@
 
 import type { Autonomy, Spec, StepDetail, StopLine, Task, TmEvent } from "./types.ts"
 import { nextSteps } from "./graph.ts"
+import type { Claim } from "./checkout.ts"
 import { reviewPassed } from "./review.ts"
 import { openedPr } from "./pr.ts"
 import { formatRoute } from "./routing.ts"
@@ -98,7 +99,8 @@ export type RunPlan = {
   readonly review: readonly number[]
   readonly questions: readonly { readonly n: number; readonly question: string }[]
   readonly failed: readonly { readonly n: number; readonly reason: string }[]
-  readonly waiting: readonly { readonly n: number; readonly reason: string }[]
+  readonly waiting: readonly { readonly n: number; readonly reason: string; readonly otherTask?: string }[]
+  readonly notes?: readonly string[]
   readonly stop?: { readonly kind: StopKind; readonly reason: string }
 }
 
@@ -106,6 +108,7 @@ export type RunOptions = {
   readonly autonomy: Autonomy
   readonly maxParallel?: number
   readonly head?: string        // current commit; a review verdict counts only for the head it saw
+  readonly claims?: readonly Claim[]   // steps in progress in this checkout
 }
 
 export function decideRun(
@@ -117,7 +120,7 @@ export function decideRun(
 ): RunPlan {
   const stopLine: StopLine = spec?.stopLine ?? "pr"
   const permits = stopLinePermits(stopLine)
-  const next = nextSteps(task, details, spec)
+  const next = nextSteps(task, details, spec, opts.claims)
   const sent = dispatches(events)
   const asks = lastNote(events, "step.ask")
   const fails = lastNote(events, "step.fail")
@@ -130,8 +133,8 @@ export function decideRun(
   const review = task.steps.filter(s => s.status === "review").map(s => s.n)
   const questions = task.steps.filter(s => s.status === "blocked").map(s => ({ n: s.n, question: asks.get(s.n) ?? "" }))
   const failed = task.steps.filter(s => s.status === "failed").map(s => ({ n: s.n, reason: fails.get(s.n) ?? "" }))
-  const waiting = next.waiting.map(w => ({ n: w.n, reason: w.reason }))
-  const base = { task: task.id, autonomy: opts.autonomy, stopLine, permits, inFlight, review, questions, failed, waiting }
+  const waiting = next.waiting.map(w => ({ n: w.n, reason: w.reason, ...(w.otherTask ? { otherTask: w.otherTask } : {}) }))
+  const base = { task: task.id, autonomy: opts.autonomy, stopLine, permits, inFlight, review, questions, failed, waiting, ...(next.notes.length ? { notes: next.notes } : {}) }
   const stopped = (kind: StopKind, reason: string): RunPlan => ({ ...base, dispatch: [], stop: { kind, reason } })
   // every command names the task: whoever runs it may hold none, or another
   const at = `--task ${task.id}`
@@ -190,6 +193,9 @@ export function formatRun(plan: RunPlan): string {
   for (const n of plan.review) lines.push(`? step ${n} waits for review: tm accept ${n} ${at}`)
   for (const q of plan.questions) lines.push(`! step ${q.n} asks: ${q.question}  → tm ask ${q.n} --answer <text> ${at}`)
   for (const f of plan.failed) lines.push(`✗ step ${f.n} failed: ${f.reason}  → tm run --retry ${f.n} ${at}`)
+  // a stop reason already says what the steps wait for
+  if (!plan.stop) for (const w of plan.waiting) if (w.otherTask) lines.push(`○ step ${w.n} waits: ${w.reason}`)
+  for (const n of plan.notes ?? []) lines.push(`  note: ${n}`)
   if (plan.stop) lines.push(`■ stop: ${plan.stop.reason}`)
   return lines.join("\n")
 }
@@ -212,6 +218,7 @@ export type BriefInput = {
   readonly step: number
   readonly detail: StepDetail | null
   readonly spec: Spec | null
+  readonly checkout?: string                                        // where the task's work happens
   readonly stepNotes?: string                                       // "## Notes" of step-N.md (questions and answers)
   readonly deps?: readonly { readonly n: number; readonly title: string; readonly evidence: string }[]
 }
@@ -229,6 +236,7 @@ export function buildBrief(input: BriefInput): string {
     "",
     `You are a tm worker for task "${task.title}". Do this step only; other steps belong to other workers.`,
   ]
+  if (input.checkout) out.push("", `Work in \`${input.checkout}\`: edit files and run commands there.`)
 
   if (spec?.goal) out.push("", "## Goal", clip(spec.goal, 800))
   if (spec?.constraints.length) out.push("", "## Constraints", ...spec.constraints.slice(0, 10).map(c => `- ${clip(c, 200)}`))

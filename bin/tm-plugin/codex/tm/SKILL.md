@@ -29,6 +29,9 @@ by an older tm come in with `tm import <folder> --dry-run`, then `tm import
   when the active step matches. Bare `tm done <n>` can ignore the number.
   For auto-step, follow `tm brief <n>` for one ready step and stop.
   Evidence can trigger a commit of all owned changes.
+  Another task's step in progress in the same checkout can make a step wait, or
+  keep a file out of the commit: report it, and do not commit it by hand.
+  `tm worktree <id>` gives a task its own checkout.
   Completing a linked task can close its GitHub issue. Check authorization first.
   Preserve existing handoff notes before `tm handoff`, `tm switch` or guided
   completion because each can replace the file with a stub.

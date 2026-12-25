@@ -14,7 +14,7 @@ export const markDirty = () => { dirty = true }
 
 // An OS file lock: the kernel drops it when its holder dies, so a crash leaves nothing to clean up.
 // Calls inside fn that ask for the same lock run straight away.
-export function withLock<T>(home: string, fn: () => Promise<T>, name = "store"): Promise<T> {
+export function withLock<T>(home: string, fn: () => Promise<T>, name = "store", waitMs = LOCK_WAIT_MS): Promise<T> {
   const mine = held.getStore()
   if (mine?.has(name)) return fn()
   const run = async () => {
@@ -25,7 +25,7 @@ export function withLock<T>(home: string, fn: () => Promise<T>, name = "store"):
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([locked, new Promise((_, fail) => {
-        timer = setTimeout(() => fail(new Error(`another tm process has held ${dir}/${name}.lock for too long`)), LOCK_WAIT_MS)
+        timer = setTimeout(() => fail(new Error(`another tm process has held ${dir}/${name}.lock for too long`)), waitMs)
       })])
       if (name === "store") storeHeld = true
       return await held.run(new Set([...mine ?? [], name]), fn)

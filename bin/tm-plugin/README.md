@@ -45,7 +45,7 @@ All tasks live in one store in your home folder, whatever project they belong to
   sessions/            each session's current-task pointer
 ```
 
-A task remembers its project (`projectRoot`): checks, step commits, `git` and `gh` run there, never in the store, also when you call `tm` from another folder or worktree. Nothing is written into the project. Ids come from the one index, so `tm show TM-007` or `tm attach TM-007` works anywhere.
+A task remembers its project (`projectRoot`): checks, step commits, `git` and `gh` run there, or in the task's `tm worktree` folder while that exists, never in the store, also when you call `tm` from another folder or worktree. Nothing is written into the project. Ids come from the one index, so `tm show TM-007` or `tm attach TM-007` works anywhere.
 
 Writes are atomic (temp file plus rename) and every read-modify-write holds a lock on `~/.tm/store.lock`. It is an OS lock, so a process that dies releases it. `~/.tm` is its own local git repository with one commit per write command, made with a fixed `tm` identity and without your git config, hooks or signing. tm never adds a remote or pushes; pointers, locks and temp files are not committed. If git fails, tm warns and keeps the change. Claude hooks cannot lock, so they change the store by running the `tm` CLI, which must be on `PATH`. Sandboxed agents (Codex `workspace-write`) need `~/.tm` as a writable root.
 
@@ -119,7 +119,7 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 
 `autonomy` decides who closes a step: `guided` (default, you run `/tm-done`), `auto-step` (Claude closes it with evidence, then stops) or `auto-task` (Claude also starts the next ready step). Set it with `/tm-config autonomy <level>`, or per task with `tm spec autonomy <level|default>`; the spec wins.
 
-- `tm next [--json]` lists ready steps (deps done, spec approved, no open questions, no `owns` overlap with a running step) and says why the rest wait.
+- `tm next [--json]` lists ready steps (deps done, spec approved, no open questions, no `owns` overlap with a running step, here or in another task of the same checkout) and says why the rest wait.
 - `tm done [<n>] --evidence <file|->` re-runs the step's checks in the project root and writes `step-N.evidence.md`. A failing check keeps the step open. In auto modes evidence is required, and every acceptance item needs a proof:
 
   ```json
@@ -130,10 +130,21 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 
   `sources` lists what the proofs point at: files (`src/a.ts`, `src/a.ts:12`, `docs/x.md#L3`), logs, code, URLs or artifact links. Local paths must exist under the project root, or the step stays open; URLs are not checked. Any other text file (a log, a script, a screenshot) goes in as a source, not as the evidence itself.
 
-- When the checks pass and the stop line allows commits (`local`, `pr`, `merged`), `tm done` commits the files the step owns as `<task> step <n>: <title>`, so the review gate and the PR see the change. It never pushes. A step without `owns` is left for you to commit. Turn it off with `/tm-config commitSteps false`.
+- When the checks pass and the stop line allows commits (`local`, `pr`, `merged`), `tm done` commits the files the step owns as `<task> step <n>: <title>`, so the review gate and the PR see the change. It never pushes. A step without `owns` is left for you to commit. Turn it off with `/tm-config commitSteps false`. Only those files: whatever else is staged stays staged and uncommitted. A file staged with `git rm --cached` is left for you, because committing it by path would track it again. Changed files the step does not own are listed as not committed (five, then a count).
 
 - A step with `gate: review` or `human` goes to `review` (`?`) after `tm done` in auto modes, and dependents wait until `tm accept [<n>]`.
 - Every status change, spec approval, answer and evidence lands in `events.jsonl` next to `task.md`, one JSON line each.
+
+## Several tasks in one checkout
+
+Tasks can share one repo, branch and worktree. A task's checkout is its `tm worktree` folder while that exists, else its project; two tasks share it when the real path is the same.
+
+- A step waits while a step **in progress** in another task there owns overlapping paths, and `tm next` and `tm run` name that task and step. `tm run` checks and marks steps running under the store lock, so two coordinators cannot start overlapping steps.
+- In progress means `running`, or `active` in a task some session holds (the session ran a tm command in the last 24 hours). Paused, finished and unheld tasks block nobody, except that a `running` step counts whoever holds it until it is closed, failed or its task paused.
+- A running step is never made to wait, and between two active steps the older task goes first, so two tasks cannot wait for each other.
+- A step without `owns` neither blocks nor waits; `tm next` only notes the other work.
+- Step commits take a per-checkout lock and leave out a file another task's step in progress also owns, saying so. When the checks ran next to changes the step does not own, the output and the evidence name the other tasks. Checks take no lock.
+- To get out of a wait, give the task its own checkout: `tm worktree <task-id>`.
 
 ## Coordinator (auto-task)
 

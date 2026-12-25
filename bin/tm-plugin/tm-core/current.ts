@@ -53,6 +53,22 @@ export async function writeSessionPointer(io: PointerIo, home: string, sid: stri
   await pruneSessionPointers(io, home, now)
 }
 
+// A pointer a session has not used for this long no longer shows that anyone works on its task
+export const HELD_MS = 24 * 3600 * 1000
+
+// Tasks that some session holds now
+export async function heldTasks(io: PointerIo, home: string, now = Date.now()): Promise<Set<string>> {
+  const out = new Set<string>()
+  if (!io.list) return out
+  let files: { name: string; mtimeMs: number }[]
+  try { files = await io.list(sessionsDir(home)) } catch { return out }
+  for (const f of files) {
+    const id = now - f.mtimeMs <= HELD_MS ? await readSessionPointer(io, home, f.name) : null
+    if (id) out.add(id)
+  }
+  return out
+}
+
 // A finished task is nobody's current task. Call it under the store lock.
 export async function clearTaskPointers(io: PointerIo, home: string, taskId: string): Promise<void> {
   if (!io.list || !io.remove) return

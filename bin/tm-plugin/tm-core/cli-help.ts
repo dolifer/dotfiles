@@ -26,7 +26,7 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   cost:       ["[--session <id>]", "context tokens used by this session"],
   switch:     ["<task-id>", "pause the active task and activate another"],
   attach:     ["<task-id>", "make a task this session's current one"],
-  worktree:   ["<task-id>", "create a git worktree for a task"],
+  worktree:   ["<task-id>", "create a git worktree for a task: its checks and commits run there"],
   context:    ['"<note>"', "add a note to the task's context"],
   note:       ['"<note>"', "add a note to the active step"],
   search:     ["<query>", "find tasks by id, title or step text"],

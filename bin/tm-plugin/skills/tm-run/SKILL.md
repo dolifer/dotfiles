@@ -44,6 +44,7 @@ Run `tm run <id> --json --max 1` on each pass, including retries. Workers curren
 - At `gate`, a step waits in review. Show the user its `step-N.evidence.md` summary and ask them to run `tm accept <n> --task <id>` (or accept it if they tell you to). Stop.
 - For `blocked` with `questions`, present the questions together. Record each answer with `tm ask <n> --answer "<text>" --task <id>` and continue the loop.
 - For `blocked` with `failed`, read the reason in the step's notes. Fix the cause if it is small and inside the step's paths, then include `--retry <n>` on the next run and process its dispatch immediately. Otherwise tell the user. A step gets one retry from you.
+- A step that waits on another task's step (several tasks can share a checkout) is not yours to force. Run it again once that step closes, or suggest `tm worktree <id>` to the user. Never commit files tm left out as another task's.
 - For any other `blocked` result, tell the user what tm says and stop.
 
 ## Review and completion

@@ -68,18 +68,6 @@ export async function loadStepDetail(
   return raw ? parseStepDetail(raw) : null
 }
 
-// All step details of a task, keyed by step number (missing files are left out).
-export async function loadStepDetails(
-  read: ReadFn, home: string, task: Task,
-): Promise<Map<number, StepDetail>> {
-  const out = new Map<number, StepDetail>()
-  for (const s of task.steps) {
-    const d = await loadStepDetail(read, home, task.slug, s.n)
-    if (d) out.set(s.n, d)
-  }
-  return out
-}
-
 // ── Spec ──────────────────────────────────────────────────────────────────────
 
 export async function loadSpec(read: ReadFn, home: string, slug: string): Promise<Spec | null> {

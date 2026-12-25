@@ -86,6 +86,7 @@ export type Evidence = {
   readonly date: string        // ISO timestamp
   readonly passed: boolean     // every check exited 0
   readonly checks: readonly CheckResult[]
+  readonly shared?: string      // other tasks' changes were in the checkout while the checks ran
   readonly acceptance: readonly { readonly item: string; readonly proof: string }[]
   readonly unverified: readonly string[]
   readonly sources?: readonly string[]   // files (path, path:line), URLs, artifact links the proofs point at

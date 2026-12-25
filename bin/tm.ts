@@ -44,7 +44,9 @@ import {
   replyText, summariseChecks,
 } from "./tm-plugin/tm-core/pr.ts"
 import type { CheckRun, Disposition, DispositionKind, PrComment } from "./tm-plugin/tm-core/pr.ts"
-import { planStepCommit } from "./tm-plugin/tm-core/commit.ts"
+import { ownsPathspecs, planStepCommit } from "./tm-plugin/tm-core/commit.ts"
+import { checkoutPath, inProgress } from "./tm-plugin/tm-core/checkout.ts"
+import type { Claim } from "./tm-plugin/tm-core/checkout.ts"
 import { parse as parseYaml } from "jsr:@std/yaml@1"
 import { resolve as resolvePath } from "node:path"
 import { CONFIG_DEFAULTS, formatConfig, setConfig } from "./tm-plugin/tm-core/config.ts"
@@ -58,7 +60,7 @@ import { findTask, storedIndex } from "./tm-plugin/tm-core/registry.ts"
 import { atomicWrite, commitStore, withLock } from "./tm-plugin/tm-core/disk.ts"
 import { importTasks } from "./tm-plugin/tm-core/import.ts"
 import {
-  clearTaskPointers, readSessionPointer, taskChoices, validSessionId, worktreeTask, writeSessionPointer,
+  clearTaskPointers, heldTasks, readSessionPointer, sessionPointerPath, taskChoices, validSessionId, worktreeTask, writeSessionPointer,
 } from "./tm-plugin/tm-core/current.ts"
 import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
@@ -97,7 +99,17 @@ const HOOK_TASK = Deno.env.get("TM_HOOK_TASK") || ""
 
 const STORE = storePaths(HOME)
 const taskFiles = (slug: string) => taskPaths(HOME, slug)
+// Any command of a session shows it is still there, so its pointer keeps claiming its task (current.ts)
+if (POINTER_ID) try { Deno.utimeSync(sessionPointerPath(HOME, POINTER_ID), new Date(), new Date()) } catch { /* no pointer */ }
+
 const projectOf = (t: { projectRoot: string }) => t.projectRoot ? expandHome(t.projectRoot, HOME) : findProjectRoot()
+const isDir = (path: string) => { try { return Deno.statSync(path).isDirectory } catch { return false } }
+const realPath = (path: string) => { try { return Deno.realPathSync(path) } catch { return path } }
+// Where a task's work happens (checks, step commits, git, gh, briefs): its worktree, else its project
+function checkoutOf(t: { id: string; projectRoot: string }, idx = loadIndexSync()): string {
+  const worktreePath = idx.tasks.find(e => e.id === t.id)?.worktreePath
+  return checkoutPath({ projectRoot: projectOf(t), worktreePath }, HOME, isDir)
+}
 const folderName = (path: string) => path.slice(path.lastIndexOf("/") + 1) || "unknown"
 
 // The nearest folder that is a task's project or has .git, else CWD
@@ -603,7 +615,7 @@ function syncWithOrca(task: Task, mode: "auto" | "cheap" | "full", exec0?: OrcaE
 }
 
 async function syncLocked(task: Task, mode: "auto" | "cheap" | "full", exec0?: OrcaExec): Promise<SyncResult | null> {
-  const root = projectOf(task)
+  const root = checkoutOf(task)
   const dir = taskFiles(task.slug).dir
   const state0 = parseOrcaState(await readFile(`${dir}/orca.json`))
   if (mode === "cheap" && !state0.runId) return null
@@ -683,32 +695,146 @@ async function runCheck(cmd: string, cwd: string): Promise<CheckResult> {
   }
 }
 
+// ── Tasks that share a checkout ──────────────────────────────────────────────
+
+// The steps in progress in task's checkout, its own included (checkout.ts says which count)
+async function claimsIn(task: Task): Promise<Claim[]> {
+  const idx = loadIndexSync()
+  const here = realPath(checkoutOf(task, idx))
+  const held = await heldTasks(pointerIo, HOME)
+  const out: Claim[] = []
+  for (const e of idx.tasks) {
+    if (e.status === "done" || !e.projectRoot || realPath(checkoutOf(e, idx)) !== here) continue
+    const other = await loadTask(e.slug)
+    if (!other || other.status === "paused" || other.status === "done") continue
+    const busy = other.steps.filter(s => s.status === "running" || (s.status === "active" && held.has(other.id)))
+    if (!busy.length) continue
+    const details = await loadDetails(other)
+    const finished = new Set(other.steps.filter(s => s.status === "done" || s.status === "skipped").map(s => s.n))
+    // an active step that still waits for its own task's steps holds nothing, or two tasks could wait for each other
+    const canWork = (s: Step) => s.status === "running" || effectiveDeps(s.n, details.get(s.n) ?? null).every(d => finished.has(d))
+    for (const s of busy.filter(canWork)) out.push({ task: other.id, n: s.n, owns: details.get(s.n)?.owns ?? [], running: s.status === "running" })
+  }
+  return inProgress(out)
+}
+
+const othersIn = async (task: Task) => (await claimsIn(task)).filter(c => c.task !== task.id)
+
+// Changed files under the pathspecs, relative to root: staged, unstaged or new. Null outside git.
+async function changedFiles(root: string, specs: readonly string[]): Promise<{ all: string[]; untracked: string[] } | null> {
+  if (!specs.length) return { all: [], untracked: [] }
+  if (specs.length > 1) {
+    // one by one: git refuses the whole list for a single path outside the checkout
+    const each = (await Promise.all(specs.map(s => changedFiles(root, [s])))).filter(r => r !== null)
+    const merge = (lists: string[][]) => [...new Set(lists.flat())].sort()
+    return each.length ? { all: merge(each.map(r => r.all)), untracked: merge(each.map(r => r.untracked)) } : null
+  }
+  const list = async (...args: string[]) => {
+    const r = await git(root, "--no-optional-locks", ...args, "-z", "--", ...specs)
+    return r.ok ? r.out.split("\0").filter(Boolean) : null
+  }
+  const staged = await list("diff", "--cached", "--name-only", "--no-renames", "--relative")
+  const unstaged = await list("ls-files", "-m", "-d")
+  const untracked = await list("ls-files", "-o", "--exclude-standard")
+  if (!staged || !unstaged || !untracked) return null
+  return { all: [...new Set([...staged, ...unstaged, ...untracked])].sort(), untracked }
+}
+
+// Changed files that another task's in-progress step owns: file -> "TM-002 step 1"
+async function foreignFiles(root: string, others: readonly Claim[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  for (const c of others) {
+    for (const f of (await changedFiles(root, ownsPathspecs(c.owns)))?.all ?? []) out.set(f, `${c.task} step ${c.n}`)
+  }
+  return out
+}
+
+const existsOnDisk = (path: string) => { try { Deno.lstatSync(path); return true } catch { return false } }
+
+// One git writer per checkout at a time, so two tasks never share the index mid-commit.
+// The wait is long because a queued commit may sit behind slow commit hooks.
+async function inCheckout<T>(root: string, fn: () => Promise<T>): Promise<T> {
+  const gitDir = (await git(root, "rev-parse", "--absolute-git-dir")).out.trim()
+  const hash = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(realPath(gitDir || root)))
+  const name = [...new Uint8Array(hash).slice(0, 8)].map(b => b.toString(16).padStart(2, "0")).join("")
+  return withLock(HOME, fn, `checkout-${name}`, 600_000)
+}
+
 // A step that closes with passing checks commits the files it owns (never pushes), so the
-// review gate and the PR see the change. Parallel workers share one index: retry on its lock.
+// review gate and the PR see the change. Only those: whatever else is staged stays staged.
 async function commitStep(task: Task, n: number, title: string, owns: readonly string[] | undefined, stopLine: StopLine, ts: string): Promise<void> {
-  const root = projectOf(task)
+  const root = checkoutOf(task)
   const plan = planStepCommit({ enabled: (await readTmConfig()).commitSteps !== false, stopLine, taskId: task.id, step: n, title, owns })
   if (!plan.commit) { if (plan.reason !== "commitSteps is off") console.log(`  no commit: ${plan.reason}`); return }
-  // Exact changed files, so a glob that matches nothing never fails the add
-  const ls = await git(root, "ls-files", "-z", "-m", "-o", "-d", "--exclude-standard", "--", ...plan.pathspecs)
-  if (!ls.ok) return  // not a git checkout
-  const files = [...new Set(ls.out.split("\0").filter(Boolean))]
-  if (!files.length) { console.log("  no commit: nothing changed in the owned paths"); return }
-  const run = async (...args: string[]) => {
-    for (let i = 0; ; i++) {
-      const { code, stderr } = await new Deno.Command("git", { args, cwd: root, stdout: "null", stderr: "piped" }).output()
-      const err = new TextDecoder().decode(stderr)
-      if (code === 0 || i >= 9 || !err.includes("index.lock")) return { code, err }
-      await new Promise(r => setTimeout(r, 200 + Math.random() * 300))
+  await inCheckout(root, async () => {
+    // Exact changed files, so a glob that matches nothing never fails the commit
+    const changed = await changedFiles(root, plan.pathspecs)
+    if (!changed) return  // not a git checkout
+    const theirs = await foreignFiles(root, await othersIn(task))
+    // git rm --cached: gone from the index, still on disk. Committing by path would track it again.
+    const untracking = (await git(root, "--no-optional-locks", "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=D", "--relative", "-z"))
+      .out.split("\0").filter(f => f && changed.all.includes(f) && existsOnDisk(`${root}/${f}`))
+    if (untracking.length) console.log(`  not committed: ${untracking.join(", ")} is staged for removal but still on disk; commit that yourself`)
+    const files = changed.all.filter(f => !theirs.has(f) && !untracking.includes(f))
+    if (!files.length) {
+      if (!untracking.length) console.log(changed.all.length ? "  no commit: another task's step in progress owns every changed file" : "  no commit: nothing changed in the owned paths")
+      return
     }
-  }
-  const add = await run("add", "-A", "--", ...files)
-  if (add.code !== 0) { console.error(`  no commit: git add failed: ${add.err.trim()}`); return }
-  const c = await run("commit", "-q", "-m", plan.message, "--", ...files)
-  if (c.code !== 0) { console.error(`  no commit: ${c.err.trim()}`); return }
-  const sha = (await gitHead(root))?.slice(0, 12)
-  await appendEvents(task.slug, [{ ts, task: task.id, type: "step.commit", step: n, id: sha, note: plan.message }])
-  console.log(`  ✓ committed ${sha}: ${plan.message}`)
+    // the user's own git takes no tm lock: retry on its index lock
+    const run = async (...args: string[]) => {
+      for (let i = 0; ; i++) {
+        const { code, stderr } = await new Deno.Command("git", { args: ["--literal-pathspecs", ...args], cwd: root, stdout: "null", stderr: "piped" }).output()
+        const err = new TextDecoder().decode(stderr)
+        if (code === 0 || i >= 9 || !err.includes("index.lock")) return { code, err }
+        await new Promise(r => setTimeout(r, 200 + Math.random() * 300))
+      }
+    }
+    // commit -- <files> takes tracked changes and staged deletions by itself; only new files need adding
+    const fresh = changed.untracked.filter(f => files.includes(f))
+    if (fresh.length) {
+      const add = await run("add", "--", ...fresh)
+      if (add.code !== 0) { console.error(`  no commit: git add failed: ${add.err.trim()}`); return }
+    }
+    const c = await run("commit", "-q", "-m", plan.message, "--", ...files)
+    if (c.code !== 0) {
+      if (fresh.length) await run("rm", "--cached", "-f", "-q", "--", ...fresh)  // -f: a hook may have edited them; the files stay
+      console.error(`  no commit: ${c.err.trim()}`)
+      return
+    }
+    const sha = (await gitHead(root))?.slice(0, 12)
+    await appendEvents(task.slug, [{ ts, task: task.id, type: "step.commit", step: n, id: sha, note: plan.message }])
+    console.log(`  ✓ committed ${sha}: ${plan.message}`)
+  })
+}
+
+const LEFT_MAX = 5
+
+// After a step's commit: what is still changed here and is not this step's to commit
+async function reportLeft(task: Task, owns: readonly string[] | undefined): Promise<void> {
+  const root = checkoutOf(task)
+  const all = (await changedFiles(root, ["."]))?.all
+  if (!all?.length) return
+  const theirs = await foreignFiles(root, await othersIn(task))
+  const specs = ownsPathspecs(owns)
+  const mine = new Set((await changedFiles(root, specs))?.all)
+  // a step that names no paths cannot tell its own files from the rest: only name other tasks' files
+  const left = all.filter(f => theirs.has(f) || (specs.length && !mine.has(f)))
+    .sort((a, b) => Number(theirs.has(b)) - Number(theirs.has(a)))
+  if (!left.length) return
+  const shown = left.slice(0, LEFT_MAX).map(f => theirs.has(f) ? `${f} (${theirs.get(f)} owns it, in progress)` : f)
+  console.log(`  not committed, left in the checkout: ${shown.join(", ")}${left.length > LEFT_MAX ? ` and ${left.length - LEFT_MAX} more` : ""}`)
+}
+
+// One line when the checks run next to other tasks' work, for the output and the evidence
+async function sharedNote(task: Task, owns: readonly string[] | undefined): Promise<string | undefined> {
+  const others = await othersIn(task)
+  const tasks = [...new Set(others.map(c => c.task))]
+  if (!tasks.length) return
+  const root = checkoutOf(task)
+  const all = (await changedFiles(root, ["."]))?.all ?? []
+  const mine = new Set((await changedFiles(root, ownsPathspecs(owns)))?.all)
+  if (all.every(f => mine.has(f)) && !(await foreignFiles(root, others)).size) return
+  return `checks ran with changes in the checkout that this step does not own alone; tasks in progress here: ${tasks.join(", ")}`
 }
 
 // After a step closes: the next active step, or (when steps run in parallel and none is active)
@@ -766,13 +892,15 @@ async function cmdDone(args: string[] = []): Promise<void> {
       Deno.exit(1)
     }
     const checks: CheckResult[] = []
+    const shared = detail?.checks?.length ? await sharedNote(task, detail.owns) : undefined
+    if (shared) console.log(`  note: ${shared}`)
     for (const cmd of detail?.checks ?? []) {
       console.log(`$ ${cmd}`)
       checks.push(await runCheck(cmd, root))
     }
     const failed = checks.filter(c => c.code !== 0)
     const evidence: Evidence = {
-      task: task.id, step: stepN, date: ts, passed: failed.length === 0, checks,
+      task: task.id, step: stepN, date: ts, passed: failed.length === 0, checks, ...(shared ? { shared } : {}),
       acceptance: input.acceptance ?? [], unverified: input.unverified ?? [], sources: input.sources ?? [], notes: input.notes ?? "",
     }
     await writeFile(paths.evidenceMd(stepN), serialiseEvidence(evidence))
@@ -792,6 +920,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
     finalStatus = statusAfterEvidence(autonomy, detail?.gate)
     console.log(`✓ ${checks.length} check(s) passed · evidence in step-${stepN}.evidence.md`)
     await commitStep(task, stepN, step.title, detail?.owns, spec?.stopLine ?? DEFAULT_STOP_LINE, ts)
+    await reportLeft(task, detail?.owns)
   }
 
   // --handoff-stdin: /tm-done passes what a model wrote from its conversation
@@ -856,7 +985,7 @@ async function activeOrExit(id?: string): Promise<{ task: Task; root: string }> 
   const found = await findEntryAcrossProjects(id)
   const task = found ? await loadTask(found.entry.slug) : null
   if (!task) { console.error(`Task not found: ${id}`); Deno.exit(1) }
-  return { task, root: projectOf(task) }
+  return { task, root: checkoutOf(task) }
 }
 
 function stepArg(task: Task, raw: string | undefined, usage: string): number {
@@ -928,7 +1057,7 @@ async function cmdRun(args: string[]): Promise<void> {
   const plan = routed.plan
 
   const reviewAgent = cfg.reviewAgent === "codex" ? "codex" : "claude"
-  if (json) { console.log(JSON.stringify({ ...plan, reviewAgent, ...(routed.notes.length ? { notes: routed.notes } : {}) }, null, 2)); return }
+  if (json) { console.log(JSON.stringify({ ...plan, reviewAgent, ...(routed.notes.length ? { notes: [...plan.notes ?? [], ...routed.notes] } : {}) }, null, 2)); return }
   console.log(formatRun(plan))
   for (const n of routed.notes) console.log(`  note: ${n}`)
   if (plan.stop?.kind === "review") console.log(`  reviewer: ${reviewAgent} (tm reviewer brief --task ${plan.task}, then tm reviewer verdict --task ${plan.task})`)
@@ -956,7 +1085,7 @@ async function routeSubagents(plan: RunPlan, task: Task, cfg: Record<string, unk
 // One coordinator decision, with its dispatches recorded before anyone starts:
 // a restart sees the steps running and starts nothing twice
 async function runPass(task0: Task, cfg: Record<string, unknown>, maxParallel: number): Promise<{ task: Task; plan: RunPlan }> {
-  const head = await gitHead(projectOf(task0))
+  const head = await gitHead(checkoutOf(task0))
   // decide and record under one lock: two coordinators never start the same step
   const pass = await locked(async () => {
     let task = (await loadTask(task0.slug)) ?? task0
@@ -966,6 +1095,7 @@ async function runPass(task0: Task, cfg: Record<string, unknown>, maxParallel: n
       autonomy: effectiveAutonomy(spec, cfg.autonomy as string | undefined),
       maxParallel,
       head,
+      claims: await claimsIn(task),   // under the store lock: no one starts an overlapping step meanwhile
     })
     for (const d of plan.dispatch) {
       await appendEvents(task.slug, [{ ts, task: task.id, type: "run.dispatch", step: d.n, id: d.id, attempt: d.attempt }])
@@ -1143,7 +1273,7 @@ async function briefFor(task: Task, n: number): Promise<string> {
     deps.push({ n: d, title: task.steps.find(s => s.n === d)?.title ?? "", evidence })
   }
   return buildBrief({
-    task, step: n, detail, spec: await loadSpecFor(task),
+    task, step: n, detail, spec: await loadSpecFor(task), checkout: checkoutOf(task),
     stepNotes: section((await readFile(paths.stepDetailMd(n))) ?? "", "Notes"), deps,
   })
 }
@@ -1245,7 +1375,7 @@ async function cmdReviewer(args: string[]): Promise<void> {
     const details = await loadDetails(task)
     const stepAcceptance = task.steps.map(s => ({ step: s.n, title: s.title, items: details.get(s.n)?.acceptance ?? [] }))
     console.log(buildReviewerBrief({
-      task, goal: spec?.goal, acceptance: spec?.acceptance ?? [], stepAcceptance, base, head,
+      task, goal: spec?.goal, acceptance: spec?.acceptance ?? [], stepAcceptance, base, head, checkout: root,
       diffStat: (await git(root, "diff", "--stat", range)).out,
       diff: (await git(root, "diff", range)).out,
       checks,
@@ -1465,7 +1595,7 @@ async function cmdNext(args: string[]): Promise<void> {
   task = (await loadTask(task.slug)) ?? task
   const details = await loadDetails(task)
   const rcfg = routingCfg(await readTmConfig())
-  const found = nextSteps(task, details, spec)
+  const found = nextSteps(task, details, spec, await claimsIn(task))
   const next = { ...found, ready: found.ready.map(r => ({ ...r, route: plannedRoute(details.get(r.n), rcfg) })) }
   if (json) { console.log(JSON.stringify({ ...next, autonomy }, null, 2)); return }
 
@@ -2466,7 +2596,7 @@ async function cmdSwitch(id: string, from: string): Promise<void> {
   const task = await locked(async () => {
     // Pause the current active task. Without a session, only one that was named: never a guessed one
     const current = POINTER_ID || HOOK_TASK || from ? await resolveActiveTask(from) : null
-    if (current && current.root === root && current.task.id !== entry.id) {
+    if (current && projectOf(current.task) === root && current.task.id !== entry.id) {
       await writeHandoff(current.task, current.task.activeStep)
       await saveTask({ ...current.task, status: "paused" })
     }
@@ -2573,7 +2703,10 @@ const pointerIo: PointerIo = {
   rename: (a, b) => Deno.rename(a, b),
   list: async (dir) => {
     const out: { name: string; mtimeMs: number }[] = []
-    for await (const e of Deno.readDir(dir)) if (e.isFile) out.push({ name: e.name, mtimeMs: (await Deno.stat(`${dir}/${e.name}`)).mtime?.getTime() ?? Date.now() })
+    for await (const e of Deno.readDir(dir)) {
+      const info = e.isFile && await Deno.stat(`${dir}/${e.name}`).catch(() => null)  // gone meanwhile: skip it, not the list
+      if (info) out.push({ name: e.name, mtimeMs: info.mtime?.getTime() ?? Date.now() })
+    }
     return out
   },
   remove: (p) => Deno.remove(p),
@@ -2592,7 +2725,7 @@ async function resolveActiveTask(flag = TASK_FLAG): Promise<Active | null> {
   const byRef = async (ref: string, how: Active["how"]): Promise<Active | null> => {
     const found = await findEntryAcrossProjects(ref)
     const task = found && await loadTask(found.entry.slug)
-    return task ? { task, root: projectOf(task), how } : null
+    return task ? { task, root: checkoutOf(task), how } : null
   }
   if (flag) return await byRef(flag, "task") ?? (console.error(`Task not found: ${flag}`), Deno.exit(1))
   if (HOOK_TASK) return byRef(HOOK_TASK, "task")
@@ -2678,7 +2811,10 @@ async function cmdWorktree(id: string): Promise<void> {
   const { entry, root } = found
 
   const branch    = `task/${entry.id.toLowerCase()}`
-  const worktree  = `${root}-${entry.id.toLowerCase()}`
+  // beside the repo; a project in a subfolder keeps that place inside the worktree
+  const top       = (await git(root, "rev-parse", "--show-toplevel")).out.trim() || root
+  const inside    = (await git(root, "rev-parse", "--show-prefix")).out.trim().replace(/\/$/, "")
+  const worktree  = `${top}-${entry.id.toLowerCase()}`
 
   console.log(`→ Creating worktree at ${worktree} on branch ${branch}`)
 
@@ -2690,9 +2826,12 @@ async function cmdWorktree(id: string): Promise<void> {
   const { stdout } = await gitBranch.output()
   const branchExists = new TextDecoder().decode(stdout).trim().length > 0
 
+  // -f only for a folder deleted by hand, which git still has on its list
+  const listed = (await git(root, "worktree", "list", "--porcelain")).out.split("\n").includes(`worktree ${worktree}`)
+  const force = listed && !existsOnDisk(worktree) ? ["-f"] : []
   const worktreeArgs = branchExists
-    ? ["-C", root, "worktree", "add", worktree, branch]
-    : ["-C", root, "worktree", "add", "-b", branch, worktree]
+    ? ["-C", root, "worktree", "add", ...force, worktree, branch]
+    : ["-C", root, "worktree", "add", ...force, "-b", branch, worktree]
 
   const addWorktree = new Deno.Command("git", { args: worktreeArgs, stdout: "piped", stderr: "piped" })
   const result = await addWorktree.output()
@@ -2704,7 +2843,8 @@ async function cmdWorktree(id: string): Promise<void> {
   if (entry.status !== "done") await setActive(entry.id)
 
   // update index entry with worktree path: the real one, because that is what a shell or session in it reports
-  const recorded = await Deno.realPath(worktree).catch(() => worktree)
+  const place    = inside && existsOnDisk(`${worktree}/${inside}`) ? `${worktree}/${inside}` : worktree
+  const recorded = await Deno.realPath(place).catch(() => place)
   await locked(async () => {
     const idx = await loadIndex()
     await saveIndex({ ...idx, tasks: idx.tasks.map(t => t.id === entry.id ? { ...t, worktreePath: recorded } : t) })
@@ -2712,7 +2852,7 @@ async function cmdWorktree(id: string): Promise<void> {
 
   console.log(`✓ Worktree created: ${worktree}`)
   console.log(`  Branch: ${branch}`)
-  console.log(`  cd ${worktree}`)
+  console.log(`  cd ${place}`)
   console.log(`  claude  # a new session there starts on ${entry.id}, while no other open task uses the folder`)
 }
 

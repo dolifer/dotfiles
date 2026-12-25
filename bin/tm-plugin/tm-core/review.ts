@@ -88,6 +88,7 @@ export type ReviewerBriefInput = {
   readonly stepAcceptance?: readonly { readonly step: number; readonly title: string; readonly items: readonly string[] }[]
   readonly base: string
   readonly head: string
+  readonly checkout?: string
   readonly diffStat: string
   readonly diff: string
   readonly checks: readonly { readonly step: number; readonly passed: boolean | null }[]
@@ -105,6 +106,7 @@ export function buildReviewerBrief(input: ReviewerBriefInput): string {
     "",
     `Base: ${base}`,
     `Head: ${head}`,
+    ...(input.checkout ? [`Checkout: ${input.checkout}`] : []),
     "",
     // requirements, not reasoning: without them a reviewer cannot tell a bug from intent
     ...(input.goal?.trim() ? ["## Goal", input.goal.trim().slice(0, 800), ""] : []),

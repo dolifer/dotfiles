@@ -2,13 +2,12 @@ import type { Register, EngineInterface } from "claude-code"
 import { atom, read, update } from "claude-code"
 import {
   loadIndex, loadTask, findProjectRoot, resolveActiveTask,
-  loadStepDetail, loadStepDetails, loadSpec, runTm,
+  loadStepDetail, loadSpec, runTm,
 } from "../tm-plugin/adapter"
 import {
   emptySpec, formatSpecStatus, effectiveDeps, effectiveAutonomy, specState,
 } from "../tm-core/spec"
 import { helpText } from "../tm-core/help"
-import { nextSteps, formatNext } from "../tm-core/graph"
 import { storePaths, taskPaths, expandHome } from "../tm-core/store"
 import { auditCalls, formatAudit } from "../tm-core/audit"
 import type { AuditCall } from "../tm-core/audit"
@@ -433,13 +432,8 @@ export const register: Register = (on, options) => {
     await refresh($)
     const slug = await read($, activeTaskSlug)
     if (!slug) return { text: "No active task." }
-    const read_ = (p: string) => $.fs.read(p)
-    const home = await homeDir($)
-    const task = await loadTask(read_, home, slug)
-    if (!task) return { text: "Task file not found." }
-    const spec = await loadSpec(read_, home, slug)
-    const auto = effectiveAutonomy(spec, (await read($, configAtom)).autonomy)
-    return { text: formatNext(task, nextSteps(task, await loadStepDetails(read_, home, task), spec), auto) }
+    // the CLI answers: it also knows what other tasks in this checkout are doing
+    return { text: (await tm($, ["next"], await read($, hereRootAtom), await read($, activeTaskId))).out }
   })
 
   // ── /tm done ──────────────────────────────────────────────────────────────

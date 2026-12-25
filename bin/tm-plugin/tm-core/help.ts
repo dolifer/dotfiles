@@ -41,6 +41,8 @@ const TASKS = `Tasks
   /tm-attach <id>                 work on a task from another session or repo
   /tm-switch <id>                 hand off, compact, switch to another task
   Each session holds its own task; finishing a task releases it everywhere.
+  Tasks in one checkout wait for each other's owned paths; tm worktree <id>
+  gives a task its own.
   In a terminal: tm <command> --task <id>`
 
 const MORE = `More

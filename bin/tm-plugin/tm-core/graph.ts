@@ -5,6 +5,7 @@ import type { Autonomy, Gate, Spec, StepDetail, Task } from "./types.ts"
 import type { PickedRoute, StepKind } from "./routing.ts"
 import { formatRoute } from "./routing.ts"
 import { effectiveDeps, specState } from "./spec.ts"
+import type { Claim } from "./checkout.ts"
 
 export type ReadyStep = {
   readonly n: number
@@ -20,7 +21,7 @@ export type ReadyStep = {
   readonly route?: PickedRoute  // filled in by the caller that knows the providers
 }
 
-export type WaitingStep = { readonly n: number; readonly title: string; readonly reason: string }
+export type WaitingStep = { readonly n: number; readonly title: string; readonly reason: string; readonly otherTask?: string }
 
 export type NextResult = {
   readonly task: string
@@ -30,6 +31,7 @@ export type NextResult = {
   readonly waiting: readonly WaitingStep[]
   readonly inProgress: readonly number[]
   readonly done: boolean
+  readonly notes: readonly string[]
   readonly blocker?: string     // task-level reason nothing can start
 }
 
@@ -56,6 +58,7 @@ export function nextSteps(
   task: Task,
   details: ReadonlyMap<number, StepDetail | null>,
   spec: Spec | null,
+  claims: readonly Claim[] = [],   // steps in progress in this checkout (checkout.ts)
 ): NextResult {
   const state = spec ? specState(spec) : "missing"
   const base = {
@@ -76,6 +79,7 @@ export function nextSteps(
   const running = task.steps.filter(s => IN_FLIGHT.has(s.status))
   const ready: ReadyStep[] = []
   const waiting: WaitingStep[] = []
+  const others = claims.filter(c => c.task !== task.id)
 
   for (const s of task.steps) {
     if (FINISHED.has(s.status) || IN_FLIGHT.has(s.status)) continue
@@ -91,6 +95,13 @@ export function nextSteps(
     if (open.length) { wait(`waiting on step ${open.join(", ")}`); continue }
     const clash = running.find(r => ownsOverlap(owns, details.get(r.n)?.owns ?? []))
     if (clash) { wait(`edits overlap running step ${clash.n}`); continue }
+    // a step that names no paths neither blocks another task nor is blocked by one
+    const other = owns.length ? others.find(c => c.owns.length && ownsOverlap(owns, c.owns)) : undefined
+    if (other) {
+      waiting.push({ n: s.n, title: s.title, otherTask: other.task, reason:
+        `edits overlap ${other.task} step ${other.n}, in progress in this checkout; wait for it, or give this task its own checkout: tm worktree ${task.id}` })
+      continue
+    }
     // two ready steps with overlapping paths: the first one wins, the next waits for it
     const sibling = ready.find(r => ownsOverlap(owns, r.owns))
     if (sibling) { wait(`edits overlap step ${sibling.n}, which starts first`); continue }
@@ -104,7 +115,13 @@ export function nextSteps(
     })
   }
 
-  return { ...base, ready, waiting, ...(blocker ? { blocker } : {}) }
+  const unowned = ready.filter(r => !r.owns.length).map(r => r.n)
+  const busy = [...new Set(others.map(c => `${c.task} step ${c.n}`))]
+  const notes = unowned.length && busy.length
+    ? [`step ${unowned.join(", ")} names no owned paths, so nothing keeps it apart from ${busy.join(", ")}, in progress in this checkout`]
+    : []
+
+  return { ...base, ready, waiting, notes, ...(blocker ? { blocker } : {}) }
 }
 
 // After a step's evidence passes: in guided mode you are the reviewer, so it is done.
@@ -126,5 +143,6 @@ export function formatNext(task: Task, next: NextResult, autonomy: Autonomy): st
   }
   for (const n of next.inProgress) lines.push(`◐ ${n}. ${title(n)?.title} (${title(n)?.status})`)
   for (const w of next.waiting) lines.push(`○ ${w.n}. ${w.title} — ${w.reason}`)
+  for (const n of next.notes) lines.push(`  note: ${n}`)
   return lines.join("\n")
 }
