@@ -77,6 +77,12 @@ await fire("session.start", resumed)
 await fire("session.start", s1)
 out.start = [task(plain), task(resumed), task(s1), pointers()]
 
+// the pane, drawn with a stand-in for h: its text only
+const text = n => Array.isArray(n) ? n.map(text).join("") : n && typeof n === "object" ? text(n.kids) + "\\n" : n === false || n == null ? "" : String(n)
+globalThis.React = { createElement: (tag, props, ...kids) => ({ kids }) }
+s1.ui.resolve = () => ({ Box: "box", Text: "text" })
+out.pane = text(await fire("ui.render:Pane", s1))
+
 await fire("session.end", s1, { reason: "clear", sessionId: "s1" })
 s1.sid = "s2"
 await fire("classic.SessionStart", s1, { source: "clear", session_id: "s2" })
@@ -222,6 +228,7 @@ Deno.test("[hooks] a new worktree session attaches, /clear carries the task, fin
   assertEquals(out.start, ["", "", "TM-001", { s1: "TM-001" }])
   assertEquals(out.clear, ["TM-001", { s1: "TM-001", s2: "TM-001" }])
   assertEquals([out.resumeOther, out.resumeBack], ["", "TM-001"])
+  assert(out.pane.includes("0/1 done") && out.pane.includes("▶ 1. only") && out.pane.includes(" total"), out.pane)
   assertEquals(out.fork, ["TM-001", { s1: "TM-001", s2: "TM-001", s3: "TM-001" }])
   assert(out.doctor.includes("TM-001"), out.doctor)
   assert(out.note.includes("Note added"), out.note)
