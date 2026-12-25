@@ -59,7 +59,7 @@ export default function Panel() {
               { key: 'status', label: 'Status' },
               { key: 'time', label: 'Time' },
               { key: 'retries', label: 'Retries' },
-              { key: 'route', label: 'Runs on' }
+              { key: 'route', label: 'Planned agent' }
             ]}
             rows={t.steps.map((s) => ({
               key: String(s.n),

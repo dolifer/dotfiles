@@ -782,7 +782,7 @@ export const register: Register = (on, options) => {
                 {stats.steps.map(x => (
                   <Box key={`step-${x.n}`} gap={1}>
                     <Text dimColor={x.status === "pending"}>{MARKS[x.status]} {x.n}. {x.title}</Text>
-                    <Text dimColor>{formatDuration(x.ms)}{x.retries ? ` · retries ${x.retries}` : ""}{x.route ? ` · ${x.route}` : ""}</Text>
+                    <Text dimColor>{formatDuration(x.ms)}{x.retries ? ` · retries ${x.retries}` : ""}{x.route ? ` · planned ${x.route}` : ""}</Text>
                   </Box>
                 ))}
                 <Text dimColor>{totals}</Text>

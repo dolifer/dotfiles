@@ -105,7 +105,7 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-resume <id>` — start a fresh session on a task: attaches it and gives Claude the output of `tm resume`
 - `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, switch with a handoff
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
-- `tm stats [<id>] [--json]` — done/blocked/failed, clock time and retries per step. The tm pane shows the same numbers; `orca-panel/` is an Orca sidebar panel for them
+- `tm stats [<id>] [--json]` — done/blocked/failed, clock time, retries and planned route per step. The tm pane shows the same numbers; `orca-panel/` is an Orca sidebar panel for them
 - `/tm-doctor` — read-only health check (see Providers and Orca)
 
 ### Checkpoint and resume
