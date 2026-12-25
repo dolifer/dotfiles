@@ -66,7 +66,7 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-next` — steps that can start now, and why the others wait
 - `/tm-done` — marks step complete, writes a handoff doc, advances to next step (guided mode)
 - `/tm-note <text>` — add a note to the active step
-- `/tm-handoff` — write handoff doc manually (decisions, traps, files touched, next-step prompt)
+- `/tm-handoff` — write the handoff now, from this conversation (decisions, traps, files touched, next-step prompt). If that gives nothing, the previous handoff stays and gets a `stale:` date; a filled handoff is never replaced by an empty one. `tm handoff` in a terminal has no conversation, so it only does the second part
 - `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, switch with a handoff
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
 - `/tm-doctor` — read-only health check (see Providers and Orca)
@@ -164,6 +164,10 @@ Result: FAIL
 ```
 
 Orca mapping: tm's task is an Orca Run, each step one Orca Task (deps as Orca deps, routed agent in the spec). `tm sync [<task-id>]` creates what is missing, adopts tasks it made before a crash by title, and reconciles status: an Orca task that failed while tm shows its step running fails the step; one that completed without tm evidence puts the step in `review` (`tm accept` after you check it); a step tm closed is never reopened, and completes its Orca task. Running it twice creates nothing twice. It also runs at plan save (only when an Orca caller terminal is already known: inside an Orca terminal, or after a first `tm sync`), at the start of `tm run --via orca`, and in `tm status` and `tm next` for a task already linked (about 0.4 s, 2 s cap). When Orca is not running or not installed all of these do nothing, silently; only `tm sync` says so.
+
+## tm serve
+
+`tm serve` answers only its own pages: a request with a foreign `Origin` or `Host` gets 403, and there are no CORS headers, because the dashboard and `/review/<id>` carry the access token. Everything else needs the token (`tm token`).
 
 ## Review gate
 

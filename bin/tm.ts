@@ -49,7 +49,8 @@ import { parse as parseYaml } from "jsr:@std/yaml@1"
 import { CONFIG_DEFAULTS, formatConfig, setConfig } from "./tm-plugin/tm-core/config.ts"
 import type { TmConfig } from "./tm-plugin/tm-core/config.ts"
 import { PLAN_SYSTEM, planRequest } from "./tm-plugin/tm-core/plan.ts"
-import { stubHandoff } from "./tm-plugin/tm-core/handoff.ts"
+import { composeHandoff, HANDOFF_RESULT } from "./tm-plugin/tm-core/handoff.ts"
+import { isOwnRequest } from "./tm-plugin/tm-core/serve-guard.ts"
 import { transcriptCalls, contextTokens } from "./tm-plugin/tm-core/session.ts"
 import { auditCalls, formatAudit } from "./tm-plugin/tm-core/audit.ts"
 import { allocateId, findTask, registryPath, currentRef } from "./tm-plugin/tm-core/registry.ts"
@@ -769,7 +770,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
     await commitStep(root, task, stepN, step.title, detail?.owns, spec?.stopLine ?? DEFAULT_STOP_LINE, ts)
   }
 
-  if (autonomy === "guided") await writeHandoff(root, task, stepN)
+  if (autonomy === "guided") await writeHandoff(root, task, stepN, true)
   const updated = finalStatus === "done"
     ? markStepDone(task, stepN, ts.slice(0, 10))
     : setStatus(task, stepN, "review")
@@ -2481,14 +2482,18 @@ async function cmdSwitch(id: string): Promise<void> {
 
 // ── tm handoff / config / audit / cost ──────────────────────────────────────
 
-async function writeHandoff(root: string, task: Task, stepN: number): Promise<void> {
-  await writeFile(taskPaths(root, task.slug).handoffMd, stubHandoff(task.id, task.slug, stepN))
+async function writeHandoff(root: string, task: Task, stepN: number, isClosing = false): Promise<string> {
+  // The CLI has no conversation to write from: it keeps the handoff that is there
+  const path = taskPaths(root, task.slug).handoffMd
+  const { text, kind } = composeHandoff({ id: task.id, slug: task.slug, step: stepN, isClosing }, await readFile(path), null)
+  await writeFile(path, text)
+  return HANDOFF_RESULT[kind]
 }
 
 async function cmdHandoff(): Promise<void> {
   const { task, root } = await activeOrExit()
-  await writeHandoff(root, task, task.activeStep)
-  console.log(`Handoff written to ${taskPaths(root, task.slug).handoffMd}`)
+  const result = await writeHandoff(root, task, task.activeStep)
+  console.log(`${result}\n${taskPaths(root, task.slug).handoffMd}`)
 }
 
 // Read-only health check of tm and its provider routing; exit 1 only on a FAIL
@@ -3090,8 +3095,8 @@ async function cmdToken(): Promise<void> {
   console.log(t)
 }
 
-// Routes that don't need auth (the dashboard HTML itself carries the token in JS)
-const PUBLIC_PATHS = new Set(["/", "/ping"])
+// Pages open without a token, because they carry it for their own calls; isOwnRequest keeps other sites out
+const isPublic = (path: string) => path === "/" || path === "/ping" || path.startsWith("/review/")
 
 function checkAuth(req: Request, token: string): boolean {
   // Authorization: Bearer <token>
@@ -3170,87 +3175,84 @@ async function cmdServe(): Promise<void> {
   async function handler(req: Request): Promise<Response> {
     const url = new URL(req.url)
     const path = url.pathname
-    const cors = {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET,PATCH,POST,OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type,Authorization,X-TM-Token",
-    }
+    const base = { "X-Frame-Options": "DENY" }
 
-    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors })
+    // No CORS headers: the pages are served from here, and no other site may read them
+    if (!isOwnRequest(req.headers, TM_PORT)) return new Response("Forbidden", { status: 403, headers: base })
 
     // POST /quit — always requires auth so random processes can't kill us
     if (path === "/quit" && req.method === "POST") {
-      if (!checkAuth(req, token)) return new Response("Unauthorized", { status: 401, headers: cors })
+      if (!checkAuth(req, token)) return new Response("Unauthorized", { status: 401, headers: base })
       setTimeout(() => { cleanup(); Deno.exit(0) }, 50)
-      return Response.json({ ok: true }, { headers: cors })
+      return Response.json({ ok: true }, { headers: base })
     }
 
     // GET /ping — public (lets review page detect connected mode without a token)
     if (path === "/ping" && req.method === "GET") {
-      return Response.json({ ok: true, pid: Deno.pid }, { headers: cors })
+      return Response.json({ ok: true, pid: Deno.pid }, { headers: base })
     }
 
     // All other routes require auth
-    if (!PUBLIC_PATHS.has(path) && !checkAuth(req, token)) {
-      return new Response("Unauthorized — pass X-TM-Token header or ?token= query param", { status: 401, headers: cors })
+    if (!isPublic(path) && !checkAuth(req, token)) {
+      return new Response("Unauthorized — pass X-TM-Token header or ?token= query param", { status: 401, headers: base })
     }
 
     // GET / — dashboard (public but we pass token so the page JS can call authed routes)
     if ((path === "/" || path === "") && req.method === "GET") {
       const all = await allTasks()
       const html = dashboardHtml(all, token)
-      return new Response(html, { headers: { ...cors, "Content-Type": "text/html" } })
+      return new Response(html, { headers: { ...base, "Content-Type": "text/html" } })
     }
 
     // GET /tasks — JSON list
     if (path === "/tasks" && req.method === "GET") {
       const all = await allTasks()
-      return Response.json(all, { headers: cors })
+      return Response.json(all, { headers: base })
     }
 
     // GET /version?task=ID
     if (path === "/version" && req.method === "GET") {
       const id = url.searchParams.get("task")
-      if (!id) return new Response("missing task", { status: 400, headers: cors })
+      if (!id) return new Response("missing task", { status: 400, headers: base })
       const found = await findTaskEntry(id)
-      if (!found) return new Response("not found", { status: 404, headers: cors })
+      if (!found) return new Response("not found", { status: 404, headers: base })
       const mtime = await getTaskMtime(found.entry.slug, found.root)
-      return Response.json({ version: mtime }, { headers: cors })
+      return Response.json({ version: mtime }, { headers: base })
     }
 
     // PATCH /save?task=ID  body=markdown
     if (path === "/save" && req.method === "PATCH") {
       const id = url.searchParams.get("task")
-      if (!id) return new Response("missing task", { status: 400, headers: cors })
+      if (!id) return new Response("missing task", { status: 400, headers: base })
       const found = await findTaskEntry(id)
-      if (!found) return new Response("not found", { status: 404, headers: cors })
+      if (!found) return new Response("not found", { status: 404, headers: base })
       const md = await req.text()
       const paths = taskPaths(found.root, found.entry.slug)
       await Deno.writeTextFile(paths.taskMd, md)
       mtimes.set(id, Date.now())
-      return Response.json({ ok: true }, { headers: cors })
+      return Response.json({ ok: true }, { headers: base })
     }
 
     // PATCH /status?task=ID  body={status}
     if (path === "/status" && req.method === "PATCH") {
       const id = url.searchParams.get("task")
-      if (!id) return new Response("missing task", { status: 400, headers: cors })
+      if (!id) return new Response("missing task", { status: 400, headers: base })
       const found = await findTaskEntry(id)
-      if (!found) return new Response("not found", { status: 404, headers: cors })
+      if (!found) return new Response("not found", { status: 404, headers: base })
       const { status } = await req.json() as { status: string }
       const validStatuses = ["active", "paused", "done", "pending"]
-      if (!validStatuses.includes(status)) return new Response("invalid status", { status: 400, headers: cors })
+      if (!validStatuses.includes(status)) return new Response("invalid status", { status: 400, headers: base })
       const task = await loadTask(found.root, found.entry.slug)
-      if (!task) return new Response("task.md not found", { status: 404, headers: cors })
+      if (!task) return new Response("task.md not found", { status: 404, headers: base })
       await saveTask(found.root, { ...task, status: status as Task["status"] })
-      return Response.json({ ok: true, status }, { headers: cors })
+      return Response.json({ ok: true, status }, { headers: base })
     }
 
     // POST /new  body={title,body?,steps[]}
     if (path === "/new" && req.method === "POST") {
       const input = await req.json() as { title: string; body?: string; steps: string[] }
       if (!input.title || !input.steps?.length) {
-        return new Response("title and steps required", { status: 400, headers: cors })
+        return new Response("title and steps required", { status: 400, headers: base })
       }
       const idx = await loadIndex(root)
       const id = await newTaskId(root)
@@ -3266,21 +3268,21 @@ async function cmdServe(): Promise<void> {
         notes: input.body ?? "",
       }
       await saveTask(root, task)
-      return Response.json({ id, slug }, { headers: cors })
+      return Response.json({ id, slug }, { headers: base })
     }
 
     // GET /review/:id — dumb HTML + injected rich script
     if (path.startsWith("/review/") && req.method === "GET") {
       const id = path.slice("/review/".length)
       const found = await findTaskEntry(id)
-      if (!found) return new Response("not found", { status: 404, headers: cors })
+      if (!found) return new Response("not found", { status: 404, headers: base })
       try {
         const { html, threads, taskId } = await buildTaskHtml(found.root, found.entry.slug)
-        const rich = richScript(threads, taskId, `http://localhost:${TM_PORT}`, token)
+        const rich = richScript(threads, taskId, `http://${req.headers.get("Host")}`, token)
         const page = html.replace("</body>", `${rich}\n</body>`)
-        return new Response(page, { headers: { ...cors, "Content-Type": "text/html" } })
+        return new Response(page, { headers: { ...base, "Content-Type": "text/html" } })
       } catch (e) {
-        return new Response(`Error: ${e}`, { status: 500, headers: cors })
+        return new Response(`Error: ${e}`, { status: 500, headers: base })
       }
     }
 
@@ -3288,7 +3290,7 @@ async function cmdServe(): Promise<void> {
     if (path.startsWith("/export/") && req.method === "GET") {
       const id = path.slice("/export/".length)
       const found = await findTaskEntry(id)
-      if (!found) return new Response("not found", { status: 404, headers: cors })
+      if (!found) return new Response("not found", { status: 404, headers: base })
       try {
         const { html, taskId } = await buildTaskHtml(found.root, found.entry.slug)
         const pdf = url.searchParams.get("pdf") === "1"
@@ -3303,10 +3305,10 @@ async function cmdServe(): Promise<void> {
           })
           const { success, stdout } = await p.output()
           await Deno.remove(tmp).catch(() => {})
-          if (!success) return new Response("wkhtmltopdf failed — is it installed?", { status: 500, headers: cors })
+          if (!success) return new Response("wkhtmltopdf failed — is it installed?", { status: 500, headers: base })
           return new Response(stdout, {
             headers: {
-              ...cors,
+              ...base,
               "Content-Type": "application/pdf",
               "Content-Disposition": `attachment; filename="${taskId}.pdf"`,
             },
@@ -3315,17 +3317,17 @@ async function cmdServe(): Promise<void> {
 
         return new Response(html, {
           headers: {
-            ...cors,
+            ...base,
             "Content-Type": "text/html",
             "Content-Disposition": `attachment; filename="${taskId}.html"`,
           },
         })
       } catch (e) {
-        return new Response(`Error: ${e}`, { status: 500, headers: cors })
+        return new Response(`Error: ${e}`, { status: 500, headers: base })
       }
     }
 
-    return new Response("not found", { status: 404, headers: cors })
+    return new Response("not found", { status: 404, headers: base })
   }
 
   Deno.serve({ port: TM_PORT, hostname: "localhost" }, handler)

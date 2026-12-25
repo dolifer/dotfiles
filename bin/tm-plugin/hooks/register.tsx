@@ -2,7 +2,7 @@ import type { Register, EngineInterface } from "claude-code"
 import { atom, read, update } from "claude-code"
 import {
   loadIndex, loadTask, saveTask, activeTask, findProjectRoot,
-  writeHandoff, resolveActiveTask, writeCurrent, writeGlobalCurrent, setActive,
+  readHandoff, writeHandoff, resolveActiveTask, writeCurrent, writeGlobalCurrent, setActive,
   loadStepDetail, loadStepDetails, appendStepNote, loadSpec, saveSpec, appendEvents,
 } from "../tm-plugin/adapter"
 import {
@@ -19,7 +19,7 @@ import { CONFIG_DEFAULTS, configFromPluginOptions, formatConfig, setConfig } fro
 import type { TmConfig } from "../tm-core/config"
 import { PLAN_SYSTEM, planRequest } from "../tm-core/plan"
 import { allocateId, findTask, registryPath, currentRef } from "../tm-core/registry"
-import { stubHandoff } from "../tm-core/handoff"
+import { composeHandoff, handoffPrompt, HANDOFF_RESULT } from "../tm-core/handoff"
 import type { Task, StepDetail, Spec, StopLine, Autonomy } from "../tm-core/types"
 
 // ── State atoms ───────────────────────────────────────────────────────────────
@@ -144,9 +144,16 @@ const sessionId = async ($: EngineInterface) =>
 
 async function doWriteHandoff(
   $: EngineInterface,
-  root: string, slug: string, id: string, stepN: number,
-): Promise<void> {
-  await writeHandoff((p, d) => $.fs.write(p, d), root, slug, stubHandoff(id, slug, stepN))
+  root: string, slug: string, id: string, stepN: number, isClosing = false,
+): Promise<string> {
+  const step = { id, slug, step: stepN, isClosing }
+  $.ui.toast("Writing the handoff…")
+  // The fork sees this conversation, so it can say what was decided; a failed one never costs the old handoff
+  const reply = await $.model.fork({ prompt: handoffPrompt(step) }).catch(() => null)
+  const previous = await readHandoff((p) => $.fs.read(p), root, slug)
+  const { text, kind } = composeHandoff(step, previous, reply?.isAnswered ? reply.text : null)
+  await writeHandoff((p, d) => $.fs.write(p, d), root, slug, text)
+  return HANDOFF_RESULT[kind]
 }
 
 const configAtom = atom({ plugin: "tm", key: "config" } as const, CONFIG_DEFAULTS)
@@ -275,9 +282,9 @@ export const register: Register = (on, options) => {
           const _slug  = await read($, activeTaskSlug)
           const _id    = await read($, activeTaskId)
           const _stepN = await read($, activeStepN)
-          if (_slug && _id) await doWriteHandoff($, _root, _slug, _id, _stepN)
-          await $.session.compact({ instructions: "task handoff written — resume active task" })
-          return { drop: "Handoff written. Session compacted. Start fresh with /tm-status." }
+          const handoff = _slug && _id ? await doWriteHandoff($, _root, _slug, _id, _stepN) : "No active task, so no handoff"
+          await $.session.compact({ instructions: "resume the active tm task from its handoff.md" })
+          return { drop: `${handoff}. Session compacted. Start fresh with /tm-status.` }
         }
         update($, healthDeferred, () => true)
         return next(e)
@@ -309,7 +316,7 @@ export const register: Register = (on, options) => {
         const _slug  = await read($, activeTaskSlug)
         const _id    = await read($, activeTaskId)
         const _stepN = await read($, activeStepN)
-        if (_slug && _id) await doWriteHandoff($, _root, _slug, _id, _stepN)
+        if (_slug && _id) $.ui.toast(await doWriteHandoff($, _root, _slug, _id, _stepN))
       }
     } else if (pct >= warnAt) {
       $.ui.toast(`Context at ${pct}%`, { key: "tm-health", place: "bar" })
@@ -440,7 +447,7 @@ export const register: Register = (on, options) => {
 
     const id    = await read($, activeTaskId)
     const stepN = await read($, activeStepN)
-    if (id) await doWriteHandoff($, root, slug, id, stepN)
+    const handoff = id ? await doWriteHandoff($, root, slug, id, stepN, true) : ""
 
     const now     = new Date().toISOString().slice(0, 10)
     const updated = markStepDone(task, task.activeStep, now)
@@ -461,9 +468,9 @@ export const register: Register = (on, options) => {
           extra = exitCode === 0 ? `\nGH issue #${task.ghIssue} closed.` : ""
         } catch { /* gh not available */ }
       }
-      return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}` }
+      return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}\n${handoff}` }
     }
-    return { text: `✓ Step ${task.activeStep} done.\nNext: step ${updated.activeStep}/${updated.steps.length} — ${nextStep?.title}` }
+    return { text: `✓ Step ${task.activeStep} done.\nNext: step ${updated.activeStep}/${updated.steps.length} — ${nextStep?.title}\n${handoff}` }
   })
 
   // ── /tm handoff ───────────────────────────────────────────────────────────
@@ -474,8 +481,8 @@ export const register: Register = (on, options) => {
     const id    = await read($, activeTaskId)
     const stepN = await read($, activeStepN)
     if (!slug || !id) return { text: "No active task." }
-    await doWriteHandoff($, root, slug, id, stepN)
-    return { text: `Handoff written to .claude/tasks/${slug}/handoff.md` }
+    const handoff = await doWriteHandoff($, root, slug, id, stepN)
+    return { text: `${handoff}\n.claude/tasks/${slug}/handoff.md` }
   })
 
   // ── /tm switch ───────────────────────────────────────────────────────────
@@ -493,10 +500,11 @@ export const register: Register = (on, options) => {
     if (currentId === entry.id) return { text: `${entry.id} is already active.` }
 
     // Write handoff for current task
+    let handoff = "No handoff written"
     if (currentId) {
       const curSlug  = await read($, activeTaskSlug)
       const curStepN = await read($, activeStepN)
-      if (curSlug) await doWriteHandoff($, root, curSlug, currentId, curStepN)
+      if (curSlug) handoff = await doWriteHandoff($, root, curSlug, currentId, curStepN)
     }
 
     // Compact session with task context as instruction
@@ -516,7 +524,7 @@ export const register: Register = (on, options) => {
       update($, stepTitle,       () => newTask.steps.find(s => s.n === newTask.activeStep)?.title ?? "")
     }
 
-    return { text: `Switched to ${entry.id}: ${entry.title}\nHandoff written. Session compacted.\nStep ${entry.activeStep}/${entry.totalSteps} active.` }
+    return { text: `Switched to ${entry.id}: ${entry.title}\n${handoff}. Session compacted.\nStep ${entry.activeStep}/${entry.totalSteps} active.` }
   })
 
   // ── /tm attach ───────────────────────────────────────────────────────────
