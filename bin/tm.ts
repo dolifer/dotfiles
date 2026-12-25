@@ -67,6 +67,7 @@ import {
   clearTaskPointers, followChat, heldTasks, readSessionPointer, sessionPointerPath, taskChoices, validSessionId, worktreeTask, writeSessionPointer,
 } from "./tm-plugin/tm-core/current.ts"
 import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
+import { formatStats, taskStats } from "./tm-plugin/tm-core/stats.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
 import { buildInfo, UPDATE_SCRIPT, versionLine } from "./tm-plugin/tm-core/build.ts"
@@ -1614,6 +1615,17 @@ async function cmdNext(args: string[]): Promise<void> {
   if (json) { console.log(JSON.stringify({ ...next, autonomy }, null, 2)); return }
 
   console.log(formatNext(task, next, autonomy))
+}
+
+// tm stats [<task-id>] [--json]: progress, time and retries, read from the event log
+async function cmdStats(args: string[]): Promise<void> {
+  const { task } = await activeOrExit(args.find(a => !a.startsWith("--")))
+  const details = await loadDetails(task)
+  const rcfg = routingCfg(await readTmConfig())
+  const routes = new Map(task.steps.map(s => [s.n, formatRoute(plannedRoute(details.get(s.n), rcfg))]))
+  const events = parseEvents(await readFile(taskFiles(task.slug).eventsJsonl) ?? "")
+  const stats = taskStats(task, events, Date.now(), routes)
+  console.log(args.includes("--json") ? JSON.stringify(stats, null, 2) : formatStats(stats))
 }
 
 async function closeGhIssue(issue: number, root: string): Promise<void> {
@@ -3890,6 +3902,7 @@ switch (cmd) {
   case "search":     await cmdSearch(rest.join(" ")); break
   case "new":        await cmdNew(rest); break
   case "status":     await cmdStatus(); break
+  case "stats":      await cmdStats(rest); break
   case "done":       await cmdDone(rest); break
   case "accept":     await cmdAccept(rest); break
   case "next":       await cmdNext(rest); break
