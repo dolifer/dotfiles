@@ -8,7 +8,7 @@ export type StepStats = {
   readonly status: StepStatus
   readonly ms: number | null   // clock time spent active or running; null = the log cannot tell
   readonly retries: number
-  readonly route?: string
+  readonly route?: string      // planned from the current config; what ran can differ
 }
 
 export type TaskStats = {
@@ -109,7 +109,7 @@ export function formatStats(s: TaskStats): string {
     `  ${MARKS[x.status]} ${x.n}. ${x.title}`,
     formatDuration(x.ms),
     ...(x.retries ? [`retries ${x.retries}`] : []),
-    ...(x.route ? [x.route] : []),
+    ...(x.route ? [`planned ${x.route}`] : []),
   ].join(" · "))
   return [`${s.task} — ${s.title}`, head.join(" · "), "", ...rows].join("\n")
 }

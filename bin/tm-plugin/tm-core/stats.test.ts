@@ -41,5 +41,5 @@ Deno.test("formatDuration and formatStats", () => {
   assertEquals([null, 30_000, 5 * 60_000, 65 * 60_000, 25 * 3_600_000].map(formatDuration), ["-", "<1m", "5m", "1h 5m", "1d 1h"])
   const out = formatStats(taskStats(task("active"), [created], now, new Map([[1, "claude opus"]])))
   assertStringIncludes(out, "0/1 done · 1h 0m")
-  assertStringIncludes(out, "▶ 1. step 1 · 1h 0m · claude opus")
+  assertStringIncludes(out, "▶ 1. step 1 · 1h 0m · planned claude opus")
 })
