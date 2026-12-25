@@ -24,11 +24,13 @@ if ! command -v deno > /dev/null 2>&1; then
 fi
 
 mkdir -p "$HOME/.local/bin"
+# The version comes from git, as tm ships as sources: 0.3.<number of commits>+<commit>, so a newer one is higher
 COMMIT="$(git -C "$DOTFILES" rev-parse --short=12 HEAD)"
+VERSION="0.3.$(git -C "$DOTFILES" rev-list --count HEAD)+$COMMIT"
 EDITED=""
-if [[ -n "$(git -C "$DOTFILES" status --porcelain -- bin)" ]]; then EDITED="+edits"; fi
+if [[ -n "$(git -C "$DOTFILES" status --porcelain -- bin)" ]]; then EDITED=".edits"; fi
 json_escape() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
-printf '{"commit":"%s","date":"%s","clone":"%s"}\n' "$COMMIT$EDITED" \
+printf '{"version":"%s","date":"%s","clone":"%s"}\n' "$VERSION$EDITED" \
   "$(git -C "$DOTFILES" log -1 --format=%cs)" "$(json_escape "$DOTFILES")" > "$DOTFILES/bin/tm-build.json"
 
 # Built beside the old binary and moved over it, so a failed build or a running tm breaks nothing.
@@ -96,6 +98,6 @@ if ! grep -A3 "$PLUGIN" <<<"$plugins" | grep "$COMMIT" >/dev/null; then
   echo "Claude Code did not take tm $COMMIT (see: claude plugin list)" >&2
   exit 1
 fi
-echo "tm $COMMIT is in place; in open Claude sessions run /reload-plugins or restart"
+echo "tm $VERSION is in place; in open Claude sessions run /reload-plugins or restart"
 
 exit "$skill_status"

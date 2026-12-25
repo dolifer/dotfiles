@@ -29,7 +29,7 @@ tm update
 
 This gets the newest dotfiles (local edits are kept), rebuilds `~/.local/bin/tm`, refreshes the Claude Code plugin and the Codex and Copilot skills, and checks that Claude Code took the new version. `dot update` does the same as part of the full dotfiles install. The first install is `dot install`, or `bash ~/.dotfiles/scripts/tm-plugin.sh` for tm alone. In open Claude sessions, run `/reload-plugins` or restart afterwards.
 
-The version is the commit: `tm version` and `claude plugin list` show the same one. `plugin.json` has no version number on purpose, because Claude Code skips an update when the number stays the same.
+The version comes from git when `tm` is built: `0.3.<number of commits>+<commit>`, with `.edits` added for uncommitted changes. `tm version` shows it; `claude plugin list` shows the commit part. `plugin.json` has no version number on purpose, because Claude Code skips an update when the number stays the same.
 
 The same script builds the `tm` CLI into `~/.local/bin/tm` with Deno (in the Brewfile), so `dot install` keeps both current. `tm help` lists the commands; `tm <command> --help` shows one. Every `/tm-<name>` command also exists as `tm <name>`, for agents (they cannot run slash commands); a test fails if one is missing.
 
@@ -207,7 +207,7 @@ tm picks the agent and model per step, so each subscription (Claude, Codex, Copi
 tm doctor
 
 A. tm
-  PASS  tm 1a2b3c4d5e6f 2026-01-31 (deno 2.9.9, aarch64-apple-darwin)
+  PASS  tm 0.3.150+1a2b3c4d5e6f 2026-01-31 (deno 2.9.9, aarch64-apple-darwin)
   PASS  config loads: providers and routing valid
 B. Orca
   PASS  Orca app running (1.4.316)
