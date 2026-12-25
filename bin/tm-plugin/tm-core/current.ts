@@ -1,4 +1,8 @@
-// tm-core/current.ts — each session has its own current-task pointer, so two sessions in one repo never overwrite each other
+// tm-core/current.ts — the active task belongs to a session, never to a repo or folder: each session has its own
+// pointer, and without one there is no task. Nothing here guesses.
+
+import { expandHome, rootCandidates, storePaths } from "./store.ts"
+import type { IndexEntry } from "./types.ts"
 
 export interface PointerIo {
   read(path: string): Promise<string>  // throws when missing
@@ -10,7 +14,7 @@ export interface PointerIo {
 
 export const PRUNE_AFTER_MS = 30 * 24 * 3600 * 1000
 
-export const sessionsDir = (home: string) => `${home}/.claude/tasks/.sessions`
+export const sessionsDir = (home: string) => storePaths(home).sessions
 
 // A session id becomes a file name: refuse anything that could leave the folder
 export const validSessionId = (sid: string | undefined | null): sid is string =>
@@ -49,26 +53,46 @@ export async function writeSessionPointer(io: PointerIo, home: string, sid: stri
   await pruneSessionPointers(io, home, now)
 }
 
-// With a session id, write only its pointer; without one, run the legacy writers
-export async function setCurrent(
-  o: { io: PointerIo; home: string; sessionId?: string | null; taskId: string; legacy: () => Promise<void>; now?: number },
-): Promise<void> {
-  if (validSessionId(o.sessionId)) await writeSessionPointer(o.io, o.home, o.sessionId, o.taskId, o.now)
-  else await o.legacy()
+// A pointer a session has not used for this long no longer shows that anyone works on its task
+export const HELD_MS = 24 * 3600 * 1000
+
+// Tasks that some session holds now
+export async function heldTasks(io: PointerIo, home: string, now = Date.now()): Promise<Set<string>> {
+  const out = new Set<string>()
+  if (!io.list) return out
+  let files: { name: string; mtimeMs: number }[]
+  try { files = await io.list(sessionsDir(home)) } catch { return out }
+  for (const f of files) {
+    const id = now - f.mtimeMs <= HELD_MS ? await readSessionPointer(io, home, f.name) : null
+    if (id) out.add(id)
+  }
+  return out
 }
 
-// Session pointer, then (only if it has none) the legacy files, then the index
-export async function resolveCurrent<T>(
-  o: {
-    io: PointerIo; home: string; sessionId?: string | null
-    byId: (id: string) => Promise<T | null>  // null: missing or done
-    legacy: () => Promise<T | null>
-    fallback: () => Promise<T | null>
-  },
-): Promise<T | null> {
-  if (validSessionId(o.sessionId)) {
-    const id = await readSessionPointer(o.io, o.home, o.sessionId)
-    if (id) return (await o.byId(id)) ?? o.fallback()
+// A finished task is nobody's current task. Call it under the store lock.
+export async function clearTaskPointers(io: PointerIo, home: string, taskId: string): Promise<void> {
+  if (!io.list || !io.remove) return
+  let files: { name: string }[]
+  try { files = await io.list(sessionsDir(home)) } catch { return }  // no pointer was ever written
+  for (const f of files) {
+    if (await readSessionPointer(io, home, f.name) === taskId) await io.remove(`${sessionsDir(home)}/${f.name}`)
   }
-  return (await o.legacy()) ?? o.fallback()
+}
+
+export const unfinished = (tasks: readonly IndexEntry[]) => tasks.filter(t => t.status !== "done")
+
+// The task of the tm worktree cwd is in: only when exactly one unfinished task records that folder
+export function worktreeTask(tasks: readonly IndexEntry[], cwd: string, home: string): IndexEntry | null {
+  for (const dir of rootCandidates(cwd, home)) {
+    const held = unfinished(tasks).filter(t => t.worktreePath && expandHome(t.worktreePath, home) === dir)
+    if (held.length) return held.length === 1 ? held[0]! : null
+  }
+  return null
+}
+
+// What a person can choose from: unfinished tasks, those of this project or folder first, then the latest saved
+export function taskChoices(tasks: readonly IndexEntry[], here: string, home: string): IndexEntry[] {
+  const local = (t: IndexEntry) => expandHome(t.projectRoot, home) === here || t.worktreePath === here
+  const all = unfinished(tasks).reverse()
+  return [...all.filter(local), ...all.filter(t => !local(t))]
 }

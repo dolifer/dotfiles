@@ -42,7 +42,7 @@ function deps(replies: Replies, over: Partial<DoctorDeps> = {}, files: Record<st
     exec: fakeExec(replies).exec, env: (k) => env[k], home: "/h", root: "/r", version: "tm 0.2.0 (test)", timeoutMs: 80,
     readFile: (p) => Promise.resolve(files[p] ?? null),
     dirState: () => Promise.resolve("ok"),
-    current: () => Promise.resolve({ mode: "session", id: "TM-001", dir: "/r/.claude/tasks/tm-001" }),
+    current: () => Promise.resolve({ mode: "session", id: "TM-001", dir: "/h/.tm/tasks/tm-001" }),
     ...over,
   }
 }
@@ -110,7 +110,7 @@ Deno.test("[doctor] a routed model Orca does not list is a FAIL naming the kinds
 })
 
 Deno.test("[doctor] a kind routed to a provider outside providers is a WARN with the fallback", async () => {
-  const cfg = { "/h/.claude/tasks/.tm-config.json": JSON.stringify({ providers: ["claude", "copilot"] }) }
+  const cfg = { "/h/.tm/config.json": JSON.stringify({ providers: ["claude", "copilot"] }) }
   const r = await runDoctor(deps(green(), {}, cfg))
   const c = find(r.checks, "provider:codex:enabled")!
   assertEquals(c.level, "WARN")
@@ -156,19 +156,19 @@ Deno.test("[doctor] --provider limits section C; --json report is stable", async
   assertEquals(Object.keys(json), ["version", "ok", "counts", "checks", "kinds", "summary"])
   assertEquals(Object.keys(json.counts), ["pass", "warn", "fail", "info"])
   assertEquals(Object.keys(json.checks[0]).sort(), ["id", "level", "message", "section"])
-  const notEnabled = await runDoctor(deps(green(), {}, { "/h/.claude/tasks/.tm-config.json": JSON.stringify({ providers: ["claude"] }) }), { provider: "copilot" })
+  const notEnabled = await runDoctor(deps(green(), {}, { "/h/.tm/config.json": JSON.stringify({ providers: ["claude"] }) }), { provider: "copilot" })
   assertEquals(levels(notEnabled.checks, /^provider:copilot:enabled$/), ["WARN"])
 })
 
 Deno.test("[doctor] tm section: bad config WARNs, unreadable task folder FAILs, current mode is reported", async () => {
-  const bad = { "/h/.claude/tasks/.tm-config.json": JSON.stringify({ providers: ["Bad Name"], routing: { nonsense: { agent: "x", model: "y" }, docs: { agent: "codex", model: "m" } } }) }
+  const bad = { "/h/.tm/config.json": JSON.stringify({ providers: ["Bad Name"], routing: { nonsense: { agent: "x", model: "y" }, docs: { agent: "codex", model: "m" } } }) }
   const r = await runDoctor(deps(green(), {}, bad))
   const c = find(r.checks, "tm:config")!
   assertEquals(c.level, "WARN")
   assertStringIncludes(c.message, "nonsense")
   assert(c.fix)
-  const legacy = await runDoctor(deps(green(), { current: () => Promise.resolve({ mode: "legacy", id: "TM-002" }), dirState: () => Promise.resolve("unreadable") }))
-  assertStringIncludes(find(legacy.checks, "tm:current")!.message, "legacy")
+  const legacy = await runDoctor(deps(green(), { current: () => Promise.resolve({ mode: "worktree", id: "TM-002" }), dirState: () => Promise.resolve("unreadable") }))
+  assertStringIncludes(find(legacy.checks, "tm:current")!.message, "worktree")
   assertEquals(find(legacy.checks, "tm:tasks")?.level, "FAIL")
   assertEquals(legacy.ok, false)
   const none = await runDoctor(deps(green(), { current: () => Promise.resolve({ mode: "none" }) }))
@@ -177,7 +177,7 @@ Deno.test("[doctor] tm section: bad config WARNs, unreadable task folder FAILs, 
 })
 
 Deno.test("[doctor] orca.json of the active task: readable, absent, broken", async () => {
-  const path = "/r/.claude/tasks/tm-001/orca.json"
+  const path = "/h/.tm/tasks/tm-001/orca.json"
   const good = await runDoctor(deps(green(), {}, { [path]: JSON.stringify({ runId: "run_1", steps: { "1": { taskId: "t" } } }) }))
   assertStringIncludes(find(good.checks, "orca:json")!.message, "run run_1, 1 step(s)")
   assertEquals(find((await runDoctor(deps(green()))).checks, "orca:json")?.level, "INFO")

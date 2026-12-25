@@ -21,7 +21,7 @@ Write a complete `handoff.md` using this exact structure:
 ---
 task: <task-id>
 step: <step-number>
-updated: <today-iso-date>
+updated: <now, with offset, like 2030-01-02T14:03:05+02:00>
 ---
 
 # Handoff — <task-id>, entering Step <next-step-number>
@@ -40,8 +40,8 @@ updated: <today-iso-date>
 ## Next step — paste to resume
 ```
 Resume <task-id> step <next-step-number>.
-Read: .claude/tasks/<slug>/task.md
-Read: .claude/tasks/<slug>/handoff.md
+Read: ~/.tm/tasks/<slug>/task.md
+Read: ~/.tm/tasks/<slug>/handoff.md
 
 <2-3 sentences of concrete context: what state the codebase is in, what the next step must do first, any gotcha to handle immediately>
 ```

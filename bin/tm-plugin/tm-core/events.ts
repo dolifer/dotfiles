@@ -151,6 +151,7 @@ export function serialiseEvidence(e: Evidence): string {
     "## Checks",
     ...(e.checks.length ? [] : ["(none)"]),
   ]
+  if (e.shared) lines.push(`Note: ${e.shared}`)
   for (const c of e.checks) {
     lines.push(`- \`${c.cmd}\` → exit ${c.code}`)
     if (c.tail.trim()) lines.push("", "```", c.tail.trimEnd(), "```", "")

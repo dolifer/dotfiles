@@ -86,6 +86,7 @@ export type Evidence = {
   readonly date: string        // ISO timestamp
   readonly passed: boolean     // every check exited 0
   readonly checks: readonly CheckResult[]
+  readonly shared?: string      // other tasks' changes were in the checkout while the checks ran
   readonly acceptance: readonly { readonly item: string; readonly proof: string }[]
   readonly unverified: readonly string[]
   readonly sources?: readonly string[]   // files (path, path:line), URLs, artifact links the proofs point at
@@ -100,7 +101,7 @@ export type TmEvent = {
     | "task.created" | "task.planned" | "step.status" | "spec.approved" | "spec.answered" | "spec.changed" | "evidence"
     | "run.dispatch" | "step.ask" | "step.answer" | "step.fail" | "review.verdict"
     | "pr.opened" | "pr.disposition" | "pr.replied" | "step.commit"
-    | "route.fallback" | "orca.sync"
+    | "route.fallback" | "orca.sync" | "step.changed"
   readonly step?: number
   readonly id?: string          // run.dispatch: worker dispatch id; review.verdict: the head it reviewed; step.commit: the commit
   readonly attempt?: number     // run.dispatch: 1 for the first worker on a step
@@ -139,19 +140,21 @@ export type IndexEntry = {
   readonly ghIssue?: number
   readonly worktreePath?: string  // absolute path to git worktree for this task
   readonly projectRoot: string    // repo root this task belongs to
+  readonly importedFrom?: string  // old task folder tm import copied it from
 }
 
 export type Index = {
   readonly version: 1
-  readonly project: string
-  readonly projectRoot: string
+  readonly last?: number          // highest id number handed out
+  readonly project?: string       // only in old per-folder indexes
+  readonly projectRoot?: string   // only in old per-folder indexes
   readonly tasks: readonly IndexEntry[]
 }
 
 export type Handoff = {
   readonly task: string        // task id
   readonly step: number        // step number this handoff covers
-  readonly updated: string     // ISO date
+  readonly updated: string     // ISO time with offset; older files hold a date only
   readonly sessionId?: string  // Claude Code session ID that wrote this handoff
   readonly decisions: readonly string[]
   readonly traps: readonly string[]
@@ -209,14 +212,15 @@ export type ReviewComments = {
 
 // Path helpers — resolved at runtime, never stored
 export type TaskPaths = {
-  readonly dir: string         // <root>/.claude/tasks/<slug>/
+  readonly dir: string         // <home>/.tm/tasks/<slug>/
   readonly taskMd: string      // .../task.md
   readonly handoffMd: string   // .../handoff.md
   readonly contextDir: string  // .../context/
-  readonly indexJson: string   // <root>/.claude/tasks/index.json
   readonly commentsJson: string // .../comments.json
   readonly specMd: string      // .../spec.md
   readonly eventsJsonl: string // .../events.jsonl
+  readonly logMd: string       // .../log.md, one timestamped line per entry
+  readonly snapshotJson: string // .../handoff.snapshot.json, the checkout when the handoff was written
   evidenceMd: (n: number) => string    // .../step-N.evidence.md
   stepDetailMd: (n: number) => string  // .../step-N.md
 }

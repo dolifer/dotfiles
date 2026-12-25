@@ -63,9 +63,9 @@ Deno.test("[pr] CI summary and the next action", () => {
   assertEquals(summariseChecks([{ name: "test", status: "COMPLETED", conclusion: "SUCCESS" }, { name: "ci/legacy", state: "SUCCESS" }]).state, "passed")
   const failed = summariseChecks([{ name: "test", status: "COMPLETED", conclusion: "FAILURE" }])
   assertEquals(failed, { state: "failed", failed: ["test"] })
-  assert(prNextAction(failed, [], 0).startsWith("CI failed (test)"))
+  assert(prNextAction("TM-001", failed, [], 0).startsWith("CI failed (test)"))
   const c: PrComment = { id: 1, author: "d", body: "x", kind: "issue" }
-  assert(prNextAction({ state: "passed", failed: [] }, [c], 0).includes("1 comment(s) need a disposition"))
-  assert(prNextAction({ state: "passed", failed: [] }, [], 2).includes("tm pr push"))
-  assert(prNextAction({ state: "passed", failed: [] }, [], 0).includes("user's review and merge"))
+  assert(prNextAction("TM-001", { state: "passed", failed: [] }, [c], 0).includes("1 comment(s) need a disposition"))
+  assert(prNextAction("TM-001", { state: "passed", failed: [] }, [], 2).includes("tm pr push TM-001"))
+  assert(prNextAction("TM-001", { state: "passed", failed: [] }, [], 0).includes("user's review and merge"))
 })

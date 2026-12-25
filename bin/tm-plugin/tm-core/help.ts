@@ -28,7 +28,9 @@ const WORK = `While working
   /tm-next                        steps ready now, and why others wait
   /tm-done                        close the step + handoff (guided; auto modes: tm done --evidence)
   /tm-note <text>                 add a note to the active step
-  /tm-handoff                     write the handoff doc now`
+  /tm-handoff                     write the handoff doc now
+  /tm-checkpoint <line>           log one line and save a new handoff
+  /tm-resume <id>                 in a fresh session: attach and load the task`
 
 const SPEC = `Spec
   /tm-spec ask <text>             add an open question
@@ -39,7 +41,11 @@ const SPEC = `Spec
 const TASKS = `Tasks
   /tm-list                        all tasks with progress
   /tm-attach <id>                 work on a task from another session or repo
-  /tm-switch <id>                 hand off, compact, switch to another task`
+  /tm-switch <id>                 hand off, compact, switch to another task
+  Each session holds its own task; finishing a task releases it everywhere.
+  Tasks in one checkout wait for each other's owned paths; tm worktree <id>
+  gives a task its own.
+  In a terminal: tm <command> --task <id>`
 
 const MORE = `More
   /tm-config [key] [value]        settings (autonomy, adhdMode, workRules, ...)

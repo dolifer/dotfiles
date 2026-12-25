@@ -5,16 +5,16 @@ import { assertEquals, assertExists, assertMatch } from "jsr:@std/assert"
 import {
   parseHandoff, serialiseHandoff,
   parseStepDetail, serialiseStepDetail,
-  makeThreadId, globalIndexPath,
+  makeThreadId, storePaths,
   parseComments, serialiseComments, emptyComments,
   makeAnchor,
 } from "./store.ts"
 import type { Handoff, StepDetail } from "./types.ts"
 
-// ── globalIndexPath ───────────────────────────────────────────────────────────
+// ── storePaths ───────────────────────────────────────────────────────────
 
-Deno.test("globalIndexPath returns correct path", () => {
-  assertEquals(globalIndexPath("/home/user"), "/home/user/.claude/tasks/index.json")
+Deno.test("storePaths puts the index in the home folder", () => {
+  assertEquals(storePaths("/home/user").indexJson, "/home/user/.tm/tasks/index.json")
 })
 
 // ── makeThreadId ──────────────────────────────────────────────────────────────

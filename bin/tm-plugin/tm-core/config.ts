@@ -3,6 +3,7 @@
 import { AUTONOMY_LEVELS } from "./types.ts"
 import type { Autonomy } from "./types.ts"
 import { isAutonomy } from "./spec.ts"
+import { storePaths } from "./store.ts"
 import { DEFAULT_PROVIDERS, DEFAULT_ROUTING, STEP_KINDS, formatRoute, parseProviders, parseRouteSetting, tableRoute } from "./routing.ts"
 import type { Route } from "./routing.ts"
 
@@ -71,11 +72,11 @@ export function formatConfig(cfg: TmConfig, edit: string): string {
         `  routing            step kind -> agent model [effort]  (edit: ${edit} routing <kind> <agent> <model> [effort] | <kind> default)`,
         ...STEP_KINDS.map(k => `    ${k.padEnd(10)} ${formatRoute(tableRoute(k, cfg))}`),
         "",
-        `  stored at ~/.claude/tasks/.tm-config.json`,
+        `  stored at ${storePaths("~").configJson}`,
   ].join("\n")
 }
 
-// value is for display, stored is what goes into .tm-config.json under the key
+// value is for display, stored is what goes into config.json under the key
 export function setConfig(cfg: TmConfig, key: string, raw: string): { ok: true; cfg: TmConfig; value: string | number | boolean; stored: unknown } | { ok: false; error: string } {
   const keys = Object.keys(CONFIG_DEFAULTS)
   if (!keys.includes(key)) return { ok: false, error: `Unknown key: ${key}\nValid: ${keys.join(", ")}` }

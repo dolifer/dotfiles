@@ -6,6 +6,7 @@
 
 import type { Autonomy, Spec, StepDetail, StopLine, Task, TmEvent } from "./types.ts"
 import { nextSteps } from "./graph.ts"
+import type { Claim } from "./checkout.ts"
 import { reviewPassed } from "./review.ts"
 import { openedPr } from "./pr.ts"
 import { formatRoute } from "./routing.ts"
@@ -98,7 +99,8 @@ export type RunPlan = {
   readonly review: readonly number[]
   readonly questions: readonly { readonly n: number; readonly question: string }[]
   readonly failed: readonly { readonly n: number; readonly reason: string }[]
-  readonly waiting: readonly { readonly n: number; readonly reason: string }[]
+  readonly waiting: readonly { readonly n: number; readonly reason: string; readonly otherTask?: string }[]
+  readonly notes?: readonly string[]
   readonly stop?: { readonly kind: StopKind; readonly reason: string }
 }
 
@@ -106,6 +108,7 @@ export type RunOptions = {
   readonly autonomy: Autonomy
   readonly maxParallel?: number
   readonly head?: string        // current commit; a review verdict counts only for the head it saw
+  readonly claims?: readonly Claim[]   // steps in progress in this checkout
 }
 
 export function decideRun(
@@ -117,7 +120,7 @@ export function decideRun(
 ): RunPlan {
   const stopLine: StopLine = spec?.stopLine ?? "pr"
   const permits = stopLinePermits(stopLine)
-  const next = nextSteps(task, details, spec)
+  const next = nextSteps(task, details, spec, opts.claims)
   const sent = dispatches(events)
   const asks = lastNote(events, "step.ask")
   const fails = lastNote(events, "step.fail")
@@ -130,23 +133,25 @@ export function decideRun(
   const review = task.steps.filter(s => s.status === "review").map(s => s.n)
   const questions = task.steps.filter(s => s.status === "blocked").map(s => ({ n: s.n, question: asks.get(s.n) ?? "" }))
   const failed = task.steps.filter(s => s.status === "failed").map(s => ({ n: s.n, reason: fails.get(s.n) ?? "" }))
-  const waiting = next.waiting.map(w => ({ n: w.n, reason: w.reason }))
-  const base = { task: task.id, autonomy: opts.autonomy, stopLine, permits, inFlight, review, questions, failed, waiting }
+  const waiting = next.waiting.map(w => ({ n: w.n, reason: w.reason, ...(w.otherTask ? { otherTask: w.otherTask } : {}) }))
+  const base = { task: task.id, autonomy: opts.autonomy, stopLine, permits, inFlight, review, questions, failed, waiting, ...(next.notes.length ? { notes: next.notes } : {}) }
   const stopped = (kind: StopKind, reason: string): RunPlan => ({ ...base, dispatch: [], stop: { kind, reason } })
+  // every command names the task: whoever runs it may hold none, or another
+  const at = `--task ${task.id}`
 
   if (opts.autonomy !== "auto-task") {
-    return stopped("autonomy", `autonomy is ${opts.autonomy}: tm run needs auto-task (tm spec autonomy auto-task)`)
+    return stopped("autonomy", `autonomy is ${opts.autonomy}: tm run needs auto-task (tm spec autonomy auto-task ${at})`)
   }
   if (next.done && permits.push && !reviewPassed(events, opts.head)) {
-    return stopped("review", "all steps done; before the first push a read-only reviewer checks the change: tm reviewer brief")
+    return stopped("review", `all steps done; before the first push a read-only reviewer checks the change: tm reviewer brief ${at}`)
   }
   const pr = openedPr(events)
   if (next.done && permits.openPr && !pr) {
-    return stopped("pr", "all steps done and reviewed; open the PR: tm pr open")
+    return stopped("pr", `all steps done and reviewed; open the PR: tm pr open ${at}`)
   }
   if (next.done) {
     const tail = stopLine === "local" ? "stop line local: steps are committed, never pushed"
-      : stopLine === "pr" ? `stop line pr: PR ${pr} is open; tend it with tm pr status, merging is the user's`
+      : stopLine === "pr" ? `stop line pr: PR ${pr} is open; tend it with tm pr status ${at}, merging is the user's`
       : stopLine === "merged" ? `stop line merged: PR ${pr} may merge once it is approved and CI passes`
       : "stop line plan"
     return stopped("done", `all steps done; ${tail}`)
@@ -166,10 +171,10 @@ export function decideRun(
   })
   if (dispatch.length || inFlight.length) return { ...base, dispatch }
 
-  if (review.length) return stopped("gate", `step ${review.join(", ")} waits for review: tm accept <n>`)
+  if (review.length) return stopped("gate", `step ${review.join(", ")} waits for review: tm accept <n> ${at}`)
   const reason = next.blocker
-    || (questions.length ? `step ${questions.map(q => q.n).join(", ")} asked a question: tm ask <n> --answer <text>` : "")
-    || (failed.length ? `step ${failed.map(f => f.n).join(", ")} failed: fix it, then tm run --retry <n>` : "")
+    || (questions.length ? `step ${questions.map(q => q.n).join(", ")} asked a question: tm ask <n> --answer <text> ${at}` : "")
+    || (failed.length ? `step ${failed.map(f => f.n).join(", ")} failed: fix it, then tm run --retry <n> ${at}` : "")
     || `nothing can start: ${waiting.map(w => `step ${w.n} ${w.reason}`).join("; ") || title(task.activeStep)}`
   return stopped("blocked", reason)
 }
@@ -177,16 +182,20 @@ export function decideRun(
 // ── human view ───────────────────────────────────────────────────────────────
 
 export function formatRun(plan: RunPlan): string {
+  const at = `--task ${plan.task}`
   const lines = [`${plan.task} · ${plan.autonomy} · stop line ${plan.stopLine} (${permitsLine(plan.permits)})`]
   for (const d of plan.dispatch) {
     const on = d.route ? `, ${d.route.kind} on ${formatRoute(d.route)}${d.route.fallbackFrom ? ` (was ${d.route.fallbackFrom})` : ""}` : `${d.agent ? `, agent ${d.agent}` : ""}${d.model ? `, model ${d.model}` : ""}`
     lines.push(`▶ start step ${d.n}: ${d.title}  [${d.id}${on}]`)
-    lines.push(`    brief: tm brief ${d.n}`)
+    lines.push(`    brief: tm brief ${d.n} ${at}`)
   }
   for (const f of plan.inFlight) lines.push(`◐ step ${f.n} running${f.id ? ` (${f.id} since ${f.since})` : ""}`)
-  for (const n of plan.review) lines.push(`? step ${n} waits for review: tm accept ${n}`)
-  for (const q of plan.questions) lines.push(`! step ${q.n} asks: ${q.question}  → tm ask ${q.n} --answer <text>`)
-  for (const f of plan.failed) lines.push(`✗ step ${f.n} failed: ${f.reason}  → tm run --retry ${f.n}`)
+  for (const n of plan.review) lines.push(`? step ${n} waits for review: tm accept ${n} ${at}`)
+  for (const q of plan.questions) lines.push(`! step ${q.n} asks: ${q.question}  → tm ask ${q.n} --answer <text> ${at}`)
+  for (const f of plan.failed) lines.push(`✗ step ${f.n} failed: ${f.reason}  → tm run --retry ${f.n} ${at}`)
+  // a stop reason already says what the steps wait for
+  if (!plan.stop) for (const w of plan.waiting) if (w.otherTask) lines.push(`○ step ${w.n} waits: ${w.reason}`)
+  for (const n of plan.notes ?? []) lines.push(`  note: ${n}`)
   if (plan.stop) lines.push(`■ stop: ${plan.stop.reason}`)
   return lines.join("\n")
 }
@@ -209,6 +218,7 @@ export type BriefInput = {
   readonly step: number
   readonly detail: StepDetail | null
   readonly spec: Spec | null
+  readonly checkout?: string                                        // where the task's work happens
   readonly stepNotes?: string                                       // "## Notes" of step-N.md (questions and answers)
   readonly deps?: readonly { readonly n: number; readonly title: string; readonly evidence: string }[]
 }
@@ -218,12 +228,15 @@ export function buildBrief(input: BriefInput): string {
   const { task, step, detail, spec } = input
   const title = task.steps.find(s => s.n === step)?.title ?? detail?.title ?? `step ${step}`
   const permits = stopLinePermits(spec?.stopLine ?? "pr")
+  // a worker may have a session of its own (Orca, Codex, Copilot), which holds no task: name it in every command
   const tm = "TM_ROLE=worker tm"
+  const at = `--task ${task.id}`
   const out: string[] = [
     `# Worker brief: ${task.id} step ${step} — ${title}`,
     "",
     `You are a tm worker for task "${task.title}". Do this step only; other steps belong to other workers.`,
   ]
+  if (input.checkout) out.push("", `Work in \`${input.checkout}\`: edit files and run commands there.`)
 
   if (spec?.goal) out.push("", "## Goal", clip(spec.goal, 800))
   if (spec?.constraints.length) out.push("", "## Constraints", ...spec.constraints.slice(0, 10).map(c => `- ${clip(c, 200)}`))
@@ -250,9 +263,9 @@ export function buildBrief(input: BriefInput): string {
     "",   // blank line before the heading: the context above is joined without a trailing newline
     "## Finish",
     `1. Run the checks yourself until they pass. Don't commit: ${permits.commit ? "tm done commits the files you own once the checks pass" : `stop line ${spec?.stopLine ?? "pr"} allows no commit`}. Workers never push, open PRs or merge; the coordinator does that.`,
-    `2. Pipe evidence to \`${tm} done ${step} --evidence -\`: {"acceptance":[{"item":"<criterion>","proof":"<output, file:line or test>"}],"unverified":["..."],"notes":"what the next step should know"}. tm re-runs the checks; on a failure fix it and run done again.`,
-    `3. A decision only the user can make: \`${tm} ask ${step} "<question>"\`, then stop.`,
-    `4. Cannot finish: \`${tm} fail ${step} "<reason>"\`, then stop.`,
+    `2. Pipe evidence to \`${tm} done ${step} --evidence - ${at}\`: {"acceptance":[{"item":"<criterion>","proof":"<output, file:line or test>"}],"unverified":["..."],"notes":"what the next step should know"}. tm re-runs the checks; on a failure fix it and run done again.`,
+    `3. A decision only the user can make: \`${tm} ask ${step} "<question>" ${at}\`, then stop.`,
+    `4. Cannot finish: \`${tm} fail ${step} "<reason>" ${at}\`, then stop.`,
     "Never run tm run, tm accept or another step's commands. Reply with one line: done, asked or failed, and why.",
   ].join("\n")
 

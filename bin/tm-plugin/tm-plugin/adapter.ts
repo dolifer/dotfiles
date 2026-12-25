@@ -1,215 +1,88 @@
 // tm-plugin/adapter.ts — file helpers using injected $.fs method references.
 // Plugin rules: cannot import Node APIs; cannot pass $.fs as an object value.
-// Solution: each function takes (read, write, stat) as individual callbacks.
+// Solution: each function takes (read, stat, run) as individual callbacks.
+// $.fs has no lock and no rename, so hooks only read the store: changes go through the tm CLI (runTm).
 
-import type { Task, Index, IndexEntry, TaskPaths, StepDetail, Spec, TmEvent } from "../tm-core/types"
-import { parseSpec, serialiseSpec } from "../tm-core/spec"
-import { eventLine } from "../tm-core/events"
+import type { Task, Index, StepDetail, Spec } from "../tm-core/types"
+import { parseSpec } from "../tm-core/spec"
 import {
-  parseTask, parseIndex, serialiseTask, serialiseIndex,
-  taskPaths, indexEntryFrom, upsertIndexEntry,
-  currentFilePath, globalCurrentPath, rootCandidates,
+  parseTask, taskPaths, storePaths, expandHome, rootCandidates,
   parseStepDetail,
 } from "../tm-core/store"
-import { findTask } from "../tm-core/registry"
-import { resolveCurrent, setCurrent } from "../tm-core/current"
-import type { Io } from "../tm-core/registry"
+import { findTask, storedIndex } from "../tm-core/registry"
+import { readSessionPointer } from "../tm-core/current"
 
-export type { Task, Index, IndexEntry, TaskPaths, StepDetail }
-export { taskPaths, indexEntryFrom, upsertIndexEntry }
+export type { Task, Index, StepDetail }
 
 type ReadFn  = (path: string) => Promise<string>
-type WriteFn = (path: string, data: string) => Promise<void>
 type StatFn  = (path: string) => Promise<unknown>
-
-function join(...parts: string[]): string {
-  return parts.join("/").replace(/\/+/g, "/")
-}
-
-function expandTilde(p: string, home: string): string {
-  return p.startsWith("~/") ? home + p.slice(1) : p
-}
-
-function dirname(path: string): string {
-  return path.replace(/\/[^/]+$/, "") || "/"
-}
+type RunFn   = (argv: readonly string[], init: { cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }) => Promise<{ exitCode: number; stdout: string; stderr: string }>
 
 async function safeRead(read: ReadFn, path: string): Promise<string | null> {
   try { return await read(path) } catch { return null }
 }
 
-// ── Index ────────────────────────────────────────────────────────────────────
+// ── The CLI ──────────────────────────────────────────────────────────────────
 
-export async function loadIndex(read: ReadFn, root: string): Promise<Index> {
-  const path = join(root, ".claude", "tasks", "index.json")
-  const raw = await safeRead(read, path)
-  if (!raw) {
-    return { version: 1, project: root.split("/").pop() ?? "unknown", projectRoot: root, tasks: [] }
+// taskId: the task this session holds, so the CLI does not resolve another one
+export async function runTm(
+  run: RunFn, args: readonly string[], o: { cwd: string; sessionId: string; taskId?: string; stdin?: string },
+): Promise<{ ok: boolean; out: string }> {
+  try {
+    const r = await run(["tm", ...args], {
+      cwd: o.cwd, stdin: o.stdin ?? "", timeoutMs: 120_000,
+      env: { CLAUDE_CODE_SESSION_ID: o.sessionId, TM_HOOK_TASK: o.taskId ?? "", TM_ROLE: "" },
+    })
+    return { ok: r.exitCode === 0, out: (r.exitCode === 0 ? r.stdout : r.stderr || r.stdout).trim() }
+  } catch (e) {
+    return { ok: false, out: `could not run tm (is ~/.local/bin on PATH? bash scripts/tm-plugin.sh builds it): ${e}` }
   }
-  return parseIndex(raw) ?? { version: 1, project: "unknown", projectRoot: root, tasks: [] }
 }
 
-export async function saveIndex(write: WriteFn, root: string, idx: Index): Promise<void> {
-  await write(join(root, ".claude", "tasks", "index.json"), serialiseIndex(idx))
+// ── Index and task ───────────────────────────────────────────────────────────
+
+export async function loadIndex(read: ReadFn, home: string): Promise<Index> {
+  return storedIndex(await safeRead(read, storePaths(home).indexJson))
 }
 
-// ── Task ──────────────────────────────────────────────────────────────────────
-
-export async function loadTask(read: ReadFn, root: string, slug: string): Promise<Task | null> {
-  const paths = taskPaths(root, slug)
-  const raw = await safeRead(read, paths.taskMd)
+export async function loadTask(read: ReadFn, home: string, slug: string): Promise<Task | null> {
+  const raw = await safeRead(read, taskPaths(home, slug).taskMd)
   return raw ? parseTask(raw) : null
 }
 
-export async function saveTask(read: ReadFn, write: WriteFn, root: string, task: Task): Promise<void> {
-  await write(taskPaths(root, task.slug).taskMd, serialiseTask(task))
-  const idx = await loadIndex(read, root)
-  await saveIndex(write, root, upsertIndexEntry(idx, indexEntryFrom(task)))
+// The session's own task: no pointer, or a pointer to a finished task, means none
+export async function resolveActiveTask(read: ReadFn, home: string, sessionId?: string | null): Promise<Task | null> {
+  const ref = await readSessionPointer({ read, write: async () => {} }, home, sessionId)
+  if (!ref) return null
+  const r = findTask(await loadIndex(read, home), ref)
+  const task = r.ok ? await loadTask(read, home, r.entry.slug) : null
+  return task && task.status !== "done" ? task : null
 }
-
-export async function activeTask(read: ReadFn, root: string): Promise<Task | null> {
-  const idx = await loadIndex(read, root)
-  const entry = idx.tasks.find(t => t.status === "active")
-  if (!entry) return null
-  return loadTask(read, root, entry.slug)
-}
-
-// ── .current file — resolves which task this session is attached to ───────────
-// Resolution order:
-//   1. <root>/.claude/tasks/.current   (worktree/project-specific)
-//   2. ~/.claude/tasks/.current        (global fallback)
-//   3. first active task in project index
-
-export async function readCurrent(read: ReadFn, root: string): Promise<string | null> {
-  const local = await safeRead(read, currentFilePath(root))
-  if (local?.trim()) return local.trim()
-  return null
-}
-
-export async function writeCurrent(write: WriteFn, root: string, taskId: string): Promise<void> {
-  await write(currentFilePath(root), taskId + "\n")
-}
-
-export async function readGlobalCurrent(read: ReadFn, home: string): Promise<string | null> {
-  const raw = await safeRead(read, globalCurrentPath(home))
-  return raw?.trim() || null
-}
-
-export async function writeGlobalCurrent(write: WriteFn, home: string, taskId: string): Promise<void> {
-  await write(globalCurrentPath(home), taskId + "\n")
-}
-
-// Resolve active task: session pointer → .current (only if the session has no pointer) → global .current → index active
-export async function resolveActiveTask(
-  read: ReadFn, root: string, home: string, dirs: Io["dirs"], sessionId?: string | null,
-): Promise<Task | null> {
-  const resolveRoot = (r: string | undefined) =>
-    r ? expandTilde(r, home) || root : root
-
-  const byRef = async (id: string): Promise<Task | null> => {
-    const idx = await loadIndex(read, root)
-    const entry = idx.tasks.find(t => t.id === id || t.slug === id)
-    if (entry) return loadTask(read, resolveRoot(entry.projectRoot), entry.slug)
-    const r = await findTask({ read, dirs }, home, root, id)
-    return r.ok ? loadTask(read, r.root, r.entry.slug) : null
-  }
-
-  return resolveCurrent<Task>({
-    io: { read, write: async () => {} }, home, sessionId,
-    byId: async (id) => { const t = await byRef(id); return t && t.status !== "done" ? t : null },
-    legacy: async () => {
-      const localId = await readCurrent(read, root)
-      const local = localId ? await byRef(localId) : null
-      if (local) return local
-      const globalId = await readGlobalCurrent(read, home)
-      if (globalId) {
-        const globalIdx = await loadIndex(read, home)
-        const entry = globalIdx.tasks.find(t => t.id === globalId || t.slug === globalId)
-        if (entry) return loadTask(read, resolveRoot(entry.projectRoot), entry.slug)
-      }
-      return null
-    },
-    fallback: () => activeTask(read, root),
-  })
-}
-
-// Write this session's pointer when it has an id, else the shared .current files
-export const setActive = (
-  write: WriteFn, home: string, sessionId: string | null | undefined, taskId: string, legacy: () => Promise<void>,
-) => setCurrent({ io: { read: async () => "", write }, home, sessionId, taskId, legacy })
 
 // ── Step detail ──────────────────────────────────────────────────────────────
 
 export async function loadStepDetail(
-  read: ReadFn, root: string, slug: string, stepN: number,
+  read: ReadFn, home: string, slug: string, stepN: number,
 ): Promise<StepDetail | null> {
-  const raw = await safeRead(read, taskPaths(root, slug).stepDetailMd(stepN))
+  const raw = await safeRead(read, taskPaths(home, slug).stepDetailMd(stepN))
   return raw ? parseStepDetail(raw) : null
-}
-
-export async function appendStepNote(
-  read: ReadFn, write: WriteFn, root: string, slug: string, stepN: number,
-  note: string, ts: string,
-): Promise<void> {
-  const path = taskPaths(root, slug).stepDetailMd(stepN)
-  const existing = await safeRead(read, path) ?? ""
-  const separator = existing.includes("## Notes") ? "" : "\n\n## Notes"
-  await write(path, existing.trimEnd() + `${separator}\n- ${ts}: ${note}\n`)
-}
-
-// All step details of a task, keyed by step number (missing files are left out).
-export async function loadStepDetails(
-  read: ReadFn, root: string, task: Task,
-): Promise<Map<number, StepDetail>> {
-  const out = new Map<number, StepDetail>()
-  for (const s of task.steps) {
-    const d = await loadStepDetail(read, root, task.slug, s.n)
-    if (d) out.set(s.n, d)
-  }
-  return out
-}
-
-// ── Events ────────────────────────────────────────────────────────────────────
-
-// $.fs has no append, so read and rewrite; events.jsonl stays small (one line per change).
-export async function appendEvents(
-  read: ReadFn, write: WriteFn, root: string, slug: string, events: readonly TmEvent[],
-): Promise<void> {
-  if (!events.length) return
-  const path = taskPaths(root, slug).eventsJsonl
-  const existing = await safeRead(read, path) ?? ""
-  await write(path, existing + events.map(eventLine).join(""))
 }
 
 // ── Spec ──────────────────────────────────────────────────────────────────────
 
-export async function loadSpec(read: ReadFn, root: string, slug: string): Promise<Spec | null> {
-  const raw = await safeRead(read, taskPaths(root, slug).specMd)
+export async function loadSpec(read: ReadFn, home: string, slug: string): Promise<Spec | null> {
+  const raw = await safeRead(read, taskPaths(home, slug).specMd)
   return raw ? parseSpec(raw) : null
-}
-
-export async function saveSpec(write: WriteFn, root: string, slug: string, spec: Spec): Promise<void> {
-  await write(taskPaths(root, slug).specMd, serialiseSpec(spec))
-}
-
-// ── Handoff ───────────────────────────────────────────────────────────────────
-
-export async function readHandoff(read: ReadFn, root: string, slug: string): Promise<string | null> {
-  return safeRead(read, taskPaths(root, slug).handoffMd)
-}
-
-export async function writeHandoff(write: WriteFn, root: string, slug: string, content: string): Promise<void> {
-  await write(taskPaths(root, slug).handoffMd, content)
 }
 
 // ── Project root detection ────────────────────────────────────────────────────
 
-// The nearest folder with .claude/tasks or .git, else cwd
-export async function findProjectRoot(stat: StatFn, cwd: string, home: string): Promise<string> {
+// The nearest folder that is a task's project or has .git, else cwd
+export async function findProjectRoot(stat: StatFn, read: ReadFn, cwd: string, home: string): Promise<string> {
+  const known = new Set((await loadIndex(read, home).catch(() => ({ tasks: [] }))).tasks.map(t => expandHome(t.projectRoot, home)))
   for (const dir of rootCandidates(cwd, home)) {
-    for (const marker of [join(dir, ".claude", "tasks"), join(dir, ".git")]) {
-      try { await stat(marker); return dir } catch { /* not at this level */ }
-    }
+    if (known.has(dir)) return dir
+    try { await stat(`${dir}/.git`); return dir } catch { /* not at this level */ }
   }
   return cwd
 }

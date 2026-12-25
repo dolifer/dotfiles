@@ -11,7 +11,7 @@ In a new Codex thread, select the skill from the `$` picker. Codex CLI 0.179.0 s
 - `$tm:tm status` shows the current task. Try `$tm:tm plan TM-007` to propose steps.
 - `$tm:tm-run TM-007` coordinates an approved auto-task. Codex uses `tm run TM-007 --json --max 1` because parallel completions can overwrite each other. Without a worker it can execute one brief inline. Independent review still requires a separate reviewer.
 
-Claude Code and Codex use the same CLI, configuration and `.claude/tasks` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane, context hooks and transcript reports stay in Claude Code.
+Claude Code and Codex use the same CLI, configuration and `~/.tm` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane, context hooks and transcript reports stay in Claude Code.
 
 ## GitHub Copilot
 
@@ -19,7 +19,7 @@ From the dotfiles checkout, run `bash scripts/tm-plugin.sh --copilot-only` with 
 
 Copilot loads the task-management skill for ordinary `tm` requests and `tm-run` for autonomous coordination. The coordinator uses `tm run <id> --json --max 1` and Copilot's native subagent delegation when available. The Claude pane, context hooks and transcript reports remain Claude-specific.
 
-The CLI does not currently use a Copilot session ID, so Copilot sessions share the legacy `.current` task pointer. Avoid attaching different tasks from concurrent Copilot sessions.
+The CLI does not use a Copilot session ID, so a Copilot session holds no current task: name it in every command, with the positional id or `--task <id>`.
 
 ## Claude Code installation
 
@@ -33,9 +33,43 @@ No version bump is needed after a change: Claude Code reads the plugin straight 
 
 The same script builds the `tm` CLI into `~/.local/bin/tm` with Deno (in the Brewfile), so `dot install` keeps both current. `tm help` lists the commands; `tm <command> --help` shows one. Every `/tm-<name>` command also exists as `tm <name>`, for agents (they cannot run slash commands); a test fails if one is missing.
 
-Task ids are unique across folders (`~/.claude/tasks/registry.json` keeps the last one), so `tm show TM-007` or `tm attach TM-007` works from any repo or worktree. Older duplicates resolve to the task here, else the only unfinished one; otherwise `tm` lists them and you name one as `<folder>:TM-001` (`home:TM-001` for the home folder).
+## Task store
 
-Which task is current: each session has its own pointer, `~/.claude/tasks/.sessions/<session id>` (id from `CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`), written by `new`, `attach`, `switch`, `worktree` and `/tm-new`. Two sessions in one repo no longer overwrite each other. Order: the session's pointer; only if it has none, the repo's `.current`, then `~/.claude/tasks/.current`; then the task marked active in the index. A pointer to a missing or done task goes straight to the index. Without a Claude or Codex session id (a plain terminal) the shared `.current` files are written and read as before. The CLI deletes pointers older than 30 days when it writes one.
+All tasks live in one store in your home folder, whatever project they belong to:
+
+```
+~/.tm/
+  tasks/index.json     the one index
+  tasks/<id-slug>/     task.md, spec.md, handoff.md, step-N.md, evidence, events.jsonl, context/, ...
+  config.json          what tm config saves
+  sessions/            each session's current-task pointer
+```
+
+A task remembers its project (`projectRoot`): checks, step commits, `git` and `gh` run there, or in the task's `tm worktree` folder while that exists, never in the store, also when you call `tm` from another folder or worktree. Nothing is written into the project. Ids come from the one index, so `tm show TM-007` or `tm attach TM-007` works anywhere.
+
+Writes are atomic (temp file plus rename) and every read-modify-write holds a lock on `~/.tm/store.lock`. It is an OS lock, so a process that dies releases it. `~/.tm` is its own local git repository with one commit per write command, made with a fixed `tm` identity and without your git config, hooks or signing. tm never adds a remote or pushes; pointers, locks and temp files are not committed. If git fails, tm warns and keeps the change. Claude hooks cannot lock, so they change the store by running the `tm` CLI, which must be on `PATH`. Sandboxed agents (Codex `workspace-write`) need `~/.tm` as a writable root.
+
+Tasks from an older tm, which kept them in `.claude/tasks` inside each folder, are copied in on request:
+
+```
+tm import [<folder>] --dry-run    # report only
+tm import [<folder>]              # <folder> holds .claude/tasks; default: the nearest one
+```
+
+The originals stay untouched and tm no longer reads them. Everything in each task folder is copied; a taken id gets a new one and is reported; running it again adds nothing. Import the home folder to bring its settings too. Current-task pointers are not carried over: `tm attach <id>`.
+
+### Which task is current
+
+The active task belongs to a session, never to a repo, branch or worktree. Sessions in one repo, or in one worktree, each hold their own.
+
+- With a session id (`CLAUDE_CODE_SESSION_ID`, else `CLAUDE_SESSION_ID`, else Codex's) only the pointer `~/.tm/sessions/<session id>` counts. `new`, `attach`, `resume`, `switch`, `worktree` and `/tm-new` write it. No pointer means no task.
+- `--task <id>` names the task of one command, with or without a session. Commands that take a positional id still do.
+- Without a session id (a plain terminal, Copilot) nothing is assumed. At a terminal tm offers a short list of unfinished tasks, this project's first; elsewhere it exits 1 and lists them. `attach` has nothing to attach there.
+- One exception: inside a folder `tm worktree` made, when exactly one unfinished task records it, a command without a session id uses that task and says so on stderr, and a new Claude Code session started there attaches to it.
+- `/clear` gives the session a new id; the plugin carries the task over with `tm attach`. A resumed session keeps its own.
+- Finishing a task (last step done, or status `done` from any command or `tm serve`) removes it from every session's pointer. A session that held it then has no task and says so; read the finished task by id.
+
+The CLI deletes pointers older than 30 days when it writes one. The shared `current` files of older versions are no longer read.
 
 ## Layout
 
@@ -67,9 +101,22 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-done` — marks step complete, writes a handoff doc, advances to next step (guided mode)
 - `/tm-note <text>` — add a note to the active step
 - `/tm-handoff` — write the handoff now, from this conversation (decisions, traps, files touched, next-step prompt). If that gives nothing, the previous handoff stays and gets a `stale:` date; a filled handoff is never replaced by an empty one. `tm handoff` in a terminal has no conversation, so it only does the second part
+- `/tm-checkpoint <line>` — add the line to the task's `log.md` and save a new handoff written from this conversation, in one step
+- `/tm-resume <id>` — start a fresh session on a task: attaches it and gives Claude the output of `tm resume`
 - `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, switch with a handoff
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
 - `/tm-doctor` — read-only health check (see Providers and Orca)
+
+### Checkpoint and resume
+
+A fresh session starts with `tm resume <id>` (or `/tm-resume <id>`).
+
+- `tm checkpoint [<id>] "<line>"` appends one timestamped line to the task's `log.md`. With `--handoff-stdin` it also saves the handoff from stdin, as `tm handoff --from-stdin` does; the same text as before counts as no new handoff. `--as-of <iso>` says when that text began to be written, so that what happened since then still shows up as new (the slash commands pass it). Commits, step closes, questions and failures are already in `events.jsonl`, so they need no line. Checkpoint after a finding or a rejected approach.
+- `tm resume [<id>]` prints the spec's goal, decisions and constraints, the steps, the active step, the handoff and the last log lines. With a session id it also attaches the task (a paused one becomes active, a done one is only printed). Then it says `Handoff is current.` or lists what happened since the handoff: log lines, events, this task's commits, other commits in the checkout, uncommitted files (other tasks' marked), commits not pushed and open steps. It only reads the project: no fetch, no push.
+- A saved handoff gets a snapshot next to it, `handoff.snapshot.json`: its exact time, HEAD, the local branches and the changed files. `tm resume` compares the checkout with it, so dates do not matter: merged older commits, a reset, a `chmod` or an unstaged file all show up. It counts only for the same checkout and an unedited `handoff.md`; else tm goes by the time in `updated:`, and for an older date-only value by the file's time when it is from that day, else the start of the day. It may list too much, never too little.
+- Another task's files do not count as new, unless this task has a step without `owns` or an open step that owns them.
+- The handoff is printed whole; over 20,000 characters only its start and its next step, and tm says so. Secrets are masked in the whole output.
+- `checkpoint`, `handoff` and `resume` warn about a handoff that is too long, keeps dated entries, has no next step, is still the empty template or seems to hold a secret (by line number).
 
 ## Spec and step graph
 
@@ -85,7 +132,7 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 
 `autonomy` decides who closes a step: `guided` (default, you run `/tm-done`), `auto-step` (Claude closes it with evidence, then stops) or `auto-task` (Claude also starts the next ready step). Set it with `/tm-config autonomy <level>`, or per task with `tm spec autonomy <level|default>`; the spec wins.
 
-- `tm next [--json]` lists ready steps (deps done, spec approved, no open questions, no `owns` overlap with a running step) and says why the rest wait.
+- `tm next [--json]` lists ready steps (deps done, spec approved, no open questions, no `owns` overlap with a running step, here or in another task of the same checkout) and says why the rest wait.
 - `tm done [<n>] --evidence <file|->` re-runs the step's checks in the project root and writes `step-N.evidence.md`. A failing check keeps the step open. In auto modes evidence is required, and every acceptance item needs a proof:
 
   ```json
@@ -96,10 +143,21 @@ Steps can carry `deps` (default: the previous step), `owns` (paths it may edit),
 
   `sources` lists what the proofs point at: files (`src/a.ts`, `src/a.ts:12`, `docs/x.md#L3`), logs, code, URLs or artifact links. Local paths must exist under the project root, or the step stays open; URLs are not checked. Any other text file (a log, a script, a screenshot) goes in as a source, not as the evidence itself.
 
-- When the checks pass and the stop line allows commits (`local`, `pr`, `merged`), `tm done` commits the files the step owns as `<task> step <n>: <title>`, so the review gate and the PR see the change. It never pushes. A step without `owns` is left for you to commit. Turn it off with `/tm-config commitSteps false`.
+- When the checks pass and the stop line allows commits (`local`, `pr`, `merged`), `tm done` commits the files the step owns as `<task> step <n>: <title>`, so the review gate and the PR see the change. It never pushes. A step without `owns` is left for you to commit. Turn it off with `/tm-config commitSteps false`. Only those files: whatever else is staged stays staged and uncommitted. A file staged with `git rm --cached` is left for you, because committing it by path would track it again. Changed files the step does not own are listed as not committed (five, then a count).
 
 - A step with `gate: review` or `human` goes to `review` (`?`) after `tm done` in auto modes, and dependents wait until `tm accept [<n>]`.
 - Every status change, spec approval, answer and evidence lands in `events.jsonl` next to `task.md`, one JSON line each.
+
+## Several tasks in one checkout
+
+Tasks can share one repo, branch and worktree. A task's checkout is its `tm worktree` folder while that exists, else its project; two tasks share it when the real path is the same.
+
+- A step waits while a step **in progress** in another task there owns overlapping paths, and `tm next` and `tm run` name that task and step. `tm run` checks and marks steps running under the store lock, so two coordinators cannot start overlapping steps.
+- In progress means `running`, or `active` in a task some session holds (the session ran a tm command in the last 24 hours). Paused, finished and unheld tasks block nobody, except that a `running` step counts whoever holds it until it is closed, failed or its task paused.
+- A running step is never made to wait, and between two active steps the older task goes first, so two tasks cannot wait for each other.
+- A step without `owns` neither blocks nor waits; `tm next` only notes the other work.
+- Step commits take a per-checkout lock and leave out a file another task's step in progress also owns, saying so. When the checks ran next to changes the step does not own, the output and the evidence name the other tasks. Checks take no lock.
+- To get out of a wait, give the task its own checkout: `tm worktree <task-id>`.
 
 ## Coordinator (auto-task)
 
@@ -108,8 +166,8 @@ When `tm run` starts or resumes work in Orca, it names the calling chat or termi
 `/tm-run` makes the session a coordinator: it loops on `tm run --json` and starts each ready step as a parallel `step-worker` subagent, up to `maxParallel` (default 3), until a gate or the stop line. tm decides; the session only carries it out.
 
 - `tm run [<task-id>] [--json]` starts ready steps (marks them `running` and logs a dispatch id like `TM-001-s2-a1` before any worker starts, so a restart never starts a step twice), lists what is in flight, and says why it stops: `gate`, `blocked`, `review`, `pr`, `done` or `plan`. It needs autonomy `auto-task`.
-- `tm brief <n>` prints a self-contained worker brief (spec goal, constraints, decisions, the step, notes from the steps it depends on, answers so far, finish protocol), capped at about 2,000 tokens.
-- Workers run tm as `TM_ROLE=worker tm ...` and finish with `tm done <n> --evidence -`, `tm ask <n> "<question>"` or `tm fail <n> "<reason>"`. A worker can't start `tm run`.
+- `tm brief <n> --task <id>` prints a self-contained worker brief (spec goal, constraints, decisions, the step, notes from the steps it depends on, answers so far, finish protocol), capped at about 2,000 tokens.
+- Workers run tm as `TM_ROLE=worker tm ...` and finish with `tm done <n> --evidence -`, `tm ask <n> "<question>"` or `tm fail <n> "<reason>"`, each with `--task <id>` as the brief prints them: an Orca, Codex or Copilot worker has a session of its own, which holds no task. A worker can't start `tm run`.
 - `tm ask <n> --answer <text>` records the user's answer; the next `tm run` starts the step again with it in the brief. `tm run --retry <n>` puts a failed step back; `tm run --redispatch <n>` hands a running step whose worker is gone to a new one.
 - The stop line is enforced in what `tm run` permits: `local` commits and never pushes, `pr` opens the PR and never merges, `plan` runs no steps.
 
@@ -117,7 +175,7 @@ When `tm run` starts or resumes work in Orca, it names the calling chat or termi
 
 `tm run --via orca` is the same coordinator with [Orca](https://orca.dev) workers instead of subagents (Orca 1.4 or later, in the Brewfile; the app must be running: `orca open`). No Orca account is needed on the Mac.
 
-- One Orca Run per task, one Orca Task per step; each attempt is a new worker on that step's task (`--retry-of` the earlier dispatch). Workers start in the current checkout (`--worktree current`): steps own disjoint paths, and tm's task folder lives there. The task's spec points at `orca-step-<n>.md` in the task folder, which tm rewrites at every dispatch: the brief plus how to report back through Orca.
+- One Orca Run per task, one Orca Task per step; each attempt is a new worker on that step's task (`--retry-of` the earlier dispatch). Workers start in the current checkout (`--worktree current`): steps own disjoint paths, and tm's task folder is in the store. The task's spec points at `orca-step-<n>.md` in the task folder, which tm rewrites at every dispatch: the brief plus how to report back through Orca.
 - The worker runs on the step's route (see Providers and Orca): `--agent`, `--model` and `--effort` come from it.
 - A worker's `tm ask` becomes an Orca decision gate, so the question reaches the Orca phone app. Resolve it there (or `tm ask <n> --answer`), and the step starts again with the answer. Orca opens the gate only once the asking worker has settled, so it can show up a few seconds after the question. From a shell, `orca orchestration gate-resolve` needs `--from` set to the caller terminal in `orca.json`.
 - A step whose worker could not be started goes back to pending; a step tm shows running with no Orca worker for its current attempt is started on the next pass.
@@ -196,7 +254,7 @@ Shows context usage % in the pane. At configurable thresholds:
 
 ## ADHD mode
 
-On by default: every session gets compact, action-first response rules (from `ADHD_RULES` in `hooks/register.tsx`), including skills and agents. Turn off with `/tm-config adhdMode off`; it is saved to `~/.claude/tasks/.tm-config.json` and sticks across sessions. There is no separate skill to invoke. The rules reach the main session, not subagents.
+On by default: every session gets compact, action-first response rules (from `ADHD_RULES` in `hooks/register.tsx`), including skills and agents. Turn off with `/tm-config adhdMode off`; it is saved to `~/.tm/config.json` and sticks across sessions. There is no separate skill to invoke. The rules reach the main session, not subagents.
 
 ## Work rules
 

@@ -19,19 +19,22 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   step:       ["[<task-id>] <n> [--from-stdin]", "show or write one step's detail (kind, agent, model, effort)"],
   plan:       ["[<task-id>] [notes] | [<task-id>] --from-stdin", "print the planning brief, or save the step list"],
   spec:       ["[<task-id>] [show|approve|goal <text>|answer <n> <text>|ask <text>|stop <line>|autonomy <level>]", "read or change the spec"],
-  handoff:    ["", "write the handoff doc for the current step"],
+  handoff:    ["[--from-stdin [--as-of <iso>]]", "write the handoff doc for the current step"],
+  checkpoint: ['[<task-id>] "<line>" [--handoff-stdin [--as-of <iso>]]', "add a line to log.md and, from stdin, save the new handoff (--as-of: when it began to be written)"],
+  resume:     ["[<task-id>]", "everything a fresh session needs, and what changed since the handoff (attaches the session)"],
   config:     ["[<key> <value>]", "show or set settings (providers, routing <kind> <agent> <model> [effort])"],
   doctor:     ["[--json] [--provider <agent>]", "read-only check that tm and its provider routing can run here (exit 1 on a FAIL)"],
   audit:      ["[--session <id>]", "wasteful tool calls in this session"],
   cost:       ["[--session <id>]", "context tokens used by this session"],
   switch:     ["<task-id>", "pause the active task and activate another"],
-  attach:     ["<task-id>", "work on a task from another session or repo"],
-  worktree:   ["<task-id>", "create a git worktree for a task"],
+  attach:     ["<task-id>", "make a task this session's current one"],
+  worktree:   ["<task-id>", "create a git worktree for a task: its checks and commits run there"],
   context:    ['"<note>"', "add a note to the task's context"],
   note:       ['"<note>"', "add a note to the active step"],
   search:     ["<query>", "find tasks by id, title or step text"],
   export:     ["[<task-id>]", "export a task to HTML"],
   review:     ["[<task-id>] [--write]", "answer open review comments"],
+  import:     ["[<folder>] [--dry-run]", "copy tasks from an old per-folder task folder into the store"],
   serve:      ["", "local dashboard on port 7373"],
   token:      ["", "print the serve token"],
   analyse:    ["[<task-id>]", "session efficiency report (also: analyze)"],
@@ -54,7 +57,10 @@ function commandHelp(name: string): string {
 
 function overview(): string {
   const rows = Object.entries(COMMANDS).map(([name, [, what]]) => `  ${name.padEnd(12)}${what}`)
-  return ["tm — task manager", "Usage: tm <command> [args]   (tm help <command> for its arguments)", "", ...rows].join("\n")
+  return ["tm — task manager", "Usage: tm <command> [args]   (tm help <command> for its arguments)", "", ...rows, "",
+    "Which task: each Claude or Codex session holds its own (new, attach, switch, worktree). --task <id>",
+    "names one for a single command. Without a session nothing is assumed: pick from the list, pass --task,",
+    "or run tm inside a tm worktree that only one open task uses."].join("\n")
 }
 
 // The help to print for these CLI args, or null when they ask for no help.

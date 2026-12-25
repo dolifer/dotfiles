@@ -3,7 +3,7 @@
 //
 // Each test simulates what a skill does (or what it instructs the agent to do)
 // and verifies the outcome on disk. Tests use a temp project root so they never
-// touch the real .claude/tasks directory.
+// touch the real ~/.tm store.
 //
 // Test groups:
 //   [create]  tm-create skill  → tm new --from-stdin → task created correctly
@@ -30,7 +30,7 @@ import { parseSpec, specState } from "./spec.ts"
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-// The CLI reads ~/.claude/tasks (config, global index). Point HOME at a scratch folder so a
+// The CLI keeps its store in ~/.tm. Point HOME at a scratch folder so a
 // developer's own settings (e.g. autonomy auto-step) never change test results, and keep
 // DENO_DIR on the real cache so dependencies are not downloaded again.
 const REAL_HOME = Deno.env.get("HOME") ?? "/tmp"
@@ -41,7 +41,8 @@ const TEST_HOME = Deno.makeTempDirSync({ prefix: "tm-home-" })
 function tmEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
     ...Deno.env.toObject(), HOME: TEST_HOME, DENO_DIR,
-    CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "",
+    // one session for the whole test unless it says otherwise: the current task belongs to a session
+    CLAUDE_SESSION_ID: "s", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "",
     ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "", ORCA_CLI_COMMAND: "", CLAUDE_CODE_REMOTE: "",
     ...extra,
   }
@@ -51,17 +52,9 @@ async function tmpDir(): Promise<string> {
   return await Deno.makeTempDir({ prefix: "tm-skill-test-" })
 }
 
-async function initProject(root: string): Promise<void> {
-  // ids are unique across folders: forget earlier tests so each project starts at TM-001
-  await Deno.remove(`${TEST_HOME}/.claude/tasks/registry.json`).catch(() => {})
-  await Deno.mkdir(`${root}/.claude/tasks`, { recursive: true })
-  const idx: Index = {
-    version: 1,
-    project: "test-project",
-    projectRoot: root,
-    tasks: [],
-  }
-  await Deno.writeTextFile(`${root}/.claude/tasks/index.json`, serialiseIndex(idx))
+async function initProject(_root: string): Promise<void> {
+  // one store for every project: forget earlier tests so each starts at TM-001
+  await Deno.remove(`${TEST_HOME}/.tm`, { recursive: true }).catch(() => {})
 }
 
 async function runTm(root: string, sessionId = "test-session-abc", ...args: string[]): Promise<{ code: number; out: string; err: string }> {
@@ -97,7 +90,7 @@ async function runTmStdin(root: string, stdin: string, ...args: string[]): Promi
       new URL("../../tm.ts", import.meta.url).pathname, ...args,
     ],
     stdin: "piped", stdout: "piped", stderr: "piped",
-    env: tmEnv({ CLAUDE_SESSION_ID: "test-session-plan" }), cwd: root,
+    env: tmEnv(), cwd: root,
   }).spawn()
   const w = proc.stdin.getWriter()
   await w.write(new TextEncoder().encode(stdin))
@@ -111,8 +104,8 @@ Deno.test("[plan] tm plan --from-stdin writes the approved plan onto an existing
   await initProject(root)
   const made = await runTmStdin(root, JSON.stringify({ title: "Help", steps: ["Placeholder", "Old step two"] }), "new", "--from-stdin")
   assertEquals(made.code, 0, made.err)
-  const entry = parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))!.tasks[0]
-  const dir = `${root}/.claude/tasks/${entry.slug}`
+  const entry = parseIndex(await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/index.json`))!.tasks[0]
+  const dir = `${TEST_HOME}/.tm/tasks/${entry.slug}`
   await Deno.writeTextFile(`${dir}/step-2.md`, "stale detail")
 
   const plan = {
@@ -126,7 +119,7 @@ Deno.test("[plan] tm plan --from-stdin writes the approved plan onto an existing
 
   const task = parseTask(await Deno.readTextFile(`${dir}/task.md`))!
   assertEquals(task.steps.map(s => s.title), ["Write help", "Ship it"])
-  assertEquals(parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))!.tasks[0].totalSteps, 2)
+  assertEquals(parseIndex(await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/index.json`))!.tasks[0].totalSteps, 2)
   assertStringIncludes(await Deno.readTextFile(`${dir}/step-1.md`), "help.ts")
   assertEquals(await Deno.stat(`${dir}/step-2.md`).then(() => true, () => false), false, "plain-string step drops the old detail")
   const spec = await Deno.readTextFile(`${dir}/spec.md`)
@@ -180,14 +173,14 @@ Deno.test("[create] creates task from JSON stdin", async () => {
   assertStringIncludes(out, "Build auth flow")
 
   // verify task.md written
-  const idx = parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))
+  const idx = parseIndex(await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/index.json`))
   assertEquals(idx?.tasks.length, 1)
   const entry = idx!.tasks[0]
   assertMatch(entry.id, /TM-\d+/)
   assertEquals(entry.title, "Build auth flow")
   assertEquals(entry.totalSteps, 3)
 
-  const taskMd = await Deno.readTextFile(`${root}/.claude/tasks/${entry.slug}/task.md`)
+  const taskMd = await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/${entry.slug}/task.md`)
   const task = parseTask(taskMd)
   assertEquals(task?.steps.length, 3)
   assertEquals(task?.steps[0].title, "Design token schema")
@@ -195,7 +188,7 @@ Deno.test("[create] creates task from JSON stdin", async () => {
   assertEquals(task?.steps[1].status, "pending")
 
   // rich step-2.md should exist
-  const step2 = `${root}/.claude/tasks/${entry.slug}/step-2.md`
+  const step2 = `${TEST_HOME}/.tm/tasks/${entry.slug}/step-2.md`
   assertEquals(await exists(step2), true, "step-2.md not written for rich step")
 
   await Deno.remove(root, { recursive: true })
@@ -257,9 +250,9 @@ Deno.test("[create] skill: batch edits — tm new then tm done in one session", 
   assertEquals(c2, 0, `tm done failed: ${err}`)
 
   // sessions.json should have exactly one entry for test-session-batch
-  const idx = parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))!
+  const idx = parseIndex(await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/index.json`))!
   const entry = idx.tasks[0]
-  const logPath = sessionLogPath(`${root}/.claude/tasks/${entry.slug}`)
+  const logPath = sessionLogPath(`${TEST_HOME}/.tm/tasks/${entry.slug}`)
   const logRaw = await Deno.readTextFile(logPath)
   const log = parseSessionLog(logRaw)
   assertEquals(log?.sessions.length, 1, "should have exactly one session entry (new+done merged)")
@@ -541,7 +534,7 @@ Deno.test("[create] step-size: more than 10 steps should still create (CLI has n
   const { code } = await p.output()
   assertEquals(code, 0, "CLI accepts >10 steps — size enforcement is in the skill")
 
-  const idx = parseIndex(await Deno.readTextFile(`${root}/.claude/tasks/index.json`))!
+  const idx = parseIndex(await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/index.json`))!
   assertEquals(idx.tasks[0].totalSteps, 11)
   await Deno.remove(root, { recursive: true })
 })
@@ -580,7 +573,7 @@ Deno.test("[spec] tm new writes spec.md; answering renumbers; approve waits for 
   await w.close()
   assertEquals((await p.output()).code, 0)
 
-  const specPath = `${root}/.claude/tasks/TM-001-spec-via-cli/spec.md`
+  const specPath = `${TEST_HOME}/.tm/tasks/TM-001-spec-via-cli/spec.md`
   let spec = parseSpec(await Deno.readTextFile(specPath))!
   assertEquals([spec.goal, spec.stopLine, spec.openQuestions.length], ["Goal from the body", "pr", 2])
 
@@ -643,7 +636,7 @@ Deno.test("[auto-step] evidence, failing checks, acceptance proofs and review ga
   assertStringIncludes(gated.out, "waits for review")
   assertEquals((await tm("accept")).code, 0)
 
-  const dir = `${root}/.claude/tasks/TM-001-auto-step`
+  const dir = `${TEST_HOME}/.tm/tasks/TM-001-auto-step`
   const t = parseTask(await Deno.readTextFile(`${dir}/task.md`))!
   assertEquals([t.status, t.steps.map(s => s.status)], ["done", ["done", "done"]])
   assertStringIncludes(await Deno.readTextFile(`${dir}/step-1.evidence.md`), "passed: true")
@@ -763,7 +756,7 @@ Deno.test("[run] a two-step task runs to stop line local; restarts start nothing
   assertEquals(end.stop.kind, "done")
   assertStringIncludes(end.stop.reason, "never push")
 
-  const events = (await Deno.readTextFile(`${root}/.claude/tasks/TM-001-run-sample/events.jsonl`)).trim().split("\n").map(l => JSON.parse(l))
+  const events = (await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/TM-001-run-sample/events.jsonl`)).trim().split("\n").map(l => JSON.parse(l))
   assertEquals(events.filter(e => e.type === "run.dispatch").length, 3)
   await Deno.remove(root, { recursive: true })
 })
@@ -821,7 +814,7 @@ Deno.test("[commit] tm done commits the step's owned files; other changes stay; 
   assertEquals((await g("show", "--name-only", "--format=", "HEAD")).trim(), "src/a.txt")
   assertEquals((await g("status", "--porcelain")).trim().split("\n").sort(), ["?? b.txt", "?? notes.txt"])
 
-  const events = (await Deno.readTextFile(`${root}/.claude/tasks/TM-001-commits/events.jsonl`)).trim().split("\n").map(l => JSON.parse(l))
+  const events = (await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/TM-001-commits/events.jsonl`)).trim().split("\n").map(l => JSON.parse(l))
   assertEquals(events.filter(e => e.type === "step.commit").map(e => e.step), [1])
 
   // a cited source that does not exist keeps the step open; YAML evidence is read
@@ -835,7 +828,7 @@ Deno.test("[commit] tm done commits the step's owned files; other changes stay; 
   assertEquals(done2.code, 0, done2.err)
   assertStringIncludes(done2.out, "no commit: stop line plan")
   assertEquals((await g("rev-list", "--count", "HEAD")).trim(), "2")
-  assertStringIncludes(await Deno.readTextFile(`${root}/.claude/tasks/TM-001-commits/step-2.evidence.md`), "## Sources\n- b.txt:1")
+  assertStringIncludes(await Deno.readTextFile(`${TEST_HOME}/.tm/tasks/TM-001-commits/step-2.evidence.md`), "## Sources\n- b.txt:1")
   await Deno.remove(root, { recursive: true })
 })
 
@@ -892,13 +885,14 @@ Deno.test("[review] stop line pr waits for a read-only review; blocking findings
   assertEquals(blocked.code, 1)
   assertStringIncludes(blocked.out, "step 1 reopened")
   assertStringIncludes(blocked.err, "discarded")
-  const again = JSON.parse((await tm("run", "--json")).out)
+  // finishing released the task from the session: the reopened step is reached by name
+  const again = JSON.parse((await tm("run", "TM-001", "--json")).out)
   assertEquals(again.dispatch.map((d: { id: string }) => d.id), ["TM-001-s1-a2"])
-  assertStringIncludes((await tm("brief", "1")).out, "subtracts instead of adding")
+  assertStringIncludes((await tm("brief", "1", "--task", "TM-001")).out, "subtracts instead of adding")
 
   await Deno.writeTextFile(`${root}/add.sh`, "echo $(( $1 + $2 ))\n")
   await g("commit", "-qam", "fix")
-  assertEquals((await tmIn("{}", "done", "1", "--evidence", "-")).code, 0)
+  assertEquals((await tmIn("{}", "done", "1", "--evidence", "-", "--task", "TM-001")).code, 0)
   assertEquals(JSON.parse((await tm("run", "TM-001", "--json")).out).stop.kind, "review", "new head needs a new review")
   assertEquals((await tmIn("{\"findings\":[]}", "reviewer", "verdict", "TM-001", "-")).code, 0)
   const reviewed = JSON.parse((await tm("run", "TM-001", "--json")).out)
@@ -949,7 +943,7 @@ Deno.test("[orca] tm run --via orca: workers, reconnect, questions as gates, fai
   const tm = (...a: string[]) => run("", {}, ...a)
   const worker = (input: string, ...a: string[]) => run(input, { TM_ROLE: "worker" }, ...a)
   const log = async () => (await Deno.readTextFile(`${fakeDir}/log`)).trim().split("\n")
-  const dir = `${root}/.claude/tasks/TM-001-orca-sample`
+  const dir = `${TEST_HOME}/.tm/tasks/TM-001-orca-sample`
   const orcaState = async () => JSON.parse(await Deno.readTextFile(`${dir}/orca.json`))
 
   assertEquals((await run(JSON.stringify({
