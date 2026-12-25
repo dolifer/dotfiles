@@ -57,11 +57,13 @@ export default function Panel() {
             columns={[
               { key: 'step', label: 'Step' },
               { key: 'status', label: 'Status' },
-              { key: 'time', label: 'Time' }
+              { key: 'time', label: 'Time' },
+              { key: 'retries', label: 'Retries' },
+              { key: 'route', label: 'Runs on' }
             ]}
             rows={t.steps.map((s) => ({
               key: String(s.n),
-              cells: { step: `${s.n}. ${s.title}`, status: s.status, time: duration(s.ms) }
+              cells: { step: `${s.n}. ${s.title}`, status: s.status, time: duration(s.ms), retries: String(s.retries), route: s.route ?? '-' }
             }))}
           />
         </Stack>

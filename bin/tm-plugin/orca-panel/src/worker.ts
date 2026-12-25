@@ -29,9 +29,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('tasks.get', async () => {
     try {
       const all = (await tm(['list', '--json'])) as { id: string; status: string }[]
-      const open = all.filter((t) => t.status === 'active').slice(0, 10)
-      const tasks = await Promise.all(open.map((t) => tm(['stats', t.id, '--json'])))
-      return { tasks: tasks as never }
+      // tm keeps the most recently saved task last
+      const open = all.filter((t) => t.status === 'active').slice(-10).reverse()
+      const read = await Promise.allSettled(open.map((t) => tm(['stats', t.id, '--json'])))
+      // one unreadable task must not hide the others
+      const tasks = read.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+      const failed = read.find((r) => r.status === 'rejected')
+      return { tasks: tasks as never, ...(failed ? { error: (failed.reason as Error).message } : {}) }
     } catch (error) {
       return { tasks: [], error: (error as Error).message }
     }
