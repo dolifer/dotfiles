@@ -26,12 +26,14 @@ fi
 mkdir -p "$HOME/.local/bin"
 # tm ships as sources, so its version is worked out here: GitVersion reads the tags and commit messages (GitVersion.yml)
 COMMIT="$(git -C "$DOTFILES" rev-parse --short=12 HEAD)"
-SEMVER=""
+SEMVER="not installed (brew install gitversion)"
 if command -v gitversion > /dev/null 2>&1; then
-  SEMVER="$(DO_NOT_TRACK=1 gitversion "$DOTFILES" --no-fetch --no-cache --output json --show-variable SemVer 2>/dev/null)" || SEMVER=""
+  # Without DOTNET_ROOT, Homebrew's gitversion uses the .NET it was built for, not one set in the shell
+  SEMVER="$(env -u DOTNET_ROOT -u DOTNET_ROOT_ARM64 -u DOTNET_ROOT_X64 DO_NOT_TRACK=1 \
+    gitversion "$DOTFILES" --no-fetch --no-cache --output json --show-variable SemVer 2>&1)" || SEMVER="failed: $SEMVER"
 fi
 if [[ ! $SEMVER =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-  echo "GitVersion is missing or failed, using git describe for the version (brew install gitversion)" >&2
+  echo "Version taken from git describe, because GitVersion ${SEMVER:0:300}" >&2
   SEMVER="$(git -C "$DOTFILES" describe --tags --match 'v[0-9]*' HEAD 2>/dev/null || echo v0.0.0)"
   SEMVER="${SEMVER#v}"
 fi

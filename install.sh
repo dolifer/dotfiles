@@ -24,7 +24,7 @@ info()    { echo -e "  ${CYAN}💡${RESET} ${*}"; }
 indent()  { sed 's/^/  /' ; }
 
 # --- Progress ---
-TOTAL_STEPS=8
+TOTAL_STEPS=9
 CURRENT_STEP=0
 RESULTS=()
 START_TIME=$(date +%s)
