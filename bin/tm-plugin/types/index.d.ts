@@ -14,6 +14,14 @@ declare module 'claude-code' {
       healthBlocked:      boolean
       healthDeferredOnce: boolean
       paneOpen:           boolean
+      stats:              {
+        task: string; title: string; total: number; done: number
+        blocked: number; failed: number; retries: number; ms: number | null
+        steps: readonly {
+          n: number; title: string; ms: number | null; retries: number; route?: string
+          status: "pending" | "active" | "done" | "skipped" | "running" | "review" | "blocked" | "failed"
+        }[]
+      } | null
       config:             {
         adhdMode:           string
         warnAt:             number

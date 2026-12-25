@@ -17,6 +17,8 @@ import { PLAN_SYSTEM, planRequest } from "../tm-core/plan"
 import { findTask } from "../tm-core/registry"
 import { worktreeTask } from "../tm-core/current"
 import { handoffPrompt } from "../tm-core/handoff"
+import { formatDuration, MARKS } from "../tm-core/stats"
+import type { TaskStats } from "../tm-core/stats"
 import type { Task, StepDetail, Spec, Autonomy } from "../tm-core/types"
 
 // ── State atoms ───────────────────────────────────────────────────────────────
@@ -32,6 +34,7 @@ const hereRootAtom    = atom({ plugin: "tm", key: "hereRoot" } as const,        
 const contextPct      = atom({ plugin: "tm", key: "contextPct" } as const,      0)
 const healthBlocked   = atom({ plugin: "tm", key: "healthBlocked" } as const,   false)
 const healthDeferred  = atom({ plugin: "tm", key: "healthDeferredOnce" } as const, false)
+const statsAtom       = atom({ plugin: "tm", key: "stats" } as const,           null as TaskStats | null)
 const paneOpen        = atom({ plugin: "tm", key: "paneOpen" } as const,        false)
 
 // ── ADHD rules ────────────────────────────────────────────────────────────────
@@ -172,6 +175,19 @@ async function showTask($: EngineInterface, task: Task | null) {
   update($, activeStepN,     () => task?.activeStep ?? 0)
   update($, totalStepsN,     () => task?.steps.length ?? 0)
   update($, stepTitle,       () => task?.steps.find(s => s.n === task.activeStep)?.title ?? "")
+  if (task) await loadStats($, task.id)
+  else update($, statsAtom, () => null)
+}
+
+// Numbers for the pane; an installed tm without `stats` leaves the pane without them
+async function loadStats($: EngineInterface, id: string) {
+  let stats: TaskStats | null = null
+  try {
+    const r = await tm($, ["stats", id, "--json"], await read($, hereRootAtom))
+    const parsed = r.ok ? JSON.parse(r.out) : null
+    if (Array.isArray(parsed?.steps)) stats = parsed
+  } catch { /* no stats */ }
+  update($, statsAtom, () => stats)
 }
 
 // The session's pointer decides: another session may have finished the task, or this one attached another
@@ -328,6 +344,7 @@ async function runDone($: EngineInterface): Promise<Reply> {
   const { written, asOf } = await forkHandoff($, id, slug, stepN, true)
   const done = await tm($, ["done", "--handoff-stdin", "--as-of", asOf], await read($, hereRootAtom), id, written)
   if (!done.ok) return { text: done.out }
+  await loadStats($, id)
   const handoff = done.out.split("\n")[0]
   const updated = await loadTask((p) => $.fs.read(p), home, slug)
   if (!updated) return { text: done.out }
@@ -778,16 +795,37 @@ export const register: Register = (on, options) => {
     const { blockAt, proposeAt, warnAt } = await read($, configAtom)
 
     const ctxColor = pct >= blockAt ? "red" : pct >= proposeAt ? "yellow" : pct >= warnAt ? "yellow" : "green"
-    const filled = total ? Math.round((step / total) * 10) : 0
+    const saved = await read($, statsAtom)
+    const stats = saved?.task === id ? saved : null
+    const count = stats?.done ?? step
+    const filled = total ? Math.round((count / total) * 10) : 0
     const bar = "█".repeat(filled) + "░".repeat(10 - filled)
+    const totals = stats ? [
+      `${formatDuration(stats.ms)} total`,
+      ...(stats.blocked ? [`${stats.blocked} blocked`] : []),
+      ...(stats.failed ? [`${stats.failed} failed`] : []),
+      ...(stats.retries ? [`${stats.retries} retries`] : []),
+    ].join(" · ") : ""
 
     return (
       <Box flexDirection="column" padding={1} gap={1}>
         {id ? (
           <Box flexDirection="column" gap={1}>
             <Box gap={1}><Text bold>{id}</Text><Text dimColor>{title}</Text></Box>
-            <Box gap={1}><Text color="cyan">{bar}</Text><Text dimColor>{step}/{total}</Text></Box>
-            <Text dimColor>{stitle}</Text>
+            <Box gap={1}><Text color="cyan">{bar}</Text><Text dimColor>{count}/{total}{stats ? " done" : ""}</Text></Box>
+            {stats ? (
+              <Box flexDirection="column">
+                {stats.steps.map(x => (
+                  <Box key={`step-${x.n}`} gap={1}>
+                    <Text dimColor={x.status === "pending"}>{MARKS[x.status]} {x.n}. {x.title}</Text>
+                    <Text dimColor>{formatDuration(x.ms)}{x.retries ? ` · retries ${x.retries}` : ""}{x.route ? ` · planned ${x.route}` : ""}</Text>
+                  </Box>
+                ))}
+                <Text dimColor>{totals}</Text>
+              </Box>
+            ) : (
+              <Text dimColor>{stitle}</Text>
+            )}
             <Box gap={1}>
               <Text dimColor>ctx</Text>
               <Text color={ctxColor}>{pct}%</Text>
