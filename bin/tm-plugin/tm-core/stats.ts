@@ -25,10 +25,10 @@ export type TaskStats = {
 
 const working = (s: StepStatus | undefined) => s === "active" || s === "running"
 
-function stepMs(n: number, events: readonly TmEvent[], now: number): number | null {
+function stepMs(n: number, status: StepStatus, events: readonly TmEvent[], now: number): number | null {
   // step 1 is active from creation, and no step.status event says so
   let since: number | undefined
-  if (n === 1) {
+  if (n === 1 && (working(status) || events.some(e => e.type === "step.status" && e.step === 1))) {
     const created = events.find(e => e.type === "task.created")
     if (created) since = Date.parse(created.ts)
   }
@@ -67,8 +67,7 @@ export function taskStats(
       n: s.n,
       title: s.title,
       status: s.status,
-      // a step that never started has spent no time, whatever the log holds
-      ms: s.status === "pending" ? null : stepMs(s.n, events, now),
+      ms: stepMs(s.n, s.status, events, now),
       retries: Math.max(0, ...attempts.map(a => a - 1)),
       ...(route ? { route } : {}),
     }

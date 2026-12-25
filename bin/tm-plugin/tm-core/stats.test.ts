@@ -31,6 +31,12 @@ Deno.test("taskStats: retries, blocked and failed", () => {
   assertEquals([s.retries, s.failed, s.blocked, s.ms], [1, 1, 1, null])
 })
 
+Deno.test("taskStats: a step back to pending keeps its time; one never started has none", () => {
+  const events = [created, status(30, 1, "failed"), status(31, 1, "pending")]
+  assertEquals(taskStats(task("pending"), events, now).steps[0].ms, 30 * 60_000)
+  assertEquals(taskStats(task("pending"), [created], now).steps[0].ms, null)
+})
+
 Deno.test("formatDuration and formatStats", () => {
   assertEquals([null, 30_000, 5 * 60_000, 65 * 60_000, 25 * 3_600_000].map(formatDuration), ["-", "<1m", "5m", "1h 5m", "1d 1h"])
   const out = formatStats(taskStats(task("active"), [created], now, new Map([[1, "claude opus"]])))
