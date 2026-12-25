@@ -494,6 +494,7 @@ export const register: Register = (on, options) => {
     const { written, asOf } = await forkHandoff($, id, slug, stepN, true)
     const done = await tm($, ["done", "--handoff-stdin", "--as-of", asOf], await read($, hereRootAtom), id, written)
     if (!done.ok) return { text: done.out }
+    await loadStats($, id)
     const handoff = done.out.split("\n")[0]
     const updated = await loadTask((p) => $.fs.read(p), home, slug)
     if (!updated) return { text: done.out }
