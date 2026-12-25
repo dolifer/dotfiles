@@ -146,15 +146,6 @@ async function tm($: EngineInterface, args: readonly string[], cwd: string, task
   return runTm((argv, init) => $.process.run(argv, init), args, { cwd, sessionId: await sessionId($), taskId, stdin })
 }
 
-// Orca's /clear starts a new Claude Code process; only the chat's id stays. The CLI links the chat to this session
-// and gives a fresh one the task of the session before. A Claude started by a session inherits the id but is not the chat.
-async function followChat($: EngineInterface, sid: string, cwd: string, fresh: boolean): Promise<void> {
-  const chat = (await $.env.get("ORCA_AGENT_SESSION_ID")) ?? ""
-  if (!chat || !sid || (await $.env.get("CLAUDE_CODE_CHILD_SESSION"))) return
-  const r = await runTm((argv, init) => $.process.run(argv, init), ["attach", "--chat", chat, ...(fresh ? ["--fresh"] : [])], { cwd, sessionId: sid })
-  if (!r.ok) await $.ui.toast(`this chat's task was not carried over: ${r.out}`, { place: "bar", key: "tm-active" })
-}
-
 // The fork sees this conversation, so it can say what was decided; a failed one never costs the old handoff.
 // It knows nothing of what happens while it writes, so the handoff's time (asOf) is taken before.
 async function forkHandoff($: EngineInterface, id: string, slug: string, stepN: number, isClosing = false): Promise<{ written: string; asOf: string }> {
@@ -209,6 +200,21 @@ async function loadConfig(read: (p: string) => Promise<string>, home: string): P
   } catch { return {} }
 }
 
+// Attaches the task to this session. text is for the person, context for the model
+async function resumeTask($: EngineInterface, target: string): Promise<{ ok: boolean; text: string; context: string }> {
+  const r = await tm($, ["resume", "--", target], await read($, hereRootAtom))
+  if (!r.ok) return { ok: false, text: r.out, context: "" }
+  await refresh($)
+  // the CLI's first three lines: the task, whether this session now holds it, and the handoff's state
+  const [head = "", status = "", state = ""] = r.out.split("\n")
+  const behind = state !== "Handoff state: current"
+  return {
+    ok: true,
+    text: `${head.replace(/^# /, "")}\n${status}\n${behind ? "The handoff is behind: see the digest Claude got." : "Handoff is current."}`,
+    context: `The user resumed a tm task. \`tm resume\` printed:\n\n${r.out}\n\nAct on an ACTION line if there is one, then wait for the user's next message.`,
+  }
+}
+
 // Folder and settings. Needed again after a /clear: the engine empties the plugin's state
 async function setUp($: EngineInterface, seed: TmConfig): Promise<{ cwd: string; home: string }> {
   const cwd  = await $.session.cwd()
@@ -226,7 +232,7 @@ export const register: Register = (on, options) => {
 
   // plugin.json userConfig seeds defaults; ~/.tm/config.json (written by /tm-config) overrides them
   const seed = configFromPluginOptions(options)
-  let lastSession = ""  // the session this process ran before a /clear or fork; plugin state does not survive those
+  let lastSession = ""  // the session this process ran last: a fork starts from it
 
   // ── session.start ─────────────────────────────────────────────────────────
 
@@ -235,7 +241,6 @@ export const register: Register = (on, options) => {
     const sid = await sessionId($)
     lastSession = sid
     const fresh = !(await $.session.turns().catch(() => 0))
-    await followChat($, sid, cwd, fresh)
     let task = await resolveActiveTask((p) => $.fs.read(p), home, sid)
     // a new session in a `tm worktree` folder starts on its task; a resumed one keeps what it had
     if (!task && sid && fresh) {
@@ -265,8 +270,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "tm-checkpoint", description: "Save a log line and a handoff from this conversation — /tm-checkpoint <line>" })
     await $.command.register({ name: "tm-resume",  description: "Attach a task and load what a fresh session needs — /tm-resume <id>" })
     await $.command.register({ name: "tm-attach",  description: "Attach this session to a task — /tm-attach <id>" })
-    await $.command.register({ name: "tm-clear",   description: "Start empty: clear the conversation and let go of the task, which stays open" })
-    await $.command.register({ name: "tm-switch",  description: "Switch active task (writes handoff, compacts session)" })
+    await $.command.register({ name: "tm-switch",  description: "Switch task: save the handoff, clear the conversation, resume the other task here — /tm-switch <id>" })
     await $.command.register({ name: "tm-plan",    description: "Propose steps and open questions for the active task (Sonnet)" })
     await $.command.register({ name: "tm-audit",   description: "Show session audit findings" })
     await $.command.register({ name: "tm-cost",    description: "Show token/cost breakdown" })
@@ -538,17 +542,9 @@ export const register: Register = (on, options) => {
     await refresh($)
     const target = e.args?.trim() || await read($, activeTaskId)
     if (!target) return { text: "Usage: /tm-resume <task-id>" }
-    const r = await tm($, ["resume", "--", target], await read($, hereRootAtom))
-    if (!r.ok) return { text: `Not resumed: ${r.out}` }
-    await refresh($)
-    // the CLI's first three lines: the task, whether this session now holds it, and the handoff's state
-    const [head = "", status = "", state = ""] = r.out.split("\n")
-    const behind = state !== "Handoff state: current"
-    return {
-      text: `${head.replace(/^# /, "")}\n${status}\n${behind ? "The handoff is behind: see the digest Claude got." : "Handoff is current."}`,
-      isTextDisplayOnly: true,
-      context: [`The user ran /tm-resume. \`tm resume\` printed:\n\n${r.out}\n\nAct on an ACTION line if there is one, then wait for the user's next message.`],
-    }
+    const r = await resumeTask($, target)
+    if (!r.ok) return { text: `Not resumed: ${r.text}` }
+    return { text: r.text, isTextDisplayOnly: true, context: [r.context] }
   })
 
   // ── /tm switch ───────────────────────────────────────────────────────────
@@ -558,7 +554,6 @@ export const register: Register = (on, options) => {
     const targetId = e.args?.trim()
     if (!targetId) return { text: "Usage: /tm-switch <task-id>" }
 
-    const root = await read($, projectRootAtom)
     const home = await homeDir($)
     const found = findTask(await loadIndex((p) => $.fs.read(p), home), targetId)
     if (!found.ok) return { text: found.error ?? `Task not found: ${targetId}. Run /tm-list to see tasks.` }
@@ -566,6 +561,7 @@ export const register: Register = (on, options) => {
 
     const currentId = await read($, activeTaskId)
     if (currentId === entry.id) return { text: `${entry.id} is already active.` }
+    if ((await loadTask((p) => $.fs.read(p), home, entry.slug))?.status === "done") return { text: `${entry.id} is done and cannot be switched to; read it with tm show ${entry.id}` }
 
     // Write handoff for current task
     let handoff = "No handoff written"
@@ -579,33 +575,20 @@ export const register: Register = (on, options) => {
       }
     }
 
-    // attach, not switch: that one would write a second handoff over the one just written
-    const attached = await tm($, ["attach", entry.id], await read($, hereRootAtom))
-    if (!attached.ok) return { text: `${attached.out}\nStill on ${currentId || "no task"}.` }
-
-    // Compact session with task context as instruction
-    await $.session.compact({
-      instructions: `Switching to task ${entry.id}: ${entry.title}. Step ${entry.activeStep}/${entry.totalSteps} is active. Read ${taskPaths(home, entry.slug).taskMd} and handoff.md to resume.`,
-    })
-
-    // Show the new task straight away
-    await refresh($)
-
-    return { text: `Switched to ${entry.id}: ${entry.title}\n${handoff}. Session compacted.\nStep ${entry.activeStep}/${entry.totalSteps} active.` }
-  })
-
-  // ── /tm clear: /clear keeps the task, this lets go of it first ────────────
-
-  on("command.run", { command: "tm-clear" }, async ($) => {
-    const r = await tm($, ["clear"], await read($, hereRootAtom))
-    if (!r.ok) return { text: `${r.out}\nNothing was cleared.` }
-    await showTask($, null)
-    // /clear waits for the turn this command holds, so it runs once the reply is out
+    // /clear waits for the turn this command holds, so it runs once the reply is out. It drops the task; then the new
+    // one is resumed. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
+    // A failed clear leaves the session on its old task.
     $.clock.after(0, () => {
-      void $.command.run({ command: "clear" }).catch((e: unknown) =>
-        $.ui.toast(`the conversation was not cleared (${e instanceof Error ? e.message : e}). Run /clear`, { place: "bar", key: "tm-active" }))
+      void (async () => {
+        await $.command.run({ command: "clear" })
+        const r = await resumeTask($, entry.id)
+        if (!r.ok) throw new Error(r.text)
+        await $.session.append({ message: { type: "user", content: [{ type: "text", text: r.context }] } })
+        await $.session.append({ message: { type: "system", content: [{ type: "text", text: r.text }] } })
+      })().catch((err: unknown) =>
+        $.ui.toast(`switch to ${entry.id} failed: ${err instanceof Error ? err.message : err}. Run /clear, then /tm-resume ${entry.id}`, { place: "bar", key: "tm-active" }))
     })
-    return { text: r.out.replace("tm resume", "/tm-resume") }
+    return { text: `${currentId ? `${currentId}: ${handoff}\n` : ""}Switching to ${entry.id}: ${entry.title}. The conversation is cleared, then the task is resumed here.` }
   })
 
   // ── /tm attach ───────────────────────────────────────────────────────────
@@ -813,21 +796,21 @@ export const register: Register = (on, options) => {
     )
   })
 
-  // ── /clear and /resume: the session id changes, and no session.start follows ──
+  // ── The conversation changed in this process, and no session.start follows ──
 
   on("classic.SessionStart", async ($, e, next) => {
     const result = await next(e)
-    if (e.source !== "clear" && e.source !== "resume" && e.source !== "fork") return result
-    // /clear and a fork keep the task: the CLI points the new id at it. A resumed session has its own pointer.
-    const old = e.source === "resume" ? "" : lastSession
+    if (e.source === "startup") return result
+    const old = lastSession
     lastSession = e.session_id
-    const { home } = await setUp($, seed)
-    const held = await resolveActiveTask((p) => $.fs.read(p), home, old).catch(() => null)
+    await setUp($, seed)
+    // /clear drops the task: a new conversation starts with none. A resumed or compacted one has its own pointer.
+    // A fork copies the conversation, so it copies the task too.
+    const held = e.source === "fork" ? await resolveActiveTask((p) => $.fs.read(p), await homeDir($), old).catch(() => null) : null
     if (held) {
       const r = await runTm((argv, init) => $.process.run(argv, init), ["attach", held.id], { cwd: await read($, hereRootAtom), sessionId: e.session_id })
       if (!r.ok) await $.ui.toast(`${held.id} not carried over: ${r.out}. Run /tm-attach ${held.id}`, { place: "bar", key: "tm-active" })
     }
-    await followChat($, e.session_id, await read($, hereRootAtom), false)
     await refresh($, e.session_id)
     return result
   })

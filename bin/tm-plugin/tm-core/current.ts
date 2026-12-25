@@ -53,18 +53,6 @@ export async function writeSessionPointer(io: PointerIo, home: string, sid: stri
   await pruneSessionPointers(io, home, now)
 }
 
-// A host app (Orca) runs one chat as several sessions: its /clear ends Claude Code and starts a new one, with no
-// word about the old. The chat's file names its latest session. A fresh session without a task takes over what that
-// one held; returns the task id to check and attach, or null. Call it under the store lock.
-export async function followChat(io: PointerIo, home: string, chat: string, sid: string, fresh: boolean): Promise<string | null> {
-  const name = `chat-${chat}`
-  if (!validSessionId(name)) throw new Error(`bad chat id: ${chat}`)
-  const before = await readSessionPointer(io, home, name)
-  if (before !== sid) await writeSessionPointer(io, home, name, sid)
-  if (!fresh || !before || before === sid || await readSessionPointer(io, home, sid)) return null
-  return readSessionPointer(io, home, before)
-}
-
 // A pointer a session has not used for this long no longer shows that anyone works on its task
 export const HELD_MS = 24 * 3600 * 1000
 
