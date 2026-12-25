@@ -40,7 +40,7 @@ register((event, a, b) => {
 function engine(sid, cwd, turns = 0) {
   const $ = {
     sid, state: new Map(), toasts: [],
-    env: { get: async k => Deno.env.get(k) },
+    vars: {}, env: { get: async k => $.vars[k] ?? (k.startsWith("ORCA_") || k.startsWith("CLAUDE") ? undefined : Deno.env.get(k)) },
     session: { cwd: async () => cwd, turns: async () => turns, usage: async () => ({ context: {} }) },
     process: {
       hookEnv: async () => ({ CLAUDE_CODE_SESSION_ID: $.sid }),
@@ -98,6 +98,36 @@ await tm(["done", "--task", "TM-001"], app)
 s1.toasts.length = 0
 await fire("prompt.submit", s1)
 out.finished = [task(s1), s1.toasts, pointers(), (await fire("command.run:tm-status", s1)).text]
+console.log(JSON.stringify(out))
+`
+
+const ORCA = ENGINE + `
+await Deno.mkdir(app + "/.git", { recursive: true })
+for (const title of ["One", "Two"]) await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title, steps: ["only"] }))
+// a new process per session, as Orca does; the chat's id is all they share
+const start = async (sid, chat, vars = {}, turns = 0) => {
+  const $ = engine(sid, app, turns)
+  $.vars = { ORCA_AGENT_SESSION_ID: chat, ...vars }
+  await fire("session.start", $)
+  return $
+}
+const out = {}
+const a = await start("a", "c1")
+out.first = task(a)
+await command("tm-resume", a, "TM-001")
+out.cleared = task(await start("b", "c1"))
+out.child = task(await start("kid", "c1", { CLAUDE_CODE_CHILD_SESSION: "1" }))
+out.otherChat = task(await start("x", "c2"))
+out.resumedWithout = task(await start("old", "c1", {}, 3))
+const c = await start("b", "c1")
+await command("tm-attach", c, "TM-002")
+const d = await start("d", "c1")
+out.switched = [task(d), d.toasts]
+await tm(["done", "--task", "TM-002"], app)
+const e = await start("e", "c1")
+out.done = [task(e), pointers()]
+const bad = await start("f", "../x")
+out.bad = bad.toasts
 console.log(JSON.stringify(out))
 `
 
@@ -196,4 +226,13 @@ Deno.test("[hooks] a new worktree session attaches, /clear carries the task, fin
   assert(out.doctor.includes("TM-001"), out.doctor)
   assert(out.note.includes("Note added"), out.note)
   assertEquals(out.finished, ["", ["TM-001 is finished or detached: this session has no task"], {}, "No active task. Use /tm-new <title>."])
+})
+
+Deno.test("[hooks] Orca's /clear is a new process: the chat's next session keeps the task, nobody else gets it", async () => {
+  const out = await play(ORCA)
+  assertEquals([out.first, out.cleared], ["", "TM-001"])
+  assertEquals([out.child, out.otherChat, out.resumedWithout], ["", "", ""])
+  assertEquals(out.switched, ["TM-002", ["TM-002 · 1/1 · only"]])
+  assertEquals(out.done, ["", { a: "TM-001", "chat-c1": "e", "chat-c2": "x" }])
+  assert(out.bad[0].includes("bad chat id"), out.bad[0])
 })

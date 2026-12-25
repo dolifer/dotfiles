@@ -146,6 +146,15 @@ async function tm($: EngineInterface, args: readonly string[], cwd: string, task
   return runTm((argv, init) => $.process.run(argv, init), args, { cwd, sessionId: await sessionId($), taskId, stdin })
 }
 
+// Orca's /clear starts a new Claude Code process; only the chat's id stays. The CLI links the chat to this session
+// and gives a fresh one the task of the session before. A Claude started by a session inherits the id but is not the chat.
+async function followChat($: EngineInterface, sid: string, cwd: string, fresh: boolean): Promise<void> {
+  const chat = (await $.env.get("ORCA_AGENT_SESSION_ID")) ?? ""
+  if (!chat || !sid || (await $.env.get("CLAUDE_CODE_CHILD_SESSION"))) return
+  const r = await runTm((argv, init) => $.process.run(argv, init), ["attach", "--chat", chat, ...(fresh ? ["--fresh"] : [])], { cwd, sessionId: sid })
+  if (!r.ok) await $.ui.toast(`this chat's task was not carried over: ${r.out}`, { place: "bar", key: "tm-active" })
+}
+
 // The fork sees this conversation, so it can say what was decided; a failed one never costs the old handoff.
 // It knows nothing of what happens while it writes, so the handoff's time (asOf) is taken before.
 async function forkHandoff($: EngineInterface, id: string, slug: string, stepN: number, isClosing = false): Promise<{ written: string; asOf: string }> {
@@ -220,9 +229,11 @@ export const register: Register = (on, options) => {
     update($, configAtom, () => ({ ...seed, ...fileCfg }))
 
     const sid = await sessionId($)
+    const fresh = !(await $.session.turns().catch(() => 0))
+    await followChat($, sid, cwd, fresh)
     let task = await resolveActiveTask((p) => $.fs.read(p), home, sid)
     // a new session in a `tm worktree` folder starts on its task; a resumed one keeps what it had
-    if (!task && sid && !(await $.session.turns().catch(() => 0))) {
+    if (!task && sid && fresh) {
       const idx = await loadIndex((p) => $.fs.read(p), home).catch(() => null)
       const mine = idx && worktreeTask(idx.tasks, cwd, home)
       if (mine) {
@@ -802,6 +813,7 @@ export const register: Register = (on, options) => {
       const r = await runTm((argv, init) => $.process.run(argv, init), ["attach", held.id], { cwd: await read($, hereRootAtom), sessionId: e.session_id })
       if (!r.ok) await $.ui.toast(`${held.id} not carried over: ${r.out}. Run /tm-attach ${held.id}`, { place: "bar", key: "tm-active" })
     }
+    await followChat($, e.session_id, await read($, hereRootAtom), false)
     await refresh($, e.session_id)
     return result
   })

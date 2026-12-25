@@ -66,7 +66,7 @@ The active task belongs to a session, never to a repo, branch or worktree. Sessi
 - `--task <id>` names the task of one command, with or without a session. Commands that take a positional id still do.
 - Without a session id (a plain terminal, Copilot) nothing is assumed. At a terminal tm offers a short list of unfinished tasks, this project's first; elsewhere it exits 1 and lists them. `attach` has nothing to attach there.
 - One exception: inside a folder `tm worktree` made, when exactly one unfinished task records it, a command without a session id uses that task and says so on stderr, and a new Claude Code session started there attaches to it.
-- `/clear` gives the session a new id; the plugin carries the task over with `tm attach`. A resumed session keeps its own.
+- `/clear` gives the session a new id; the plugin carries the task over with `tm attach`. A resumed session keeps its own. In Orca, `/clear` starts a new Claude Code process instead, so there the plugin follows the chat's id (`ORCA_AGENT_SESSION_ID`): a new session takes the task that the chat's last session held.
 - Finishing a task (last step done, or status `done` from any command or `tm serve`) removes it from every session's pointer. A session that held it then has no task and says so; read the finished task by id.
 
 The CLI deletes pointers older than 30 days when it writes one. The shared `current` files of older versions are no longer read.
