@@ -51,6 +51,7 @@ Highest-risk step: <N> — <reason in one sentence>
 - `gate: human` only for irreversible or taste decisions; `review` for risky code; otherwise `none`.
 - Open questions are only what the user must decide: secrets, spending, irreversible steps, product choices. Never ask what the repo can answer. Each answer is folded into the spec's Decisions and the question is removed, so the list only ever holds unanswered items.
 - Every step gets a `kind` and a `route` taken from the routing table in the request; deviate only with a one-line reason. Infra and production changes stay on claude. The user approves them with the plan.
+- Claude effort: low is the default. Use high only for a step that needs hard reasoning or calculation (design, concurrency, security, a bug with no known cause) and give a one-line reason. Do not propose xhigh, max or fable: they cost more time and money for no better result.
 - Prefer the smallest plan that meets the goal; challenge every extra step.
 
 ## Step size constraint — one step = one session

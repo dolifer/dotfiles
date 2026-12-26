@@ -71,7 +71,7 @@ Deno.test("[doctor] Orca missing: one WARN, no provider checks, exit ok", async 
   assertEquals(orcaRows.map(c => [c.id, c.level]), [["orca:installed", "WARN"]])
   assertEquals(orcaRows[0].message, "Orca not installed: tm runs without it, non-Claude routes fall back to Claude")
   assertEquals(r.ok, true)
-  assertEquals(r.kinds.find(k => k.kind === "implement"), { kind: "implement", route: "codex gpt-6.3-astra", runsOn: "claude sonnet", fallback: true })
+  assertEquals(r.kinds.find(k => k.kind === "implement"), { kind: "implement", route: "codex gpt-6.3-astra", runsOn: "claude opus low", fallback: true })
 })
 
 Deno.test("[doctor] app not running: WARN, provider reads skipped", async () => {
@@ -88,7 +88,7 @@ Deno.test("[doctor] provider in providers but not installed: WARN with the fallb
   const r = await runDoctor(deps(noCodex))
   const c = find(r.checks, "provider:codex:installed")!
   assertEquals(c.level, "WARN")
-  assertStringIncludes(c.message, "implement, test, docs on claude sonnet")
+  assertStringIncludes(c.message, "implement, test, docs on claude opus low")
   assert(c.fix)
   assertEquals(r.ok, true)
   const noClaude = await runDoctor(deps({ ...green(), "agent installed": { agents: [{ id: "codex" }] } }))
@@ -115,8 +115,8 @@ Deno.test("[doctor] a kind routed to a provider outside providers is a WARN with
   const c = find(r.checks, "provider:codex:enabled")!
   assertEquals(c.level, "WARN")
   assertStringIncludes(c.message, "implement, test, docs")
-  assertStringIncludes(c.message, "claude sonnet")
-  assertEquals(r.kinds.find(k => k.kind === "test")?.runsOn, "claude sonnet")
+  assertStringIncludes(c.message, "claude opus low")
+  assertEquals(r.kinds.find(k => k.kind === "test")?.runsOn, "claude opus low")
   assertEquals(r.ok, true)
 })
 

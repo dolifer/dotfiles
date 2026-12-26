@@ -37,7 +37,7 @@ Run `tm run <id> --json --max 1` on each pass, including retries. Workers curren
 
 1. Run `tm run <id> --json`. Check `stop.kind` even on exit 0. For `autonomy`, report that the task needs `tm spec <id> autonomy auto-task` and renewed approval, then stop. Handle any other stop below.
 2. If it exits 1 with stop kind `autonomy`, tell the user the task needs `tm spec <id> autonomy auto-task` and stop.
-3. For each entry in `dispatch`: get the brief with `tm brief <n> --task <id>` and start one subagent per step, in parallel (one message, several Agent calls), using the `step-worker` agent, or the entry's `agent` if it names one, and its `model` if set (tm already mapped it to haiku, sonnet or opus). The prompt is the brief, unchanged. If the output has `notes` (a step routed to another provider runs as claude here), pass them on to the user once.
+3. For each entry in `dispatch`: get the brief with `tm brief <n> --task <id>` and start one subagent per step, in parallel (one message, several Agent calls), using the `step-worker` agent, or the entry's `agent` if it names one, and its `model` if set (tm already mapped it to haiku, sonnet or opus). If the entry's `route.effort` is set, pass it as the subagent's `effort`. The prompt is the brief, unchanged. If the output has `notes` (a step routed to another provider runs as claude here), pass them on to the user once.
 4. Wait for the workers. Each ends with `done <n>`, `asked <n>: ...` or `failed <n>: ...`.
 5. Go back to 1.
 

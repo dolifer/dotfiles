@@ -15,17 +15,17 @@ const all = ["claude", "codex", "copilot"]
 
 Deno.test("[route] defaults: opus for plan, review and security, claude for infra, codex for code, copilot for search", () => {
   const pick = (k: string) => pickRoute(k, {}, all)
-  for (const k of ["plan", "review", "security"] as const) assertEquals(pick(k), { kind: k, agent: "claude", model: "opus" })
-  assertEquals(pick("infra"), { kind: "infra", agent: "claude", model: "sonnet" })
+  for (const k of ["plan", "review", "security"] as const) assertEquals(pick(k), { kind: k, agent: "claude", model: "opus", effort: "high" })
+  assertEquals(pick("infra"), { kind: "infra", agent: "claude", model: "opus", effort: "low" })
   for (const k of ["implement", "test", "docs"] as const) assertEquals(pick(k), { kind: k, agent: "codex", model: "gpt-6.3-astra" })
   assertEquals(pick("search"), { kind: "search", agent: "copilot", model: "auto" })
-  assertEquals(pick("other"), { kind: "other", agent: "claude", model: "sonnet" })
+  assertEquals(pick("other"), { kind: "other", agent: "claude", model: "opus", effort: "low" })
   assertEquals(Object.keys(DEFAULT_ROUTING).sort(), [...STEP_KINDS].sort())
 })
 
 Deno.test("[route] an old step without a kind, or an unknown one, routes as other", () => {
   assertEquals(pickRoute(undefined, {}, all).kind, "other")
-  assertEquals(pickRoute("nonsense", {}, all), { kind: "other", agent: "claude", model: "sonnet" })
+  assertEquals(pickRoute("nonsense", {}, all), { kind: "other", agent: "claude", model: "opus", effort: "low" })
 })
 
 Deno.test("[route] the table is the user's, per kind, over the defaults", () => {
@@ -47,15 +47,15 @@ Deno.test("[route] a step's own agent, model and effort win over the table", () 
 
 Deno.test("[route] a disabled, uninstalled or unknown provider falls back to claude and says from where", () => {
   const off = pickRoute("implement", { providers: ["claude", "copilot"] }, all)
-  assertEquals(off, { kind: "implement", agent: "claude", model: "sonnet", fallbackFrom: "codex" })
-  assertEquals(pickRoute("search", {}, ["claude", "codex"]), { kind: "search", agent: "claude", model: "sonnet", fallbackFrom: "copilot" })
+  assertEquals(off, { kind: "implement", agent: "claude", model: "opus", effort: "low", fallbackFrom: "codex" })
+  assertEquals(pickRoute("search", {}, ["claude", "codex"]), { kind: "search", agent: "claude", model: "opus", effort: "low", fallbackFrom: "copilot" })
   assertEquals(pickRoute("implement", { routing: { implement: { agent: "nope", model: "m" } } }, all).fallbackFrom, "nope")
   assertEquals(pickRoute("implement", {}, all, { agent: "ghost", model: "m" }).fallbackFrom, "ghost")
   assertEquals(pickRoute("plan", { providers: ["codex"] }, []).fallbackFrom, undefined, "claude is always usable")
 })
 
 Deno.test("[route] no Orca: a non-claude route runs as claude with claude's model names", () => {
-  assertEquals(subagentRoute("implement", {}), { kind: "implement", agent: "claude", model: "sonnet", fallbackFrom: "codex" })
+  assertEquals(subagentRoute("implement", {}), { kind: "implement", agent: "claude", model: "opus", effort: "low", fallbackFrom: "codex" })
   assertEquals(subagentRoute("plan", {}).model, "opus")
   assertEquals(subagentRoute("other", {}, { model: "claude-haiku-4" }).model, "haiku")
   assertEquals([claudeAlias("claude-opus-4-1"), claudeAlias("Sonnet"), claudeAlias(undefined)], ["opus", "sonnet", "sonnet"])
@@ -119,6 +119,6 @@ Deno.test("[plan] the planning brief asks for a kind and a route per step and sh
   assertStringIncludes(PLAN_SYSTEM, "route:")
   const req = planRequest("TM-1", "t", [], "")
   assertStringIncludes(req, "implement -> codex gpt-6.3-astra")
-  assertStringIncludes(req, "infra -> claude sonnet")
+  assertStringIncludes(req, "infra -> claude opus low")
   assertStringIncludes(planRequest("TM-1", "t", [], "", { providers: ["claude"] }), "search -> copilot auto (provider disabled: runs as claude)")
 })

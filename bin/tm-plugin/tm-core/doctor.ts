@@ -2,7 +2,7 @@
 // Every outside effect (orca, env, files) is injected, so it is unit-tested; tm.ts only wires the real ones.
 
 import { legacyTasksDir, storePaths } from "./store.ts"
-import { DEFAULT_PROVIDERS, STEP_KINDS, claudeFallbackModel, formatRoute, parseProviders, parseRouteSetting, pickRoute, subagentRoute, tableRoute } from "./routing.ts"
+import { DEFAULT_PROVIDERS, STEP_KINDS, claudeFallback, formatRoute, parseProviders, parseRouteSetting, pickRoute, subagentRoute, tableRoute } from "./routing.ts"
 import type { RoutingConfig, StepKind } from "./routing.ts"
 import { newestClaudeIds, orca, parseOrcaState } from "./executors/orca.ts"
 import type { OrcaExec } from "./executors/orca.ts"
@@ -60,11 +60,11 @@ class TimeoutError extends Error {
 
 const list = (xs: readonly string[]) => xs.join(", ")
 
-// "implement, test on claude sonnet; plan on claude opus"
+// "implement, test on claude opus low; plan on claude opus high"
 function fallbackText(kinds: readonly StepKind[]): string {
   const by = new Map<string, StepKind[]>()
-  for (const k of kinds) by.set(claudeFallbackModel(k), [...(by.get(claudeFallbackModel(k)) ?? []), k])
-  return [...by].map(([m, ks]) => `${list(ks)} on claude ${m}`).join("; ")
+  for (const k of kinds) by.set(formatRoute(claudeFallback(k)), [...(by.get(formatRoute(claudeFallback(k))) ?? []), k])
+  return [...by].map(([r, ks]) => `${list(ks)} on ${r}`).join("; ")
 }
 
 type Model = { id: string; label?: string; resolvedModel?: string }

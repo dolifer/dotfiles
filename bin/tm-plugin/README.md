@@ -191,14 +191,14 @@ tm picks the agent and model per step, so each subscription (Claude, Codex, Copi
 
 | Kind | Default route |
 |------|---------------|
-| `plan`, `review`, `security` | `claude opus` |
-| `infra` | `claude sonnet` (infra and production changes stay on Claude) |
+| `plan`, `review`, `security` | `claude opus high` |
+| `infra` | `claude opus low` (infra and production changes stay on Claude) |
 | `implement`, `test`, `docs` | `codex gpt-6.3-astra` |
 | `search` | `copilot auto` |
-| `other` (and any step without a kind) | `claude sonnet` |
+| `other` (and any step without a kind) | `claude opus low` |
 
 - Change it with `/tm-config routing <kind> <agent> <model> [effort]` (`routing <kind> default` resets one kind) and `/tm-config providers claude,codex,copilot` (the enabled agents; claude is always the fallback). Model ids are free strings, so a new model needs no tm change. Bad kinds, agent ids and models are refused with the valid values.
-- Order of choice: the step's own `agent`/`model`/`effort` win over the table. An agent that is unknown, not in `providers` or not installed falls back to claude (the kind's claude model, no effort), and tm says so: a `route.fallback` event in `events.jsonl`, once per step.
+- Order of choice: the step's own `agent`/`model`/`effort` win over the table. An agent that is unknown, not in `providers` or not installed falls back to claude (the kind's claude model and effort, or `opus low` for kinds routed elsewhere by default), and tm says so: a `route.fallback` event in `events.jsonl`, once per step.
 - `/tm-plan` shows the table to the planner, which gives each step a kind and proposes its route; you approve them with the plan. `tm next` and `tm show` print the route.
 - Without Orca (guided mode, `/tm-run` subagents, plain sessions) every worker is a Claude subagent. A step routed to another agent runs as claude with its model mapped to `haiku`, `sonnet` or `opus`, and `tm run` notes that once. Nothing else changes: tm's files stay the source of truth and every command works as before.
 - With Orca, `tm run --via orca` starts the worker on the routed agent, model and effort, using any agent id `orca agent installed` lists (read once per command).

@@ -99,7 +99,7 @@ Deno.test("[orca] the worker gets the routed agent, model and effort; effort nee
 })
 
 Deno.test("[orca] an agent Orca does not have falls back to claude and says so", async () => {
-  const f = fake({ "task-create": { taskId: "task_1" }, "worker-start": { dispatchId: "ctx_1" }, "agent installed": { agents: [{ id: "claude" }] }, "agent models": { models: [{ id: "claude-sonnet-5-6", label: "Sonnet 5.6 (default)" }] } })
+  const f = fake({ "task-create": { taskId: "task_1" }, "worker-start": { dispatchId: "ctx_1" }, "agent installed": { agents: [{ id: "claude" }] }, "agent models": { models: [{ id: "claude-opus-5-6", label: "Opus 5.6 (default)" }] } })
   const base = { ...EMPTY_ORCA_STATE, terminal: "term_1", runId: "run_1" }
   const notes: string[] = []
   const s = await dispatchStep(f.exec, base, {
@@ -107,10 +107,10 @@ Deno.test("[orca] an agent Orca does not have falls back to claude and says so",
     onFallback: (n) => { notes.push(n) },
   }, () => Promise.resolve("/tmp/b.md"))
   const start = f.calls.find(c => c[1] === "worker-start")!.join(" ")
-  assert(start.includes("--agent claude") && start.includes("--model claude-sonnet-5-6") && !start.includes("codex") && !start.includes("--effort"))
+  assert(start.includes("--agent claude") && start.includes("--model claude-opus-5-6") && !start.includes("codex") && start.includes("--effort low"))
   assertEquals(notes.length, 1)
   assert(notes[0].includes("codex"))
-  assertEquals(s.steps["1"].route, { agent: "claude", model: "claude-sonnet-5-6" })
+  assertEquals(s.steps["1"].route, { agent: "claude", model: "claude-opus-5-6", effort: "low" })
 })
 
 Deno.test("[orca] an unreadable installed list keeps claude and codex, the old behaviour", async () => {
