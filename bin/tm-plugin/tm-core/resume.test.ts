@@ -22,7 +22,7 @@ async function sandbox(withGit = true) {
   const app = `${home}/code/app`
   await Deno.mkdir(app, { recursive: true })
   await Deno.writeTextFile(`${home}/.gitconfig`, "[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n")
-  const env = { HOME: home, GIT_CONFIG_GLOBAL: `${home}/.gitconfig`, GIT_CONFIG_NOSYSTEM: "1", CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "", TM_HOOK_TASK: "" }
+  const env = { ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "", HOME: home, GIT_CONFIG_GLOBAL: `${home}/.gitconfig`, GIT_CONFIG_NOSYSTEM: "1", CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "", TM_HOOK_TASK: "" }
   const git = async (args: string[], extra: Record<string, string> = {}, cwd = app) => {
     const r = await new Deno.Command("git", { args, cwd, env: { ...env, ...extra } }).output()
     assert(r.success, `git ${args.join(" ")}: ${new TextDecoder().decode(r.stderr)}`)

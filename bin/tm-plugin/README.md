@@ -163,7 +163,7 @@ Tasks can share one repo, branch and worktree. A task's checkout is its `tm work
 
 ## Coordinator (auto-task)
 
-When `tm run` starts or resumes work in Orca, it names the calling chat or terminal tab after the task, for example `TM-007 · Build auth flow`. This also works with `--json`, `--redispatch` and `--via orca`. The name stays after completion. A stopped run, a worker or a shell without an Orca session or terminal handle leaves the title alone. Naming is best effort and never changes the workspace name.
+When `tm attach`, `tm resume` or `tm run` picks up a task in Orca, it names the calling chat or terminal tab after the task, for example `TM-007: 2. Build auth flow` while step 2 is active and `TM-007 · Build auth flow` with no active step. `tm done` and `tm accept` update it. This also works with `--json`, `--redispatch` and `--via orca`. The name stays after completion. A stopped run, a worker or a shell without an Orca session or terminal handle leaves the title alone. Naming is best effort and never changes the workspace name.
 
 `/tm-run` makes the session a coordinator: it loops on `tm run --json` and starts each ready step as a parallel `step-worker` subagent, up to `maxParallel` (default 3), until a gate or the stop line. tm decides; the session only carries it out.
 

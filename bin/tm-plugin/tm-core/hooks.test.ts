@@ -24,7 +24,7 @@ const HOME = Deno.env.get("HOME"), app = HOME + "/code/app", wt = app + "-tm-001
 async function tm(args, cwd, env = {}, stdin = "") {
   const child = new Deno.Command(Deno.execPath(), {
     args: ["run", "--allow-all", "--no-lock", "--no-config", cli, ...args], cwd, stdin: "piped", stdout: "piped", stderr: "piped",
-    env: { CLAUDE_CODE_SESSION_ID: "", CLAUDE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_HOOK_TASK: "", TM_ROLE: "", ...env },
+    env: { ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "", CLAUDE_CODE_SESSION_ID: "", CLAUDE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_HOOK_TASK: "", TM_ROLE: "", ...env },
   }).spawn()
   const w = child.stdin.getWriter()
   await w.write(new TextEncoder().encode(stdin))

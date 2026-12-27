@@ -952,6 +952,8 @@ async function cmdDone(args: string[] = []): Promise<void> {
     return after
   })
 
+  if (!IS_WORKER) await nameOrcaCaller(updated)
+
   if (finalStatus === "review") {
     console.log(`◐ Step ${stepN} waits for review (${detail?.gate} gate). Accept with: tm accept ${stepN} --task ${task.id}`)
   } else if (updated.status === "done") {
@@ -976,6 +978,7 @@ async function cmdAccept(args: string[]): Promise<void> {
   if (step?.status !== "review") { console.error(`Step ${n} is not waiting for review`); Deno.exit(1) }
   const ts = new Date().toISOString()
   const updated = await updateTask(task, t => markStepDone(t, n, ts.slice(0, 10)), ts, "accepted")
+  if (!IS_WORKER) await nameOrcaCaller(updated)
   console.log(updated.status === "done"
     ? `✓ Step ${n} accepted · ${task.id} complete`
     : `✓ Step ${n} accepted ${whatsNext(updated, n)}`)
@@ -1017,10 +1020,10 @@ function changeStatus(task: Task, n: number, to: Step["status"], ts: string, not
 
 // A --via orca loop can make many passes in one process. Name its tab only once.
 let attemptedTitle = false
-async function nameOrcaCaller(task: Task): Promise<void> {
+async function nameOrcaCaller(task: Pick<Task, "id" | "title" | "activeStep"> & { readonly status: string }): Promise<void> {
   if (attemptedTitle) return
   attemptedTitle = true
-  const args = callerTitleArgs(k => Deno.env.get(k), task.id, task.title)
+  const args = callerTitleArgs(k => Deno.env.get(k), task.id, task.title, task.status === "done" ? 0 : task.activeStep)
   if (!args) return
   try {
     await new Deno.Command("orca", {
@@ -2971,6 +2974,7 @@ async function cmdResume(id: string): Promise<void> {
       return next
     })
     status = "Attached to this session."
+    if (!IS_WORKER) await nameOrcaCaller(task)
   }
   const paths = taskFiles(task.slug)
   const handoff = await readFile(paths.handoffMd)
@@ -3155,6 +3159,7 @@ async function cmdAttach(id: string): Promise<void> {
   }
   if ((await loadTask(entry.slug))?.status === "done") { console.error(`${entry.id} is done and cannot be attached; read it with tm show ${entry.id}`); Deno.exit(1) }
   await setActive(entry.id)
+  if (!IS_WORKER) await nameOrcaCaller(entry)
   console.log(`Attached to ${entry.id}: ${entry.title}`)
   console.log(`Step ${entry.activeStep}/${entry.totalSteps} active`)
 }

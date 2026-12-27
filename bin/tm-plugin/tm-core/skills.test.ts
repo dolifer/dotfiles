@@ -651,6 +651,37 @@ Deno.test("[auto-step] evidence, failing checks, acceptance proofs and review ga
 
 // ── [run] coordinator loop via the CLI: dispatch, resume, worker guard, ask/answer, stop line ─
 
+Deno.test("[run] attach and resume name the Orca chat; a worker does not", async () => {
+  const root = await tmpDir()
+  try {
+    await initProject(root)
+    const log = `${root}/calls`
+    await Deno.writeTextFile(log, "")
+    await Deno.writeTextFile(`${root}/orca`, '#!/bin/sh\nprintf "%s\\n" "$@" >> calls\n', { mode: 0o755 })
+    const invoke = async (env: Record<string, string>, ...args: string[]) => {
+      const r = await new Deno.Command(Deno.execPath(), {
+        args: ["run", "--allow-read", "--allow-write", "--allow-env", "--allow-run=git,orca",
+          new URL("../../tm.ts", import.meta.url).pathname, ...args],
+        cwd: root, env: tmEnv({ PATH: `${root}:${Deno.env.get("PATH")}`, ORCA_AGENT_SESSION_ID: "chat_1", ...env }),
+      }).output()
+      assert(r.success, new TextDecoder().decode(r.stderr))
+    }
+    const input = JSON.stringify({ title: "Name me", body: "Test", steps: ["Check"] })
+    assertEquals((await runTmStdin(root, input, "new", "--from-stdin")).code, 0)
+    await invoke({ TM_ROLE: "worker" }, "attach", "TM-001")
+    assertEquals(await Deno.readTextFile(log), "")
+    await invoke({}, "attach", "TM-001")
+    await invoke({}, "resume", "TM-001")
+    // closing the only step finishes the task, so the step leaves the name
+    await invoke({}, "done", "1")
+    const rename = ["chat", "rename", "--session", "chat_1", "--name", "TM-001: 1. Name me", "--json"]
+    assertEquals((await Deno.readTextFile(log)).trim().split("\n"), [...rename, ...rename,
+      "chat", "rename", "--session", "chat_1", "--name", "TM-001 · Name me", "--json"])
+  } finally {
+    await Deno.remove(root, { recursive: true })
+  }
+})
+
 Deno.test("[run] only a running coordinator names its own Orca chat or terminal", async () => {
   const root = await tmpDir()
   try {
@@ -686,7 +717,7 @@ Deno.test("[run] only a running coordinator names its own Orca chat or terminal"
     assertEquals((await invoke(chat, "--redispatch", "1")).redispatch.n, 1)
     assertEquals((await runTmStdin(root, "{}", "done", "1", "--evidence", "-")).code, 0)
     assertEquals((await invoke(terminal)).stop.kind, "done")
-    const name = "TM-001 · Fix 'quoted' $names"
+    const name = "TM-001: 1. Fix 'quoted' $names"
     const renameChat = ["chat", "rename", "--session", "chat_1", "--name", name, "--json"]
     assertEquals((await Deno.readTextFile(log)).trim().split("\n"), [
       ...renameChat, "terminal", "rename", "--terminal", "term_2", "--title", name, "--json", ...renameChat,

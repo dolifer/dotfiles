@@ -82,11 +82,11 @@ export async function orca<T>(exec: OrcaExec, args: readonly string[]): Promise<
 const orch = (sub: string, ...rest: string[]) => ["orchestration", sub, ...rest]
 
 // Never let Orca default to the focused tab or reuse a previous coordinator from orca.json.
-export function callerTitleArgs(env: (key: string) => string | undefined, id: string, title: string): string[] | null {
+export function callerTitleArgs(env: (key: string) => string | undefined, id: string, title: string, step = 0): string[] | null {
   if (env("CLAUDE_CODE_REMOTE") === "true") return null
   const session = env("ORCA_AGENT_SESSION_ID")?.trim()
   const terminal = env("ORCA_TERMINAL_HANDLE")?.trim()
-  const name = `${id} · ${title}`.replace(/\s+/g, " ").trim()
+  const name = (step ? `${id}: ${step}. ${title}` : `${id} · ${title}`).replace(/\s+/g, " ").trim()
   if (session) return ["chat", "rename", "--session", session, "--name", name, "--json"]
   if (terminal) return ["terminal", "rename", "--terminal", terminal, "--title", name, "--json"]
   return null
