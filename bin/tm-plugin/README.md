@@ -272,9 +272,11 @@ Set plugin options via `/config tm.*` or in `.claude/settings.json` under `plugi
 |-----|---------|-------------|
 | `adhdMode` | `on` | Compact responses |
 | `workRules` | `on` | Token-budget rules (subagents for reviews, read once, no base64 transfers) |
-| `warnAt` | `70` | Context % for amber badge |
-| `proposeAt` | `85` | Context % to propose handoff |
-| `blockAt` | `95` | Context % to block prompts |
+| `governor` | `on` | Hand off and continue in a fresh context before it fills |
+| `softAt` | `40` | Context % to finish the step, then hand off |
+| `hardAt` | `60` | Context % to stop mid-step |
+| `softTokens` | `120000` | Soft limit in tokens; the lower of the two wins |
+| `hardTokens` | `180000` | Hard limit in tokens; the lower of the two wins |
 | `autoAdvance` | `false` | Auto-mark step done |
 | `stopOnStepComplete` | `true` | Pause after each step completion for review |
 | `stepModel` | `sonnet` | Model for step planner |

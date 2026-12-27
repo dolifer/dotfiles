@@ -102,6 +102,7 @@ export type TmEvent = {
     | "run.dispatch" | "step.ask" | "step.answer" | "step.fail" | "review.verdict"
     | "pr.opened" | "pr.disposition" | "pr.replied" | "step.commit"
     | "route.fallback" | "orca.sync" | "step.changed"
+    | "step.handoff" | "governor.wrapup"
   readonly step?: number
   readonly id?: string          // run.dispatch: worker dispatch id; review.verdict: the head it reviewed; step.commit: the commit
   readonly attempt?: number     // run.dispatch: 1 for the first worker on a step
