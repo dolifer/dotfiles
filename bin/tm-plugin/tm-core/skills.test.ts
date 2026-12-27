@@ -672,8 +672,11 @@ Deno.test("[run] attach and resume name the Orca chat; a worker does not", async
     assertEquals(await Deno.readTextFile(log), "")
     await invoke({}, "attach", "TM-001")
     await invoke({}, "resume", "TM-001")
-    const rename = ["chat", "rename", "--session", "chat_1", "--name", "TM-001 · Name me", "--json"]
-    assertEquals((await Deno.readTextFile(log)).trim().split("\n"), [...rename, ...rename])
+    // closing the only step finishes the task, so the step leaves the name
+    await invoke({}, "done", "1")
+    const rename = ["chat", "rename", "--session", "chat_1", "--name", "TM-001: 1. Name me", "--json"]
+    assertEquals((await Deno.readTextFile(log)).trim().split("\n"), [...rename, ...rename,
+      "chat", "rename", "--session", "chat_1", "--name", "TM-001 · Name me", "--json"])
   } finally {
     await Deno.remove(root, { recursive: true })
   }
@@ -714,7 +717,7 @@ Deno.test("[run] only a running coordinator names its own Orca chat or terminal"
     assertEquals((await invoke(chat, "--redispatch", "1")).redispatch.n, 1)
     assertEquals((await runTmStdin(root, "{}", "done", "1", "--evidence", "-")).code, 0)
     assertEquals((await invoke(terminal)).stop.kind, "done")
-    const name = "TM-001 · Fix 'quoted' $names"
+    const name = "TM-001: 1. Fix 'quoted' $names"
     const renameChat = ["chat", "rename", "--session", "chat_1", "--name", name, "--json"]
     assertEquals((await Deno.readTextFile(log)).trim().split("\n"), [
       ...renameChat, "terminal", "rename", "--terminal", "term_2", "--title", name, "--json", ...renameChat,
