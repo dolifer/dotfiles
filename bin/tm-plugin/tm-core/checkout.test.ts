@@ -6,6 +6,9 @@ import { checkoutPath, inProgress } from "./checkout.ts"
 import { parseTask, storePaths, taskPaths } from "./store.ts"
 import { sessionPointerPath } from "./current.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 const cli = new URL("../../tm.ts", import.meta.url).pathname
 
 async function sandbox() {

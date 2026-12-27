@@ -7,6 +7,9 @@ import { capped, handoffTime as timeOf, parseLog } from "./resume.ts"
 import { isoLocal, parseTask, storePaths, taskPaths } from "./store.ts"
 import { sessionPointerPath } from "./current.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 const cli = new URL("../../tm.ts", import.meta.url).pathname
 const OLD = "2020-01-01T00:00:00Z"
 const BODY = "## Decisions made\n- Use a lock file\n\n## Traps to avoid\n- Do not poll\n\n## Files touched\n- a/x.txt\n\n## Next step — paste to resume\nStart with the parser."
@@ -19,7 +22,7 @@ async function sandbox(withGit = true) {
   const app = `${home}/code/app`
   await Deno.mkdir(app, { recursive: true })
   await Deno.writeTextFile(`${home}/.gitconfig`, "[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n")
-  const env = { HOME: home, GIT_CONFIG_GLOBAL: `${home}/.gitconfig`, GIT_CONFIG_NOSYSTEM: "1", CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "", TM_HOOK_TASK: "" }
+  const env = { ORCA_AGENT_SESSION_ID: "", ORCA_TERMINAL_HANDLE: "", HOME: home, GIT_CONFIG_GLOBAL: `${home}/.gitconfig`, GIT_CONFIG_NOSYSTEM: "1", CLAUDE_SESSION_ID: "", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", TM_ROLE: "", TM_HOOK_TASK: "" }
   const git = async (args: string[], extra: Record<string, string> = {}, cwd = app) => {
     const r = await new Deno.Command("git", { args, cwd, env: { ...env, ...extra } }).output()
     assert(r.success, `git ${args.join(" ")}: ${new TextDecoder().decode(r.stderr)}`)

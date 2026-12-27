@@ -1015,7 +1015,7 @@ function changeStatus(task: Task, n: number, to: Step["status"], ts: string, not
 
 // A --via orca loop can make many passes in one process. Name its tab only once.
 let attemptedTitle = false
-async function nameOrcaCaller(task: Task): Promise<void> {
+async function nameOrcaCaller(task: Pick<Task, "id" | "title">): Promise<void> {
   if (attemptedTitle) return
   attemptedTitle = true
   const args = callerTitleArgs(k => Deno.env.get(k), task.id, task.title)
@@ -2852,6 +2852,7 @@ async function cmdResume(id: string): Promise<void> {
       return next
     })
     status = "Attached to this session."
+    if (!IS_WORKER) await nameOrcaCaller(task)
   }
   const paths = taskFiles(task.slug)
   const handoff = await readFile(paths.handoffMd)
@@ -3036,6 +3037,7 @@ async function cmdAttach(id: string): Promise<void> {
   }
   if ((await loadTask(entry.slug))?.status === "done") { console.error(`${entry.id} is done and cannot be attached; read it with tm show ${entry.id}`); Deno.exit(1) }
   await setActive(entry.id)
+  if (!IS_WORKER) await nameOrcaCaller(entry)
   console.log(`Attached to ${entry.id}: ${entry.title}`)
   console.log(`Step ${entry.activeStep}/${entry.totalSteps} active`)
 }
