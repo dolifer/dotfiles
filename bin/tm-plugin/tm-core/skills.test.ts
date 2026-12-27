@@ -696,6 +696,24 @@ Deno.test("[run] only a running coordinator names its own Orca chat or terminal"
   }
 })
 
+Deno.test("[run] redispatch --json stays JSON once a step was handed off too often", async () => {
+  const root = await tmpDir()
+  try {
+    await initProject(root)
+    const tm = (...args: string[]) => runTm(root, "s", ...args)
+    const input = JSON.stringify({ title: "Handoffs", body: "Test", steps: ["Check"], spec: { stopLine: "local" } })
+    assertEquals((await runTmStdin(root, input, "new", "--from-stdin")).code, 0)
+    await tm("spec", "autonomy", "auto-task")
+    await tm("spec", "approve")
+    await tm("run")
+    for (let i = 0; i < 3; i++) assertEquals((await runTmStdin(root, "note", "handoff", "1", "--from-stdin")).code, 0)
+    const out = await tm("run", "--redispatch", "1", "--json")
+    assertEquals(JSON.parse(out.out).stop.kind, "blocked")
+  } finally {
+    await Deno.remove(root, { recursive: true })
+  }
+})
+
 Deno.test("[run] a two-step task runs to stop line local; restarts start nothing twice", async () => {
   const root = await tmpDir()
   await initProject(root)

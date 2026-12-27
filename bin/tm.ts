@@ -1052,7 +1052,7 @@ async function cmdRun(args: string[]): Promise<void> {
     const n = stepArg(task, redispatch, "Usage: tm run --redispatch <n>")
     if (task.steps.find(x => x.n === n)!.status !== "running") { console.error(`Step ${n} is not running`); Deno.exit(1) }
     const events = await readEvents(task.slug)
-    if (handoffCount(events, n) > MAX_HANDOFFS) { await failForHandoffs(task, n, ts); console.log(`■ stop: ${tooManyHandoffs(n)}`); return }
+    if (handoffCount(events, n) > MAX_HANDOFFS) { await failForHandoffs(task, n, ts); const reason = tooManyHandoffs(n); console.log(json ? JSON.stringify({ stop: { kind: "blocked", reason } }) : `■ stop: ${reason}`); return }
     const prev = dispatches(events).get(n)
     const attempt = (prev?.attempt ?? 0) + 1
     const id = dispatchId(task.id, n, attempt)
