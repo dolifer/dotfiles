@@ -1,8 +1,12 @@
-// tm-core/hooks.test.ts — the plugin's session hooks against the real CLI: worktree start, /clear, resume, release.
+// tm-core/hooks.test.ts — the plugin's session hooks against the real CLI: worktree start, /clear, resume, release,
+// and the context governor.
 // The hooks run in a child with a stand-in for the engine: "claude-code" is mapped to a stub, $.process.run to tm.ts.
 // Run: deno test --allow-all bin/tm-plugin/tm-core/hooks.test.ts
 
 import { assert, assertEquals } from "jsr:@std/assert"
+
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
 
 const at = (path: string) => new URL(path, import.meta.url).href
 
@@ -29,7 +33,7 @@ async function tm(args, cwd, env = {}, stdin = "") {
   return { exitCode: r.code, stdout: new TextDecoder().decode(r.stdout), stderr: new TextDecoder().decode(r.stderr) }
 }
 
-const hooks = new Map()
+const hooks = new Map(), stored = new Map()   // $.store outlives a session
 register((event, a, b) => {
   const [filter, fn] = b ? [a.command ?? a.component, b] : ["", a]
   hooks.set(filter ? event + ":" + filter : event, fn)
@@ -41,7 +45,7 @@ function engine(sid, cwd, turns = 0) {
   const $ = {
     sid, state: new Map(), toasts: [], rows: [],
     env: { get: async k => Deno.env.get(k) },
-    session: { cwd: async () => cwd, turns: async () => turns, usage: async () => ({ context: {} }), append: async a => { $.rows.push(a.message) } },
+    session: { cwd: async () => cwd, turns: async () => turns, usage: async () => ({ context: $.context }), messages: async () => $.messages, append: async a => { $.rows.push(a.message) } },
     process: {
       hookEnv: async () => ({ CLAUDE_CODE_SESSION_ID: $.sid }),
       run: async (argv, o) => { if (!o.cwd) throw new Error("init.cwd is a non-empty path"); $.busy++; try { return await tm(argv.slice(1), o.cwd, o.env, o.stdin) } finally { $.busy-- } },
@@ -51,6 +55,9 @@ function engine(sid, cwd, turns = 0) {
     model: { fork: async o => { $.asked.push(o.prompt); await $.during(); return $.reply } },
     ran: [], answer: async () => {}, clock: { after: (_ms, fn) => { $.later = fn } },
     idle: async () => { while ($.busy) await new Promise(r => setTimeout(r, 5)); await new Promise(r => setTimeout(r, 20)); if ($.busy) await $.idle() }, busy: 0,
+    context: {}, messages: [], agents: [], agent: { list: async () => $.agents },
+    store: { get: async k => stored.get(k), set: async (k, v) => { stored.set(k, JSON.parse(JSON.stringify(v))) }, delete: async k => { stored.delete(k) } },
+    prompts: [], prompt: { submit: async p => { $.prompts.push(p.text) } },
     asked: [], during: async () => {}, reply: { isAnswered: false },
     command: { register: async () => {}, run: async c => { $.ran.push(c); $.busy++; try { await $.answer(c) } finally { $.busy-- } } },
   }
@@ -187,6 +194,162 @@ out.log = await file("log.md")
 console.log(JSON.stringify(out))
 `
 
+const GOVERNOR = ENGINE + `
+await Deno.mkdir(app + "/.git", { recursive: true })
+await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title: "Long", steps: ["a", "b", "c", "d", "e"] }))
+const dir = HOME + "/.tm/tasks/" + [...Deno.readDirSync(HOME + "/.tm/tasks")].find(e => e.isDirectory).name
+const handoff = () => Deno.readTextFile(dir + "/handoff.md").catch(() => "")
+const answer = word => ({ isAnswered: true, text: "## Decisions made\\n- " + word + "\\n\\n## Next step\\nGo on." })
+const out = {}
+let n = 1
+const s = engine("s1", app)
+const clear = async c => {
+  if (c.command !== "clear") return
+  s.state.clear(); s.sid = "s" + ++n; s.context = { window: 1000000 }
+  await fire("classic.SessionStart", s, { source: "clear", session_id: s.sid })
+}
+s.answer = clear
+const at = tokens => { s.context = { tokens, window: 1000000, percent: tokens / 10000 } }
+const call = async (tool, e = {}) => (await fire("tool.call", s, { tool, ...e })).deny ?? ""
+const bash = command => call("Bash", { command })
+// a turn of the main session: what it did, then its end and the timer it left
+const turn = async (work = async () => {}, reason = "answer") => { await fire("turn.start", s); await work(); await fire("turn.complete", s, { reason }) }
+const timer = async () => { const fn = s.later; s.later = undefined; if (fn) { fn(); await s.idle() } return !!fn }
+const reset = () => { s.ran.length = s.prompts.length = s.rows.length = s.toasts.length = s.asked.length = 0 }
+const seen = () => ({ ran: s.ran.map(c => [c.command, c.args].filter(Boolean).join(" ")), prompts: [...s.prompts], rows: s.rows.map(r => r.content[0].text), toasts: [...s.toasts], task: task(s) })
+const closeStep = () => tm(["done", "--task", "TM-001"], app)
+
+// no task: far over the limits, and nothing is refused or restarted
+await fire("session.start", s)
+at(900000)
+out.noTask = [await call("Edit"), (await turn(), await timer()), (await command("tm-governor", s)).text]
+at(50000)
+await command("tm-attach", s, "TM-001")
+await turn()
+
+// soft: works on until a step closes, then takes no more work and restarts at the turn's end
+at(130000)
+out.softOpen = [await call("Edit"), (await turn(), await timer())]
+s.reply = answer("soft")
+await turn(async () => { await closeStep(); out.softDeny = await call("Edit") })
+out.softTimer = await timer()
+out.soft = { ...seen(), handoff: await handoff(), asked: s.asked.length, store: Object.fromEntries(stored) }
+
+// hard: mid-step. Subagents and tm commands go on
+reset()
+at(185000)
+s.reply = answer("hard")
+out.hardDeny = [await call("Edit"), await call("Agent"), await bash("npm test"), await bash("tm run TM-001 --json"), await bash("tm note x && npm test"), await bash("tm note x & npm test")]
+out.hardAllow = [await call("Edit", { agentId: "a1" }), await call("AskUserQuestion"), await bash("tm note 'a; b | c'"), await bash("cd /x && TM_ROLE=worker tm done --evidence - <<'EOF'\\nit's; done\\nEOF"), await bash("echo '{}' | tm done --evidence - 2>&1")]
+s.agents = [{ status: "running" }, { status: "completed" }]
+await turn()
+out.waiting = [await timer(), seen()]
+await turn(undefined, "aborted")
+s.agents = []
+await fire("turn.complete", s, { agentId: "a1", reason: "answer" })
+out.noRestart = await timer()
+// a subagent that starts while the handoff is written, then a new turn: /clear waits for both
+await turn()
+s.during = async () => { s.agents = [{ status: "running" }] }
+await timer()
+out.lateAgent = seen().ran
+s.agents = []
+s.reply = answer("hard, second try")
+await turn()
+s.during = async () => { await fire("turn.start", s) }
+await timer()
+out.lateTurn = seen().ran
+s.during = async () => {}
+s.reply = answer("hard, third try")
+await turn()
+await timer()
+out.hard = { ...seen(), handoff: await handoff(), store: Object.fromEntries(stored) }
+
+// two restarts and no step closed: it says so once and lets the session work
+reset()
+at(190000)
+out.pauseCall = await call("Edit")
+await turn()
+await timer()
+await turn()
+out.pauseAgain = await timer()
+out.pause = [seen(), (await command("tm-governor", s, "status")).text]
+// a step closes: the governor is back, but the handoff cannot be written
+reset()
+await closeStep()
+out.back = await call("Edit")
+s.reply = { isAnswered: false }
+await turn()
+await timer()
+out.noHandoff = [seen(), await handoff(), await call("Edit")]
+await turn()
+out.noHandoffAgain = await timer()
+// asked to try again, and the clear fails
+reset()
+s.reply = answer("again")
+out.on = (await command("tm-governor", s, "on")).text
+s.answer = async () => { throw new Error("busy") }
+await turn()
+await timer()
+out.noClear = [seen(), await call("Edit")]
+// off and unknown
+out.off = (await command("tm-governor", s, "off")).text
+out.offCall = [await call("Edit"), (await turn(), await timer())]
+await command("tm-governor", s, "on")
+s.context = { window: 1000000 }
+out.unknown = [await call("Edit"), (await turn(), await timer())]
+// an Orca worker of the task is tm hook's
+at(500000)
+s.messages = [{ role: "user", text: "You are a dispatched worker.\\n=== TASK ===\\ntm TM-001 step 2: b" }]
+out.worker = [await call("Edit"), (await turn(), await timer())]
+s.messages = []
+
+// /tm-done closes a step from the prompt: its own handoff is enough
+reset()
+s.answer = clear
+s.reply = answer("closing")
+at(130000)
+await turn()
+out.done = (await command("tm-done", s)).text
+await timer()
+out.afterDone = { ...seen(), asked: s.asked.length }
+
+// auto-task goes on with /tm-run
+reset()
+for (const a of [["goal", "g"], ["autonomy", "auto-task"], ["approve"]]) await tm(["spec", "TM-001", ...a], app)
+at(185000)
+s.reply = answer("run")
+await turn()
+await timer()
+out.run = seen()
+console.log(JSON.stringify(out))
+`
+
+const TM_HOOK = ENGINE + `
+await Deno.mkdir(app + "/.git", { recursive: true })
+await Deno.mkdir(wt)
+await tm(["new", "--from-stdin"], app, { CODEX_THREAD_ID: "c1" }, JSON.stringify({ title: "Main", steps: ["only"] }))
+const index = HOME + "/.tm/tasks/index.json"
+const idx = JSON.parse(await Deno.readTextFile(index))
+idx.tasks[0].worktreePath = wt
+await Deno.writeTextFile(index, JSON.stringify(idx))
+const log = HOME + "/log.jsonl", copilot = HOME + "/.copilot/session-state/p1"
+await Deno.mkdir(copilot, { recursive: true })
+const hook = async (provider, sid, tokens, cwd = app) => {
+  await Deno.writeTextFile(provider === "copilot" ? copilot + "/events.jsonl" : log, JSON.stringify(provider === "copilot"
+    ? { type: "session.usage_record", data: { usage: { inputTokens: tokens } } }
+    : provider === "codex" ? { payload: { type: "token_count", info: { last_token_usage: { total_tokens: tokens }, model_context_window: 1000000 } } }
+    : { type: "assistant", message: { usage: { input_tokens: tokens } } }))
+  return (await tm(["hook", provider], cwd, {}, JSON.stringify({ session_id: sid, sessionId: sid, transcript_path: log }))).stdout
+}
+const out = {
+  codex: [await hook("codex", "c1", 90000), await hook("codex", "c1", 130000), await hook("codex", "c1", 130000), await hook("codex", "c1", 185000)],
+  noTask: [await hook("codex", "c2", 900000), await hook("copilot", "p1", 900000), await hook("claude", "c1", 900000)],
+  copilot: await hook("copilot", "p1", 185000, wt),
+}
+console.log(JSON.stringify(out))
+`
+
 // Runs one script in a child Claude Code: "claude-code" is the stub, HOME is temporary
 async function play(script: string) {
   const home = await Deno.realPath(await Deno.makeTempDir({ prefix: "tm-hooks-" }))
@@ -266,6 +429,63 @@ Deno.test("[hooks] /tm-switch clears and resumes the other task; a failed clear 
   assertEquals(out.text, [{}, {}, {}, {}])
   assert(out.pastedSwitch.includes("Switching to TM-001"), out.pastedSwitch)
   assertEquals(out.switched, "TM-001")
+})
+
+Deno.test("[hooks] the context governor: soft, hard, waiting, pause, failures", async () => {
+  const out = await play(GOVERNOR)
+  assertEquals(out.noTask.slice(0, 2), ["", false])
+  assert(out.noTask[2].includes("this session is never stopped"), out.noTask[2])
+
+  // soft
+  assertEquals(out.softOpen, ["", false])
+  assert(out.softDeny.includes("soft limit, and a step has just closed"), out.softDeny)
+  assertEquals([out.softTimer, out.soft.ran, out.soft.task, out.soft.asked], [true, ["clear"], "TM-001", 1])
+  assert(out.soft.handoff.includes("- soft"), out.soft.handoff)
+  assert(out.soft.prompts.length === 1 && out.soft.prompts[0].includes("Tell the user that step 2 is next and wait"), out.soft.prompts[0])
+  assert(out.soft.rows[0].includes("# Task TM-001") && out.soft.rows[0].includes('Begin your reply with this line: "tm: the context was full (130,000 tokens)'), out.soft.rows[0])
+  assertEquals(out.soft.store, { "governor:TM-001": { closed: 1, restarts: 1 } })
+
+  // hard
+  for (const deny of out.hardDeny) assert(deny.includes("hard limit") && deny.includes("continues TM-001 here"), JSON.stringify(out.hardDeny))
+  assertEquals(out.hardAllow, ["", "", "", "", ""])
+  assertEquals([out.waiting[0], out.waiting[1].ran], [false, []])
+  assert(out.waiting[1].toasts.at(-1).includes("when 1 subagent is done"), out.waiting[1].toasts.at(-1))
+  assertEquals([out.noRestart, out.lateAgent, out.lateTurn], [false, [], []])
+  assertEquals([out.hard.ran, out.hard.task, out.hard.prompts], [["clear"], "TM-001", ["Continue step 2 of TM-001 from its handoff."]])
+  assert(out.hard.handoff.includes("- hard"), out.hard.handoff)
+  assertEquals(out.hard.store, { "governor:TM-001": { closed: 1, restarts: 2 } })
+
+  // pause
+  assertEquals([out.pauseCall, out.pauseAgain, out.pause[0].ran, out.pause[0].prompts.length], ["", false, [], 1])
+  assert(out.pause[0].prompts[0].includes("restarted this session 2 times and no step closed"), out.pause[0].prompts[0])
+  assert(out.pause[1].includes("2 of 2") && out.pause[1].includes("Paused here"), out.pause[1])
+
+  // a failed handoff clears nothing and keeps the old one
+  assert(out.back.includes("hard limit"), out.back)
+  assertEquals([out.noHandoff[0].ran, out.noHandoff[0].prompts.length, out.noHandoff[2], out.noHandoffAgain], [[], 1, "", false])
+  assert(out.noHandoff[0].prompts[0].includes("nothing was cleared"), out.noHandoff[0].prompts[0])
+  assert(out.noHandoff[1].includes("- hard"), out.noHandoff[1])
+
+  // a failed clear
+  assert(out.on.startsWith("Governor: on") && out.on.includes("0 of 2"), out.on)
+  assertEquals([out.noClear[0].ran, out.noClear[0].task, out.noClear[1]], [["clear"], "TM-001", ""])
+  assert(out.noClear[0].prompts[0].includes("the restart failed: busy. Run /clear, then /tm-resume TM-001"), out.noClear[0].prompts[0])
+
+  assert(out.off.startsWith("Governor: off"), out.off)
+  assertEquals([out.offCall, out.unknown, out.worker], [["", false], ["", false], ["", false]])
+
+  assert(out.done.includes("the conversation is cleared and TM-001 resumed here"), out.done)
+  assertEquals([out.afterDone.ran, out.afterDone.asked, out.afterDone.prompts.length], [["clear"], 1, 1])
+  assertEquals([out.run.ran, out.run.prompts], [["clear", "tm:tm-run TM-001"], []])
+})
+
+Deno.test("[hooks] tm hook tells a Codex or Copilot main session with a task to hand off, once per limit", async () => {
+  const out = await play(TM_HOOK)
+  assertEquals([out.codex[0], out.codex[2]], ["", ""])
+  assert(out.codex[1].includes("soft context limit") && out.codex[1].includes("tm resume TM-001"), out.codex[1])
+  assert(out.codex[3].includes("hard context limit") && out.codex[3].includes("tm checkpoint TM-001 --handoff-stdin"), out.codex[3])
+  assertEquals(out.noTask.map((t: string) => t.trim()), ["", "{}", ""])
+  assert(JSON.parse(out.copilot).additionalContext.includes("tm resume TM-001"), out.copilot)
 })
 
 // Claude Code refuses a whole plugin for rules no type check knows, such as where $ may be passed
