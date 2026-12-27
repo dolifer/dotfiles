@@ -23,7 +23,7 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   handoff:    ["[--from-stdin [--as-of <iso>]] | <n> --from-stdin", "write the handoff doc for the current step; <n>: a worker's note for its replacement"],
   checkpoint: ['[<task-id>] "<line>" [--handoff-stdin [--as-of <iso>]]', "add a line to log.md and, from stdin, save the new handoff (--as-of: when it began to be written)"],
   resume:     ["[<task-id>]", "everything a fresh session needs, and what changed since the handoff (attaches the session)"],
-  hook:       ["<claude|codex|copilot> | install [<provider>...]", "run after each tool call (tells an over-limit worker, or a Codex or Copilot main session, to hand off); install adds it to the hook files"],
+  hook:       ["<claude|codex|copilot> | install [<provider>...]", "run after each tool call (tells an over-limit worker, or a Codex or Copilot main session, to hand off); install adds it to the hook files, or updates it there, and trusts it in Codex"],
   config:     ["[<key> <value>]", "show or set settings (providers, routing <kind> <agent> <model> [effort])"],
   governor:   ["[on|off|status]", "stop a session with a task at its context limits, hand off and go on (limits: tm config softAt, hardAt, softTokens, hardTokens)"],
   doctor:     ["[--json] [--provider <agent>]", "read-only check that tm and its provider routing can run here (exit 1 on a FAIL)"],

@@ -56,6 +56,25 @@ Deno.test("[hook] install adds to a hook file, never replaces it", () => {
   assertThrows(() => withHook("codex", "{broken", "/h"))
 })
 
+Deno.test("[hook] an older tm entry gets the name in place, with its position and own timeout kept", () => {
+  for (const p of ["claude", "codex"] as const) {
+    const old = JSON.stringify({ hooks: { PostToolUse: [
+      { hooks: [{ type: "command", command: "orca", statusMessage: "Orca" }] },
+      { matcher: "*", hooks: [{ type: "command", command: `"/old/bin/tm" hook ${p}`, timeout: 20 }] },
+      { hooks: [{ type: "command", command: "last" }] },
+    ] } })
+    const next = withHook(p, old, "/h")!
+    const groups = JSON.parse(next).hooks.PostToolUse
+    assertEquals(groups[1], { matcher: "*", hooks: [{ type: "command", command: `"/h/.local/bin/tm" hook ${p}`, timeout: 20, statusMessage: "tm context governor" }] })
+    assertEquals([groups.length, groups[0], groups[2]], [3, ...[0, 2].map(i => JSON.parse(old).hooks.PostToolUse[i])])
+    assertEquals(withHook(p, next, "/h"), null)
+  }
+  // Copilot's format has no name field
+  const copilot = withHook("copilot", null, "/h")!
+  assertEquals(Object.keys(JSON.parse(copilot).hooks.postToolUse[0]), ["type", "bash", "timeoutSec"])
+  assertEquals(withHook("copilot", copilot.replace("/h/", "/old/"), "/h"), copilot)
+})
+
 Deno.test("[hook] codex trust is read per position", () => {
   const toml = '[hooks.state."/p:post_tool_use:1:0"]\ntrusted_hash = "sha256:a"\n'
   assert(codexTrusted(toml, "/p", { group: 1, hook: 0 }))

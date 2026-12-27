@@ -53,7 +53,7 @@ function engine(sid, cwd, turns = 0) {
     fs: { read: p => Deno.readTextFile(p), stat: p => Deno.stat(p) },
     ui: { open: async () => {}, toast: async t => { $.toasts.push(t) } },
     model: { fork: async o => { $.asked.push(o.prompt); await $.during(); return $.reply } },
-    ran: [], answer: async () => {}, clock: { after: (_ms, fn) => { $.later = fn } },
+    ran: [], answer: async () => {}, clock: { after: (_ms, fn) => { $.later = fn }, sleep: ms => new Promise(r => Deno.unrefTimer(setTimeout(r, ms))) },
     idle: async () => { while ($.busy) await new Promise(r => setTimeout(r, 5)); await new Promise(r => setTimeout(r, 20)); if ($.busy) await $.idle() }, busy: 0,
     context: {}, messages: [], agents: [], agent: { list: async () => $.agents },
     store: { get: async k => stored.get(k), set: async (k, v) => { stored.set(k, JSON.parse(JSON.stringify(v))) }, delete: async k => { stored.delete(k) } },
@@ -62,6 +62,11 @@ function engine(sid, cwd, turns = 0) {
     command: { register: async () => {}, run: async c => { $.ran.push(c); $.busy++; try { await $.answer(c) } finally { $.busy-- } } },
   }
   return $
+}
+// what the engine does for a plugin's /clear: it empties the state and answers, and the start hook ends after that
+const clearing = ($, sid) => {
+  $.state.clear(); $.sid = sid; $.busy++
+  setTimeout(async () => { await fire("classic.SessionStart", $, { source: "clear", session_id: sid }); $.onCleared?.(); $.busy-- }, 50)
 }
 const fire = (name, $, e = {}) => hooks.get(name)($, e, async () => ({}))
 const task = $ => $.state.get("activeTaskId") ?? ""
@@ -128,8 +133,9 @@ const out = {}
 const s = engine("s1", app)
 await fire("session.start", s)
 await command("tm-attach", s, "TM-001")
-// what the engine does for a plugin's /clear; it answers none of the plugin's own commands
-s.answer = async () => { s.state.clear(); s.sid = "s2"; await fire("classic.SessionStart", s, { source: "clear", session_id: "s2" }); out.cleared = task(s) }
+// it answers none of the plugin's own commands
+s.answer = async () => clearing(s, "s2")
+s.onCleared = () => { out.cleared ??= task(s) }
 out.finished = [(await command("tm-switch", s, "TM-003")).text, s.later === undefined]
 out.reply = [(await command("tm-switch", s, "TM-002")).text, s.ran.length, task(s)]
 await s.later()
@@ -148,7 +154,7 @@ s.rows.length = 0
 out.pasted = [await fire("prompt.submit", s, { text: "\\n/tm-status" }), s.rows.map(r => r.content[0].text)]
 out.text = []
 for (const text of ["\\n/tm-nope", "/tm-status", "see /tm-status", "\\n/tm-note a\\nsecond line"]) out.text.push(await fire("prompt.submit", s, { text }))
-s.answer = async () => { s.state.clear(); s.sid = "s3"; await fire("classic.SessionStart", s, { source: "clear", session_id: "s3" }) }
+s.answer = async () => clearing(s, "s3")
 out.pastedSwitch = (await fire("prompt.submit", s, { text: "\\n/tm-switch TM-001 " })).drop
 await s.later()
 await s.idle()
@@ -205,8 +211,8 @@ let n = 1
 const s = engine("s1", app)
 const clear = async c => {
   if (c.command !== "clear") return
-  s.state.clear(); s.sid = "s" + ++n; s.context = { window: 1000000 }
-  await fire("classic.SessionStart", s, { source: "clear", session_id: s.sid })
+  s.context = { window: 1000000 }
+  clearing(s, "s" + ++n)
 }
 s.answer = clear
 const at = tokens => { s.context = { tokens, window: 1000000, percent: tokens / 10000 } }
@@ -313,6 +319,16 @@ await turn()
 out.done = (await command("tm-done", s)).text
 await timer()
 out.afterDone = { ...seen(), asked: s.asked.length }
+
+// hard, but the step has closed: the user starts the next one here too
+reset()
+at(50000)
+await turn()
+at(185000)
+s.reply = answer("closed over hard")
+await turn(closeStep)
+await timer()
+out.hardClosed = seen()
 
 // auto-task goes on with /tm-run
 reset()
@@ -514,7 +530,7 @@ Deno.test("[hooks] the context governor: soft, hard, waiting, pause, failures", 
   assertEquals(out.soft.store, { "governor:TM-001": { closed: 1, restarts: 1 } })
 
   // hard
-  for (const deny of out.hardDeny) assert(deny.includes("hard limit") && deny.includes("continues TM-001 here"), JSON.stringify(out.hardDeny))
+  for (const deny of out.hardDeny) assert(deny.includes("hard limit") && deny.includes("no part of it ran") && deny.includes("continues TM-001 here"), JSON.stringify(out.hardDeny))
   assertEquals(out.hardAllow, ["", "", "", "", ""])
   assertEquals([out.waiting[0], out.waiting[1].ran], [false, []])
   assert(out.waiting[1].toasts.at(-1).includes("when 1 subagent is done"), out.waiting[1].toasts.at(-1))
@@ -544,6 +560,7 @@ Deno.test("[hooks] the context governor: soft, hard, waiting, pause, failures", 
 
   assert(out.done.includes("the conversation is cleared and TM-001 resumed here"), out.done)
   assertEquals([out.afterDone.ran, out.afterDone.asked, out.afterDone.prompts.length], [["clear"], 1, 1])
+  assertEquals([out.hardClosed.ran, out.hardClosed.prompts], [["clear"], ["A step of TM-001 was closed. Tell the user that step 5 is next and wait for their go-ahead."]])
   assertEquals([out.run.ran, out.run.prompts], [["clear", "tm:tm-run TM-001"], []])
 })
 

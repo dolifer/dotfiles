@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca --allow-net=localhost
+#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca,codex --allow-net=localhost
 // tm — task manager CLI
 // Usage: tm [command] [args]
 // Compile to ~/.local/bin/tm: see bin/tm-plugin/README.md
@@ -68,7 +68,8 @@ import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import { formatStats, taskStats } from "./tm-plugin/tm-core/stats.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
-import { HOOK_PROVIDERS, hookFile, hookOutput, hookSession, hookUsage, isHookProvider, withHook, mainWrapUpText, workerStep, wrapUpText } from "./tm-plugin/tm-core/executors/governor-hook.ts"
+import { findHook, HOOK_PROVIDERS, hookFile, hookOutput, hookSession, hookUsage, isHookProvider, withHook, mainWrapUpText, workerStep, wrapUpText } from "./tm-plugin/tm-core/executors/governor-hook.ts"
+import { codexHook, trustCodexHook, withCodex } from "./tm-plugin/tm-core/executors/codex-trust.ts"
 import { decide } from "./tm-plugin/tm-core/governor.ts"
 import { buildInfo, UPDATE_SCRIPT, versionLine } from "./tm-plugin/tm-core/build.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
@@ -1351,19 +1352,32 @@ async function cmdGovernor(args: string[]): Promise<void> {
 }
 
 // tm hook <provider>          run after each tool call (stdin: the hook payload)
-// tm hook install [provider]  add it to the provider's hook file, keeping what is there
+// tm hook install [provider]  add it to the provider's hook file or update it there, keeping the rest; trust it in Codex
 async function cmdHook(args: string[]): Promise<void> {
   if (args[0] === "install") {
     const wanted = args.length > 1 ? args.slice(1) : [...HOOK_PROVIDERS]
+    let failed = false
     for (const p of wanted) {
       if (!isHookProvider(p)) { console.error(`Unknown provider: ${p} (${HOOK_PROVIDERS.join(", ")})`); Deno.exit(1) }
       const path = hookFile(p, HOME)
-      const next = withHook(p, await readFile(path), HOME)
-      if (next === null) { console.log(`${p}: hook already in ${path}`); continue }
-      await Deno.mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true })
-      await Deno.writeTextFile(path, next)
-      console.log(`${p}: hook added to ${path}${p === "codex" ? "; start codex once and trust it (/hooks), or Codex skips it" : ""}`)
+      try {
+        const old = await readFile(path)
+        const next = withHook(p, old, HOME)
+        if (next !== null) {
+          await Deno.mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true })
+          await Deno.writeTextFile(path, next)
+        }
+        console.log(`${p}: hook ${next === null ? "already in" : findHook(p, old) ? "updated in" : "added to"} ${path}`)
+      } catch (e) { console.error(`${p}: hook not installed: ${(e as Error).message}`); failed = true; continue }
+      if (p !== "codex") continue
+      try {
+        console.log(`codex: hook ${await withCodex(HOME, rpc => trustCodexHook(rpc, HOME)) === "already" ? "already trusted" : "trusted"}`)
+      } catch (e) {
+        console.error(`codex: hook not trusted, so Codex skips it: ${(e as Error).message}. Start codex and trust it with /hooks`)
+        failed = true
+      }
     }
+    if (failed) Deno.exit(1)
     return
   }
   const provider = args[0]
@@ -2999,7 +3013,7 @@ async function cmdDoctor(args: string[]): Promise<void> {
   const root = findProjectRoot()
   const report = await runDoctor({
     exec: makeOrcaExec(root, 5000), env: (k) => Deno.env.get(k), home: HOME, root, readFile,
-    version: versionLine(BUILD),
+    version: versionLine(BUILD), codexHook: () => withCodex(HOME, rpc => codexHook(rpc, HOME), 4500),
     dirState: async (p) => { try { for await (const _ of Deno.readDir(p)) break; return "ok" } catch (e) { return e instanceof Deno.errors.NotFound ? "missing" : "unreadable" } },
     current: async () => {
       const hit = await resolveActiveTask()

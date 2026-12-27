@@ -93,7 +93,10 @@ export const hookFile = (provider: HookProvider, home: string): string =>
     : provider === "codex" ? `${home}/.codex/hooks.json`
     : `${home}/.copilot/hooks/tm.json`           // tm's own file: Orca keeps orca.json beside it
 
-const hookCommand = (provider: HookProvider, home: string) => `"${home}/.local/bin/tm" hook ${provider}`
+// What Claude and Codex show while the hook runs, and Codex lists in /hooks. Copilot's hook format has no such field.
+export const HOOK_NAME = "tm context governor"
+
+export const hookCommand = (provider: HookProvider, home: string) => `"${home}/.local/bin/tm" hook ${provider}`
 const isOurs = (provider: HookProvider, command: unknown) =>
   typeof command === "string" && new RegExp(`\\btm"? hook ${provider}\\b`).test(command)
 
@@ -120,21 +123,31 @@ export function findHook(provider: HookProvider, raw: string | null): { group: n
   return null
 }
 
-// The file with tm's hook added after whatever is there. Throws on a file it cannot read, never overwrites it.
+// The file with tm's hook added after whatever is there, or an older tm entry brought up to date where it is
+// (its other fields, such as a changed timeout, stay). Null when nothing changes. Throws on a file it cannot read.
 export function withHook(provider: HookProvider, raw: string | null, home: string): string | null {
   const d = parse(raw)
   if (!d) throw new Error(`${hookFile(provider, home)} is not a JSON object: fix it first`)
-  if (findHook(provider, raw)) return null
   const command = hookCommand(provider, home)
   const event = provider === "copilot" ? "postToolUse" : "PostToolUse"
+  const at = findHook(provider, raw)
+  if (at) {
+    const group = d.hooks[event][at.group]
+    const old = provider === "copilot" ? group : group.hooks[at.hook]
+    const wanted = provider === "copilot" ? { bash: command } : { command, statusMessage: HOOK_NAME }
+    if (Object.entries(wanted).every(([k, v]) => old[k] === v)) return null
+    Object.assign(old, wanted)
+    return JSON.stringify(d, null, 2) + "\n"
+  }
   const entry = provider === "copilot"
     ? { type: "command", bash: command, timeoutSec: 10 }
-    : { hooks: [{ type: "command", command, timeout: 10 }] }
+    : { hooks: [{ type: "command", command, timeout: 10, statusMessage: HOOK_NAME }] }
   const hooks = { ...d.hooks, [event]: [...(d.hooks?.[event] ?? []), entry] }
   return JSON.stringify({ ...(provider === "copilot" ? { version: 1 } : {}), ...d, hooks }, null, 2) + "\n"
 }
 
 // Codex skips a hook it has not been told to trust, silently. It records trust per file, event and position.
+// This sees only that a hash is recorded, not that it is the current one: ask Codex (codex-trust.ts) when possible.
 export function codexTrusted(configToml: string | null, path: string, at: { group: number; hook: number }): boolean {
   const table = `[hooks.state."${path}:post_tool_use:${at.group}:${at.hook}"]`
   const after = (configToml ?? "").split(table)[1]

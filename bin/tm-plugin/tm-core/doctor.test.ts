@@ -200,3 +200,15 @@ Deno.test("[doctor] reports a missing and an untrusted worker hook", async () =>
   assertStringIncludes(find(r.checks, "provider:codex:hook")!.message, "not trusted")
   assertEquals(find(r.checks, "provider:copilot:hook")?.level, "PASS")
 })
+
+Deno.test("[doctor] the codex hook's trust is what Codex reports, not that a hash is recorded", async () => {
+  const hook = { key: "k", eventName: "postToolUse", source: "user", sourcePath: "/h/.codex/hooks.json", enabled: true, currentHash: "x", trustStatus: "trusted" as const }
+  const check = async (codexHook: DoctorDeps["codexHook"]) => find((await runDoctor(deps(green(), { codexHook }))).checks, "provider:codex:hook")!
+  assertEquals((await check(() => Promise.resolve(hook))).level, "PASS")
+  const modified = await check(() => Promise.resolve({ ...hook, trustStatus: "modified" }))
+  assertEquals(modified.level, "WARN")
+  assertStringIncludes(modified.fix!, "tm hook install codex")
+  assertStringIncludes((await check(() => Promise.resolve({ ...hook, enabled: false }))).message, "turned off")
+  assertStringIncludes((await check(() => Promise.resolve(null))).message, "does not list")
+  assertStringIncludes((await check(() => Promise.reject(new Error("no codex")))).message, "trust recorded")
+})

@@ -246,11 +246,15 @@ async function resumeTask($: EngineInterface, target: string, told = BY_USER): P
 // Clears the conversation, then resumes the task in it. Only from a timer: /clear waits for the turn or command that
 // asks for it. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
 // Returns what failed and what to type, or null. A failed clear leaves the session on its old task.
+// /clear answers before the new conversation's start hook has put back the folder and settings, so it waits for that.
+let sessionStarted = () => {}
 async function clearAndResume($: EngineInterface, id: string, told = BY_USER): Promise<string | null> {
   let isCleared = false
   try {
+    const started = new Promise<void>(resolve => { sessionStarted = resolve })
     await $.command.run({ command: "clear" })
     isCleared = true
+    await Promise.race([started, $.clock.sleep(5000)])
     const r = await resumeTask($, id, told)
     if (!r.ok) throw new Error(r.text)
     await $.session.append({ message: { type: "user", content: [{ type: "text", text: r.context }] } })
@@ -282,7 +286,7 @@ async function setUp($: EngineInterface, seed: TmConfig): Promise<{ cwd: string;
 
 let mainTurn = 0  // main-loop turns begun here (and commands that clear): a restart asked for by an earlier one is out of date
 
-type Overflow = { act: "stop" | "pause"; task: Task; closed: number; tokens: number; isHard: boolean }
+type Overflow = { act: "stop" | "pause"; task: Task; closed: number; hasClosed: boolean; tokens: number; isHard: boolean }
 
 const closedSteps = (task: Task) => task.steps.filter(s => s.status === "done" || s.status === "skipped" || s.status === "review").length
 const commas = (n: number) => n.toLocaleString("en-US")
@@ -322,11 +326,12 @@ async function overflow($: EngineInterface): Promise<Overflow | null> {
   const isNewBase = now.state === "ok" || seen.task !== id || closed < seen.closed
   if (isNewBase && (seen.task !== id || seen.closed !== closed)) update($, closedSeen, () => ({ task: id, closed }))
   const isHard = now.state === "hard"
-  if (!isHard && (isNewBase || closed === seen.closed)) return null
+  const hasClosed = !isNewBase && closed !== seen.closed
+  if (!isHard && !hasClosed) return null
 
   if (await read($, governorHeld) === heldKey(id, closed) || await isWorker($)) return null
   const isPaused = decide(usage, cfg, await restartsSince($, id, closed)).state === "pause"
-  return { act: isPaused ? "pause" : "stop", task, closed, tokens: now.tokens, isHard }
+  return { act: isPaused ? "pause" : "stop", task, closed, hasClosed, tokens: now.tokens, isHard }
 }
 
 // tm commands, with text piped or written into them. Not tm run: it hands out steps nobody would start.
@@ -346,7 +351,7 @@ const CONTROL_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode", "SendMessage",
 
 function stopText(o: Overflow): string {
   return `tm context governor: this conversation holds ${commas(o.tokens)} tokens, over its ${o.isHard ? "hard" : "soft"} limit${o.isHard ? "" : ", and a step has just closed"}. ` +
-    "Start no more work; tm commands still run, except tm run. End your turn now with one line on where you stopped. " +
+    "This call was refused and no part of it ran. Start no more work; tm commands still run, except tm run. End your turn now with one line on where you stopped. " +
     `tm then writes the handoff, clears the conversation and continues ${o.task.id} here.`
 }
 
@@ -387,7 +392,7 @@ async function restart($: EngineInterface, o: Overflow, turn: number, hasHandoff
   const task = await loadTask((p) => $.fs.read(p), await homeDir($), slug) ?? o.task
   const step = task.activeStep
   // guided and auto-step: the user starts the next step
-  const isWaiting = !o.isHard && !isRun
+  const isWaiting = o.hasClosed && !isRun
   const failed = await clearAndResume($, id, {
     why: "tm cleared the conversation because its context was full, and resumed the task.",
     next: `Begin your reply with this line: "tm: the context was full (${commas(o.tokens)} tokens), so the conversation was cleared. Now at ${id}, step ${step}."\n` +
@@ -1133,6 +1138,7 @@ export const register: Register = (on, options) => {
       if (!r.ok) await $.ui.toast(`${held.id} not carried over: ${r.out}. Run /tm-attach ${held.id}`, { place: "bar", key: "tm-active" })
     }
     await refresh($, e.session_id)
+    sessionStarted()
     return result
   })
 }

@@ -7,6 +7,7 @@ import type { RoutingConfig, StepKind } from "./routing.ts"
 import { newestClaudeIds, orca, parseOrcaState } from "./executors/orca.ts"
 import type { OrcaExec } from "./executors/orca.ts"
 import { codexTrusted, findHook, hookFile, isHookProvider } from "./executors/governor-hook.ts"
+import type { CodexHook } from "./executors/codex-trust.ts"
 
 export type Level = "PASS" | "WARN" | "FAIL" | "INFO"
 export type Check = { readonly id: string; readonly section: "tm" | "orca" | "providers"; readonly level: Level; readonly message: string; readonly fix?: string }
@@ -21,6 +22,7 @@ export type DoctorDeps = {
   readonly readFile: (path: string) => Promise<string | null>
   readonly dirState: (path: string) => Promise<"ok" | "missing" | "unreadable">
   readonly current: () => Promise<CurrentInfo>
+  readonly codexHook?: () => Promise<CodexHook | null>   // tm's hook as Codex reports it
   readonly version?: string
   readonly timeoutMs?: number                 // per Orca call, default 5000
 }
@@ -201,9 +203,19 @@ export async function runDoctor(deps: DoctorDeps, opts: { provider?: string } = 
       const id = `provider:${agent}:hook`
       if (!at) add("providers", id, "WARN", `${agent}: tm hook is not in ${path}: its workers never hand off`, `tm hook install ${agent}`)
       else if (agent === "codex") {
-        const toml = await guarded(() => deps.readFile(`${deps.home}/.codex/config.toml`), ms)
-        if (toml.ok && codexTrusted(toml.value, path, at)) add("providers", id, "PASS", "codex: tm hook installed and trusted")
-        else add("providers", id, "WARN", "codex: tm hook is not trusted, Codex skips it silently", "start codex and trust the hook with /hooks")
+        const fix = "tm hook install codex  (or start codex and trust it with /hooks)"
+        const asked = deps.codexHook ? await guarded(deps.codexHook, ms) : null
+        const hook = asked?.ok ? asked.value : null
+        const trusted = hook ? hook.trustStatus === "trusted" || hook.trustStatus === "managed" : false
+        if (hook && trusted && !hook.enabled) add("providers", id, "WARN", "codex: tm hook is turned off in Codex", "start codex and turn it on with /hooks")
+        else if (hook && trusted) add("providers", id, "PASS", "codex: tm hook installed and trusted")
+        else if (hook) add("providers", id, "WARN", `codex: tm hook is not trusted (${hook.trustStatus}), Codex skips it silently`, fix)
+        else if (asked?.ok) add("providers", id, "WARN", `codex: Codex does not list the tm hook of ${path}`, fix)
+        else {                                       // Codex cannot be asked: a recorded hash is all there is to see
+          const toml = await guarded(() => deps.readFile(`${deps.home}/.codex/config.toml`), ms)
+          if (toml.ok && codexTrusted(toml.value, path, at)) add("providers", id, "PASS", "codex: tm hook installed, trust recorded (Codex could not be asked if it is current)")
+          else add("providers", id, "WARN", "codex: tm hook is not trusted, Codex skips it silently", fix)
+        }
       } else add("providers", id, "PASS", `${agent}: tm hook installed`)
     }
   }
