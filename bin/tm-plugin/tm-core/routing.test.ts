@@ -48,6 +48,7 @@ Deno.test("[route] a step's own agent, model and effort win over the table", () 
 Deno.test("[route] a disabled, uninstalled or unknown provider falls back to claude and says from where", () => {
   const off = pickRoute("implement", { providers: ["claude", "copilot"] }, all)
   assertEquals(off, { kind: "implement", agent: "claude", model: "opus", effort: "low", fallbackFrom: "codex" })
+  assertEquals(pickRoute("implement", {}, ["claude"], { agent: "codex", effort: "xhigh" }).effort, "low", "another agent's effort is not carried over")
   assertEquals(pickRoute("search", {}, ["claude", "codex"]), { kind: "search", agent: "claude", model: "opus", effort: "low", fallbackFrom: "copilot" })
   assertEquals(pickRoute("implement", { routing: { implement: { agent: "nope", model: "m" } } }, all).fallbackFrom, "nope")
   assertEquals(pickRoute("implement", {}, all, { agent: "ghost", model: "m" }).fallbackFrom, "ghost")

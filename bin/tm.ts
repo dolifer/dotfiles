@@ -449,8 +449,10 @@ async function createTask(input: NewInput): Promise<void> {
     }
 
     await saveTask(task)
-    await setActive(id)
-    if (SESSION_ID) await recordSession(task, [1], "new")
+    if (!(await chatHeldElsewhere(id))) {
+      await setActive(id)
+      if (SESSION_ID) await recordSession(task, [1], "new")
+    }
     await writeStepDetails(slug, id, input.steps)
 
     // every new task starts with a draft spec
@@ -479,7 +481,9 @@ async function createTask(input: NewInput): Promise<void> {
   console.log(`  ${formatSpecStatus(spec)}`)
   console.log(`\nRoot: ${root}`)
   if (!POINTER_ID) console.log(`No session here: name it per command, e.g. tm status --task ${id}`)
-  if (!steps.length) console.log(POINTER_ID ? "Next: tm plan" : `Next: tm plan ${id}`)
+  const held = await chatHeldElsewhere(id)
+  if (held) console.log(`Not attached: this chat is on ${held}. To work on ${id}, ${newChatFor(id)}`)
+  else if (!steps.length) console.log(POINTER_ID ? "Next: tm plan" : `Next: tm plan ${id}`)
 }
 
 async function cmdNew(args: string[]): Promise<void> {
@@ -1041,6 +1045,7 @@ async function cmdRun(args: string[]): Promise<void> {
   const opt = (name: string) => { const i = args.indexOf(name); return i === -1 ? undefined : args[i + 1] }
   const id = args.find((a, i) => !a.startsWith("--") && !/^\d+$/.test(a) && !["--max", "--retry", "--redispatch", "--via", "--timeout"].includes(args[i - 1]))
   let { task, root } = await activeOrExit(id)
+  await refuseSecondTask(task.id)
   const ts = new Date().toISOString()
 
   const retry = opt("--retry")
@@ -2766,6 +2771,7 @@ async function cmdSwitch(id: string, from: string): Promise<void> {
   const found = await findEntryAcrossProjects(id)
   if (!found) { console.error(`Task not found: ${id}`); Deno.exit(1) }
   const { entry, root } = found
+  await refuseSecondTask(entry.id)
 
   const task = await locked(async () => {
     // Pause the current active task. Without a session, only one that was named: never a guessed one
@@ -2990,6 +2996,7 @@ async function cmdResume(id: string): Promise<void> {
   let status = "No session here: printed only, not attached."
   if (task.status === "done") status = "This task is done: printed to read, not attached."
   else if (POINTER_ID) {
+    await refuseSecondTask(task.id)
     task = await locked(async () => {
       const now = (await loadTask(task.slug)) ?? task
       const next = now.status === "paused" ? { ...now, status: "active" as const } : now
@@ -3100,6 +3107,23 @@ async function setActive(taskId: string): Promise<void> {
   if (POINTER_ID) await locked(() => writeSessionPointer(pointerIo, HOME, POINTER_ID, taskId))
 }
 
+// A chat takes one task, so another one never starts in a context full of the last. Returns the task this chat holds.
+async function chatHeldElsewhere(id: string): Promise<string> {
+  if (!POINTER_ID || IS_WORKER) return ""
+  const held = await readSessionPointer(pointerIo, HOME, POINTER_ID)
+  return held && held !== id && await findEntryAcrossProjects(held) ? held : ""
+}
+
+// How to take the other task: Claude clears by itself, a Codex chat is cleared by the user
+const newChatFor = (id: string) => SESSION_ID ? `type /tm-switch ${id}` : `type /clear, then: tm resume ${id}`
+
+async function refuseSecondTask(id: string): Promise<void> {
+  const held = await chatHeldElsewhere(id)
+  if (!held) return
+  console.error(`This chat is on ${held}, and ${id} needs a new chat: ${newChatFor(id)}`)
+  Deno.exit(1)
+}
+
 type Active = { task: Task; root: string; how: "task" | "session" | "worktree" }
 
 let toldWorktree = false
@@ -3182,6 +3206,7 @@ async function cmdAttach(id: string): Promise<void> {
     Deno.exit(1)
   }
   if ((await loadTask(entry.slug))?.status === "done") { console.error(`${entry.id} is done and cannot be attached; read it with tm show ${entry.id}`); Deno.exit(1) }
+  await refuseSecondTask(entry.id)
   await setActive(entry.id)
   if (!IS_WORKER) await nameOrcaCaller(entry)
   console.log(`Attached to ${entry.id}: ${entry.title}`)
@@ -3224,7 +3249,7 @@ async function cmdWorktree(id: string): Promise<void> {
     Deno.exit(1)
   }
 
-  if (entry.status !== "done") await setActive(entry.id)
+  if (entry.status !== "done" && !(await chatHeldElsewhere(entry.id))) await setActive(entry.id)
 
   // update index entry with worktree path: the real one, because that is what a shell or session in it reports
   const place    = inside && existsOnDisk(`${worktree}/${inside}`) ? `${worktree}/${inside}` : worktree

@@ -98,7 +98,7 @@ export function handedOff(events: readonly TmEvent[], step: number): boolean {
 // A step still running must be closed as failed first: --retry refuses it until then
 export const tooManyHandoffs = (n: number, isRunning = false) =>
   `step ${n} handed off more than ${MAX_HANDOFFS} times: it does not fit one context; ` +
-  `${isRunning ? `once its worker has finished, tm run --redispatch ${n} marks it failed; then ` : ""}split it (tm plan), or tm run --retry ${n}`
+  `${isRunning ? `once its worker has finished, tm run --redispatch ${n} marks it failed; then ` : ""}make it smaller (tm step ${n} --from-stdin), then tm run --retry ${n}`
 
 // ── the decision ─────────────────────────────────────────────────────────────
 

@@ -164,6 +164,8 @@ Tasks can share one repo, branch and worktree. A task's checkout is its `tm work
 
 ## Coordinator (auto-task)
 
+A chat takes one task. In Claude Code, `/tm-new`, `/tm-attach`, `/tm-resume` and `/tm-switch` for another task save the handoff, clear the conversation and continue there. The shell commands `tm attach`, `tm resume`, `tm switch` and `tm run <id>` refuse a second task and say what to type: `/tm-switch <id>` in Claude, `/clear` then `tm resume <id>` in Codex. `tm new` still creates the task and leaves the chat on the old one. Copilot gives tm no session id, so this rule does not cover it.
+
 When `tm attach`, `tm resume` or `tm run` picks up a task in Orca, it names the calling chat or terminal tab after the task, for example `TM-007: 2. Build auth flow` while step 2 is active and `TM-007 · Build auth flow` with no active step. `tm done` and `tm accept` update it. This also works with `--json`, `--redispatch` and `--via orca`. The name stays after completion. A stopped run, a worker or a shell without an Orca session or terminal handle leaves the title alone. Naming is best effort and never changes the workspace name.
 
 `/tm-run` makes the session a coordinator: it loops on `tm run --json` and starts each ready step as a parallel `step-worker` subagent, up to `maxParallel` (default 3), until a gate or the stop line. tm decides; the session only carries it out.
@@ -268,7 +270,7 @@ Change them with `/tm-config softTokens 100000` or `tm config softTokens 100000`
 | Claude subagent worker (`/tm-run`) | Hard limit only, the same message. Its step is not handed out again before it has returned |
 | Codex or Copilot main session | It cannot clear itself. It is told to save the handoff and to give you the command for a new session: `tm resume <id>` |
 
-It does not loop. After two restarts with no step closed, a main session says so and stops restarting until a step closes or you run `/tm-governor on`. The third handoff of one step fails the step: split it, or run `tm run --retry <n>`. For a subagent worker, first run `tm run --redispatch <n>` once it has returned: that marks the step failed. If the handoff cannot be written, nothing is cleared.
+It does not loop. After two restarts with no step closed, a main session says so and stops restarting until a step closes or you run `/tm-governor on`. The third handoff of one step fails the step: make it smaller with `tm step <n> --from-stdin`, then run `tm run --retry <n>`. For a subagent worker, first run `tm run --redispatch <n>` once it has returned: that marks the step failed. If the handoff cannot be written, nothing is cleared.
 
 ### Install the hook
 

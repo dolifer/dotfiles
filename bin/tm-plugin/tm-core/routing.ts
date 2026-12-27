@@ -72,7 +72,7 @@ export function pickRoute(kindIn: string | undefined, cfg: RoutingConfig, instal
   const usable = agent === "claude" || (installed.includes(agent) && (!!str(explicit.agent) || enabled.includes(agent)))
   if (!usable) {
     const fb = claudeFallback(kind)
-    return { kind, ...fb, effort: str(explicit.effort) ?? fb.effort, fallbackFrom: agent }
+    return { kind, ...fb, fallbackFrom: agent }        // the step's model and effort were meant for that agent
   }
   const other = agent !== base.agent                       // base.model belongs to another agent
   const model = str(explicit.model) ?? (other ? undefined : base.model)

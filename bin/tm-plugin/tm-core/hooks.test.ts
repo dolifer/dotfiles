@@ -159,6 +159,16 @@ out.pastedSwitch = (await fire("prompt.submit", s, { text: "\\n/tm-switch TM-001
 await s.later()
 await s.idle()
 out.switched = task(s)
+// attach, resume and new take another task the way switch does
+out.moved = []
+for (const [i, [name, arg]] of [["tm-attach", "TM-002"], ["tm-resume", "TM-001"], ["tm-new", "Four"]].entries()) {
+  s.answer = async () => clearing(s, "m" + i)
+  s.ran.length = 0
+  const said = (await command(name, s, arg)).text
+  await s.later()
+  await s.idle()
+  out.moved.push([said.includes("The conversation is cleared"), s.ran.map(c => c.command), task(s), pointers()["m" + i]])
+}
 console.log(JSON.stringify(out))
 `
 
@@ -513,6 +523,7 @@ Deno.test("[hooks] /tm-switch clears and resumes the other task; a failed clear 
   assertEquals(out.text, [{}, {}, {}, {}])
   assert(out.pastedSwitch.includes("Switching to TM-001"), out.pastedSwitch)
   assertEquals(out.switched, "TM-001")
+  assertEquals(out.moved, ["TM-002", "TM-001", "TM-004"].map(id => [true, ["clear"], id, id]))
 })
 
 Deno.test("[hooks] the context governor: soft, hard, waiting, pause, failures", async () => {
