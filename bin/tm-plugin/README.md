@@ -11,13 +11,13 @@ In a new Codex thread, select the skill from the `$` picker. Codex CLI 0.179.0 s
 - `$tm:tm status` shows the current task. Try `$tm:tm plan TM-007` to propose steps.
 - `$tm:tm-run TM-007` coordinates an approved auto-task. Codex uses `tm run TM-007 --json --max 1` because parallel completions can overwrite each other. Without a worker it can execute one brief inline. Independent review still requires a separate reviewer.
 
-Claude Code and Codex use the same CLI, configuration and `~/.tm` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane, context hooks and transcript reports stay in Claude Code.
+Claude Code and Codex use the same CLI, configuration and `~/.tm` store. Codex uses `codex-<CODEX_THREAD_ID>` for its session pointer, falling back to `CODEX_SESSION_ID`. Claude session IDs take precedence. The rest of this guide describes the Claude UI. Its slash commands, pane and transcript reports stay in Claude Code; the [context governor](#context-governor) covers Codex too, through `tm hook`.
 
 ## GitHub Copilot
 
 From the dotfiles checkout, run `bash scripts/tm-plugin.sh --copilot-only` with Deno installed. This builds `~/.local/bin/tm` and links the `tm` and `tm-run` skills under `~/.copilot/skills`. The normal installer links them when the `copilot` CLI is on `PATH`. Keep the checkout in place and `~/.local/bin` on `PATH`.
 
-Copilot loads the task-management skill for ordinary `tm` requests and `tm-run` for autonomous coordination. The coordinator uses `tm run <id> --json --max 1` and Copilot's native subagent delegation when available. The Claude pane, context hooks and transcript reports remain Claude-specific.
+Copilot loads the task-management skill for ordinary `tm` requests and `tm-run` for autonomous coordination. The coordinator uses `tm run <id> --json --max 1` and Copilot's native subagent delegation when available. The Claude pane and transcript reports remain Claude-specific; the [context governor](#context-governor) covers Copilot too, through `tm hook`.
 
 The CLI does not use a Copilot session ID, so a Copilot session holds no current task: name it in every command, with the positional id or `--task <id>`.
 
@@ -27,7 +27,7 @@ The CLI does not use a Copilot session ID, so a Copilot session holds no current
 tm update
 ```
 
-This gets the newest dotfiles (local edits are kept), rebuilds `~/.local/bin/tm`, refreshes the Claude Code plugin and the Codex and Copilot skills, and checks that Claude Code took the new version. `dot update` does the same as part of the full dotfiles install. The first install is `dot install`, or `bash ~/.dotfiles/scripts/tm-plugin.sh` for tm alone. In open Claude sessions, run `/reload-plugins` or restart afterwards.
+This gets the newest dotfiles (local edits are kept), rebuilds `~/.local/bin/tm`, refreshes the Claude Code plugin and the Codex and Copilot skills, [installs and trusts the hook](#install-the-hook), and checks that Claude Code took the new version. `dot update` does the same as part of the full dotfiles install. The first install is `dot install`, or `bash ~/.dotfiles/scripts/tm-plugin.sh` for tm alone. In open Claude sessions, run `/reload-plugins` or restart afterwards.
 
 The version is semver from [GitVersion](https://gitversion.net) (`GitVersion.yml`), worked out when `tm` is built, plus the commit: `0.3.0+<commit>` on the tag `v0.3.0`, `0.3.1-4+<commit>` four commits later, with `.edits` added for uncommitted changes. To release, tag main: `git tag v0.4.0 && git push origin v0.4.0`. `+semver: minor` or `+semver: major` in a commit message raises that part. Without GitVersion the installer uses `git describe`. `tm version` shows the version; `claude plugin list` shows the commit part. `plugin.json` has no version number on purpose, because Claude Code skips an update when the number stays the same.
 
@@ -105,6 +105,7 @@ From a terminal, `tm new --from-stdin` does steps 1 and 2 in one go.
 - `/tm-resume <id>` — start a fresh session on a task: attaches it and gives Claude the output of `tm resume`
 - `/tm-list`, `/tm-attach <id>`, `/tm-switch <id>` — list tasks, pick one up in this session, or switch: saves the handoff, clears the conversation and resumes the other task in the same session
 - A `/tm-…` command pasted with a space or an empty line before the slash still runs. Claude Code then shows its output as "Prompt dropped by a hook: tm: …"
+- `/tm-governor on|off|status` — context limits: this session's limits, tokens and restarts, or turn the governor on or off (see Context governor)
 - `/tm-config`, `/tm-audit`, `/tm-cost` — settings, session efficiency report, token usage
 - `tm stats [<id>] [--json]` — done/blocked/failed, clock time, retries and planned route per step. The tm pane shows the same numbers; `orca-panel/` is an Orca sidebar panel for them
 - `/tm-doctor` — read-only health check (see Providers and Orca)
@@ -247,12 +248,61 @@ After the review passes at stop line `pr` or `merged`, `tm run` stops with `pr`.
 - `tm pr dispose <comment-id> fix|decline|issue "<text>"` gives a comment exactly one disposition: what was fixed, why not, or a follow-up issue title.
 - `tm pr push` refuses while any comment lacks a disposition, then pushes all repairs at once and posts one reply per comment, creating the follow-up issues.
 
-## Session health
+## Context governor
 
-Shows context usage % in the pane. At configurable thresholds:
-- 70% — amber badge in pane
-- 85% — toast + offer to write handoff
-- 95% — blocks next prompt until handoff is written
+A session or worker with a tm task hands off and goes on in a fresh context before its own fills up, so a task can run through as many contexts as it needs without auto-compaction. A session without a task is never stopped. The pane shows the context % and both limits.
+
+There are two limits, each a % of the context window and a number of tokens; the lower one counts.
+
+| Limit | Default | What happens |
+|---|---|---|
+| Soft | 40% or 120,000 tokens | Work goes on until a step closes, then the session hands off |
+| Hard | 60% or 180,000 tokens | It stops mid-step and hands off |
+
+Change them with `/tm-config softTokens 100000` or `tm config softTokens 100000` (also `hardTokens`, `softAt`, `hardAt`). Saved limits apply to every session on this Mac. `/tm-governor on|off|status` or `tm governor on|off|status` switches it or shows the limits.
+
+| Who | At the limit |
+|---|---|
+| Claude main session | Further work tools are refused (`tm` commands still run, except `tm run`). When the turn ends, tm writes the handoff from the conversation, runs `/clear`, resumes the task and starts the next turn. It waits for running subagents first. After a closed step, `guided` and `auto-step` name the next step and wait for you; `auto-task` goes on with `/tm-run` |
+| Orca worker on Claude, Codex or Copilot | Hard limit only. `tm hook` tells it once to reach a clean point, save a note with `tm handoff <n> --from-stdin`, report and stop. When it has reported, `tm run --via orca` starts a new worker on the same step, agent, model and effort, with the note in its brief |
+| Claude subagent worker (`/tm-run`) | Hard limit only, the same message. Its step is not handed out again before it has returned |
+| Codex or Copilot main session | It cannot clear itself. It is told to save the handoff and to give you the command for a new session: `tm resume <id>` |
+
+It does not loop. After two restarts with no step closed, a main session says so and stops restarting until a step closes or you run `/tm-governor on`. The third handoff of one step fails the step: split it, or run `tm run --retry <n>`. If the handoff cannot be written, nothing is cleared.
+
+### Install the hook
+
+```
+tm hook install              # all three; or: tm hook install codex
+tm doctor                    # says if a hook is missing, not trusted or turned off
+```
+
+`tm update` and `dot update` do this for each of the three agents on `PATH`. The hook goes after the hooks that are already in `~/.claude/settings.json`, `~/.codex/hooks.json` and `~/.copilot/hooks/tm.json`; an older tm entry is updated where it is, and running it again changes nothing. The Claude main session and subagents need only the plugin.
+
+Claude Code and Codex show the hook as "tm context governor" (`statusMessage`). Copilot's hook format has no name or message field, so there you see only the command.
+
+Codex skips a hook that is not trusted, and changing or moving its entry in `hooks.json` loses the trust. The install therefore also trusts it, without asking you: it takes the hook's current hash from `codex app-server` and has Codex save it, the same as `/hooks` in Codex. It does this only for tm's own command and never for other hooks. **This means that a `tm update` can change what the hook runs without a new question from Codex.** If you turned the hook off in `/hooks`, it stays off. If Codex cannot be asked, the install fails with a message: trust the hook in `/hooks`. Claude Code and Copilot have no trust step for hooks in your own home folder.
+
+### Limitations
+
+- Keep the limits well above the size a session starts with. With many MCP servers and skills a Claude session can hold about 60,000 tokens after its first tool calls; a limit below that only leads to the pause. Codex and Copilot workers started at about 15,000 and 21,000 tokens.
+- `tm hook` runs after a tool call and reads the usage of the call before it, so a worker can go over the limit by one or two calls.
+- A Claude worker's transcript does not give its window size. The hook assumes 200,000 tokens, so the hard limit is 120,000 by default, also on a 1M model.
+- Nothing forces a worker to obey: one that ignores the message keeps running. In tests Haiku took it for a prompt injection, so do not route long steps to Haiku.
+- A note is only as good as the model that writes it. In a live test a Copilot worker claimed one line too many, and the step's check caught it. Give long steps `checks`.
+- Copilot gives its commands no session id, so its main session is only covered inside a `tm worktree` folder.
+- The Codex and Copilot log formats that the hook reads are not stable interfaces. When the usage cannot be read, the hook does nothing.
+
+### As an example of a Claude Code mod
+
+`hooks/register.tsx` shows a few things that are easy to get wrong:
+
+- Run `/clear` from a `$.clock.after(0, …)` timer, not from a hook or command that the turn waits for.
+- `/clear` empties `$.state`. Keep what must survive it, such as the restart count, in `$.store`.
+- `/clear` answers before the new conversation's `classic.SessionStart` hook has finished. Wait for that hook before you use state it sets.
+- `$.prompt.submit` refuses text that starts with `/`. Start a command or skill with `$.command.run`.
+- When `tool.call` returns `deny`, say that no part of the call ran, or the model may record it as done.
+- A `turn.step` with an `agentId` gives a subagent's usage; `$.session.append` with that `agentId` sends it a message without stopping it.
 
 ## ADHD mode
 
@@ -272,7 +322,7 @@ Set plugin options via `/config tm.*` or in `.claude/settings.json` under `plugi
 |-----|---------|-------------|
 | `adhdMode` | `on` | Compact responses |
 | `workRules` | `on` | Token-budget rules (subagents for reviews, read once, no base64 transfers) |
-| `governor` | `on` | Hand off and continue in a fresh context before it fills |
+| `governor` | `on` | Hand off and continue in a fresh context before it fills (see Context governor) |
 | `softAt` | `40` | Context % to finish the step, then hand off |
 | `hardAt` | `60` | Context % to stop mid-step |
 | `softTokens` | `120000` | Soft limit in tokens; the lower of the two wins |
