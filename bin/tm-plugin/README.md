@@ -268,7 +268,7 @@ Change them with `/tm-config softTokens 100000` or `tm config softTokens 100000`
 | Claude subagent worker (`/tm-run`) | Hard limit only, the same message. Its step is not handed out again before it has returned |
 | Codex or Copilot main session | It cannot clear itself. It is told to save the handoff and to give you the command for a new session: `tm resume <id>` |
 
-It does not loop. After two restarts with no step closed, a main session says so and stops restarting until a step closes or you run `/tm-governor on`. The third handoff of one step fails the step: split it, or run `tm run --retry <n>`. For a subagent worker, first run `tm run --redispatch <n>` once it has returned: that marks the step failed. If the handoff cannot be written, nothing is cleared.
+It does not loop. After two restarts with no step closed, a main session says so and stops restarting until a step closes or you run `/tm-governor on`. The third handoff of one step fails the step: make it smaller with `tm step <n> --from-stdin`, then run `tm run --retry <n>`. For a subagent worker, first run `tm run --redispatch <n>` once it has returned: that marks the step failed. If the handoff cannot be written, nothing is cleared.
 
 ### Install the hook
 
