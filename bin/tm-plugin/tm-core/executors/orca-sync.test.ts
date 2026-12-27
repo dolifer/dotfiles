@@ -93,6 +93,15 @@ Deno.test("[sync] Orca's status reaches a running step; a step tm closed is left
   assert(!r.mirrored.some(m => m.n === 2 || m.n === 4))
 })
 
+Deno.test("[sync] a handed-off step is freed once Orca says its worker has ended", async () => {
+  const app = orcaApp()
+  const first = await syncSteps(app.exec, EMPTY_ORCA_STATE, input([step(1, []), step(2, []), step(3, [])]))
+  app.tasks[0].status = "failed"; app.tasks[1].status = "completed"; app.tasks[2].status = "dispatched"
+  const gone = { attemptStarted: true, handedOff: true }
+  const r = await syncSteps(app.exec, first.state, input([step(1, [], "running", gone), step(2, [], "running", gone), step(3, [], "running", gone)]))
+  assertEquals(r.mirrored.map(m => [m.n, m.to]), [[1, "pending"], [2, "pending"]])
+})
+
 Deno.test("[sync] a step tm closed completes its Orca task, once", async () => {
   const app = orcaApp()
   const first = await syncSteps(app.exec, EMPTY_ORCA_STATE, input([step(1, []), step(2, [])]))

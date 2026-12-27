@@ -5,6 +5,7 @@ import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
 import { formatDoctor, runDoctor } from "./doctor.ts"
 import type { Check, DoctorDeps } from "./doctor.ts"
 import type { OrcaExec } from "./executors/orca.ts"
+import { withHook } from "./executors/governor-hook.ts"
 
 const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" })
 const claudeModels = [{ id: "claude-opus-5-6", label: "Opus 5.6" }, { id: "claude-sonnet-5-5", label: "Sonnet 5.5" }, { id: "claude-haiku-5", label: "Haiku 5" }]
@@ -37,10 +38,18 @@ function fakeExec(replies: Replies): { exec: OrcaExec; calls: string[] } {
   return { exec, calls }
 }
 
+const hook = (p: string) => withHook(p as "claude", null, "/h")!
+const HOOKS: Record<string, string> = {
+  "/h/.claude/settings.json": hook("claude"),
+  "/h/.codex/hooks.json": hook("codex"),
+  "/h/.codex/config.toml": '[hooks.state."/h/.codex/hooks.json:post_tool_use:0:0"]\ntrusted_hash = "sha256:x"\n',
+  "/h/.copilot/hooks/tm.json": hook("copilot"),
+}
+
 function deps(replies: Replies, over: Partial<DoctorDeps> = {}, files: Record<string, string> = {}, env: Record<string, string> = {}): DoctorDeps {
   return {
     exec: fakeExec(replies).exec, env: (k) => env[k], home: "/h", root: "/r", version: "tm 0.2.0 (test)", timeoutMs: 80,
-    readFile: (p) => Promise.resolve(files[p] ?? null),
+    readFile: (p) => Promise.resolve(p in files ? files[p] : HOOKS[p] ?? null),
     dirState: () => Promise.resolve("ok"),
     current: () => Promise.resolve({ mode: "session", id: "TM-001", dir: "/h/.tm/tasks/tm-001" }),
     ...over,
@@ -71,7 +80,7 @@ Deno.test("[doctor] Orca missing: one WARN, no provider checks, exit ok", async 
   assertEquals(orcaRows.map(c => [c.id, c.level]), [["orca:installed", "WARN"]])
   assertEquals(orcaRows[0].message, "Orca not installed: tm runs without it, non-Claude routes fall back to Claude")
   assertEquals(r.ok, true)
-  assertEquals(r.kinds.find(k => k.kind === "implement"), { kind: "implement", route: "codex gpt-6.3-astra", runsOn: "claude sonnet", fallback: true })
+  assertEquals(r.kinds.find(k => k.kind === "implement"), { kind: "implement", route: "codex gpt-6.3-astra", runsOn: "claude opus low", fallback: true })
 })
 
 Deno.test("[doctor] app not running: WARN, provider reads skipped", async () => {
@@ -88,7 +97,7 @@ Deno.test("[doctor] provider in providers but not installed: WARN with the fallb
   const r = await runDoctor(deps(noCodex))
   const c = find(r.checks, "provider:codex:installed")!
   assertEquals(c.level, "WARN")
-  assertStringIncludes(c.message, "implement, test, docs on claude sonnet")
+  assertStringIncludes(c.message, "implement, test, docs on claude opus low")
   assert(c.fix)
   assertEquals(r.ok, true)
   const noClaude = await runDoctor(deps({ ...green(), "agent installed": { agents: [{ id: "codex" }] } }))
@@ -115,8 +124,8 @@ Deno.test("[doctor] a kind routed to a provider outside providers is a WARN with
   const c = find(r.checks, "provider:codex:enabled")!
   assertEquals(c.level, "WARN")
   assertStringIncludes(c.message, "implement, test, docs")
-  assertStringIncludes(c.message, "claude sonnet")
-  assertEquals(r.kinds.find(k => k.kind === "test")?.runsOn, "claude sonnet")
+  assertStringIncludes(c.message, "claude opus low")
+  assertEquals(r.kinds.find(k => k.kind === "test")?.runsOn, "claude opus low")
   assertEquals(r.ok, true)
 })
 
@@ -182,4 +191,24 @@ Deno.test("[doctor] orca.json of the active task: readable, absent, broken", asy
   assertStringIncludes(find(good.checks, "orca:json")!.message, "run run_1, 1 step(s)")
   assertEquals(find((await runDoctor(deps(green()))).checks, "orca:json")?.level, "INFO")
   assertEquals(find((await runDoctor(deps(green(), {}, { [path]: "{nope" }))).checks, "orca:json")?.level, "WARN")
+})
+
+Deno.test("[doctor] reports a missing and an untrusted worker hook", async () => {
+  const r = await runDoctor(deps(green(), {}, { "/h/.claude/settings.json": "{}", "/h/.codex/config.toml": "" }))
+  assertEquals(find(r.checks, "provider:claude:hook")?.level, "WARN")
+  assertStringIncludes(find(r.checks, "provider:claude:hook")!.fix!, "tm hook install claude")
+  assertStringIncludes(find(r.checks, "provider:codex:hook")!.message, "not trusted")
+  assertEquals(find(r.checks, "provider:copilot:hook")?.level, "PASS")
+})
+
+Deno.test("[doctor] the codex hook's trust is what Codex reports, not that a hash is recorded", async () => {
+  const hook = { key: "k", eventName: "postToolUse", source: "user", sourcePath: "/h/.codex/hooks.json", enabled: true, currentHash: "x", trustStatus: "trusted" as const }
+  const check = async (codexHook: DoctorDeps["codexHook"]) => find((await runDoctor(deps(green(), { codexHook }))).checks, "provider:codex:hook")!
+  assertEquals((await check(() => Promise.resolve(hook))).level, "PASS")
+  const modified = await check(() => Promise.resolve({ ...hook, trustStatus: "modified" }))
+  assertEquals(modified.level, "WARN")
+  assertStringIncludes(modified.fix!, "tm hook install codex")
+  assertStringIncludes((await check(() => Promise.resolve({ ...hook, enabled: false }))).message, "turned off")
+  assertStringIncludes((await check(() => Promise.resolve(null))).message, "does not list")
+  assertStringIncludes((await check(() => Promise.reject(new Error("no codex")))).message, "trust recorded")
 })

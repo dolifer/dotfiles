@@ -9,6 +9,9 @@ import {
 import { markStepDone, parseStepDetail, serialiseStepDetail, parseTask, serialiseTask } from "./store.ts"
 import type { Spec, StepDetail, Task, StepStatus } from "./types.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 const spec: Spec = {
   ...emptySpec("TM-007", "Autonomous tm", "Run tasks to their stop line"),
   nonGoals: ["Rex"],

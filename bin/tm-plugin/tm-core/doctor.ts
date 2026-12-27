@@ -2,10 +2,12 @@
 // Every outside effect (orca, env, files) is injected, so it is unit-tested; tm.ts only wires the real ones.
 
 import { legacyTasksDir, storePaths } from "./store.ts"
-import { DEFAULT_PROVIDERS, STEP_KINDS, claudeFallbackModel, formatRoute, parseProviders, parseRouteSetting, pickRoute, subagentRoute, tableRoute } from "./routing.ts"
+import { DEFAULT_PROVIDERS, STEP_KINDS, claudeFallback, formatRoute, parseProviders, parseRouteSetting, pickRoute, subagentRoute, tableRoute } from "./routing.ts"
 import type { RoutingConfig, StepKind } from "./routing.ts"
 import { newestClaudeIds, orca, parseOrcaState } from "./executors/orca.ts"
 import type { OrcaExec } from "./executors/orca.ts"
+import { codexTrusted, findHook, hookFile, isHookProvider } from "./executors/governor-hook.ts"
+import type { CodexHook } from "./executors/codex-trust.ts"
 
 export type Level = "PASS" | "WARN" | "FAIL" | "INFO"
 export type Check = { readonly id: string; readonly section: "tm" | "orca" | "providers"; readonly level: Level; readonly message: string; readonly fix?: string }
@@ -20,6 +22,7 @@ export type DoctorDeps = {
   readonly readFile: (path: string) => Promise<string | null>
   readonly dirState: (path: string) => Promise<"ok" | "missing" | "unreadable">
   readonly current: () => Promise<CurrentInfo>
+  readonly codexHook?: () => Promise<CodexHook | null>   // tm's hook as Codex reports it
   readonly version?: string
   readonly timeoutMs?: number                 // per Orca call, default 5000
 }
@@ -60,11 +63,11 @@ class TimeoutError extends Error {
 
 const list = (xs: readonly string[]) => xs.join(", ")
 
-// "implement, test on claude sonnet; plan on claude opus"
+// "implement, test on claude opus low; plan on claude opus high"
 function fallbackText(kinds: readonly StepKind[]): string {
   const by = new Map<string, StepKind[]>()
-  for (const k of kinds) by.set(claudeFallbackModel(k), [...(by.get(claudeFallbackModel(k)) ?? []), k])
-  return [...by].map(([m, ks]) => `${list(ks)} on claude ${m}`).join("; ")
+  for (const k of kinds) by.set(formatRoute(claudeFallback(k)), [...(by.get(formatRoute(claudeFallback(k))) ?? []), k])
+  return [...by].map(([r, ks]) => `${list(ks)} on ${r}`).join("; ")
 }
 
 type Model = { id: string; label?: string; resolvedModel?: string }
@@ -190,6 +193,32 @@ export async function runDoctor(deps: DoctorDeps, opts: { provider?: string } = 
   const kindsOf = (agent: string) => STEP_KINDS.filter(k => table[k].agent === agent)
   const only = opts.provider
   const wanted = (agent: string) => !only || only === agent
+
+  // Workers are told to hand off by `tm hook`: without it they run into auto-compaction
+  if (!absent && saved.governor !== "off") {
+    for (const agent of enabled.filter(isHookProvider).filter(wanted)) {
+      const path = hookFile(agent, deps.home)
+      const file = await guarded(() => deps.readFile(path), ms)
+      const at = file.ok ? findHook(agent, file.value) : null
+      const id = `provider:${agent}:hook`
+      if (!at) add("providers", id, "WARN", `${agent}: tm hook is not in ${path}: its workers never hand off`, `tm hook install ${agent}`)
+      else if (agent === "codex") {
+        const fix = "tm hook install codex  (or start codex and trust it with /hooks)"
+        const asked = deps.codexHook ? await guarded(deps.codexHook, ms) : null
+        const hook = asked?.ok ? asked.value : null
+        const trusted = hook ? hook.trustStatus === "trusted" || hook.trustStatus === "managed" : false
+        if (hook && trusted && !hook.enabled) add("providers", id, "WARN", "codex: tm hook is turned off in Codex", "start codex and turn it on with /hooks")
+        else if (hook && trusted) add("providers", id, "PASS", "codex: tm hook installed and trusted")
+        else if (hook) add("providers", id, "WARN", `codex: tm hook is not trusted (${hook.trustStatus}), Codex skips it silently`, fix)
+        else if (asked?.ok) add("providers", id, "WARN", `codex: Codex does not list the tm hook of ${path}`, fix)
+        else {                                       // Codex cannot be asked: a recorded hash is all there is to see
+          const toml = await guarded(() => deps.readFile(`${deps.home}/.codex/config.toml`), ms)
+          if (toml.ok && codexTrusted(toml.value, path, at)) add("providers", id, "PASS", "codex: tm hook installed, trust recorded (Codex could not be asked if it is current)")
+          else add("providers", id, "WARN", "codex: tm hook is not trusted, Codex skips it silently", fix)
+        }
+      } else add("providers", id, "PASS", `${agent}: tm hook installed`)
+    }
+  }
 
   if (!absent) {
     // Routed agents that are not enabled: config-only, true with or without Orca running

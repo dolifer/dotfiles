@@ -4,6 +4,9 @@
 import { assertEquals } from "jsr:@std/assert"
 import { ownsPathspecs, planStepCommit, stepCommitMessage } from "./commit.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 Deno.test("[commit] owns globs become git pathspecs; parent paths are dropped", () => {
   assertEquals(ownsPathspecs(["bin/tm.ts", "bin/tm-plugin/**", "./a.txt", "../x", " "]),
     ["bin/tm.ts", ":(glob)bin/tm-plugin/**", "a.txt"])

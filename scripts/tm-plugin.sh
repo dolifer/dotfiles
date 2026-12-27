@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Build the shared tm CLI and install the Codex/Copilot skills and Claude Code plugin.
+# Build the shared tm CLI and install the Codex/Copilot skills, the Claude Code plugin and,
+# for each agent on PATH, tm's own hook (tm hook install; it is also trusted in Codex).
 # Run via install.sh or standalone: bash scripts/tm-plugin.sh [--codex-only|--copilot-only]
 #
 # `dot update` (through install.sh) and `tm update` both end here.
@@ -48,7 +49,7 @@ printf '{"version":"%s","date":"%s","clone":"%s"}\n' "$VERSION$EDITED" \
 # --quiet also silences the binary's own notice about optional tools that are not installed.
 NEW_TM="$HOME/.local/bin/.tm-new-$$"
 trap 'rm -f "$NEW_TM"' EXIT
-deno compile --quiet --include "$DOTFILES/bin/tm-build.json" --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca \
+deno compile --quiet --include "$DOTFILES/bin/tm-build.json" --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca,codex \
   --allow-net=localhost --output "$NEW_TM" "$DOTFILES/bin/tm.ts"
 "$NEW_TM" --version
 mv -f "$NEW_TM" "$HOME/.local/bin/tm"
@@ -72,14 +73,21 @@ link_skills() {
   return "$status"
 }
 
+install_hook() {
+  command -v "$1" >/dev/null 2>&1 || return 0
+  "$HOME/.local/bin/tm" hook install "$1"
+}
+
 skill_status=0
 if [[ ${1:-} == --codex-only ]] || { [[ -z ${1:-} ]] && command -v codex >/dev/null 2>&1; }; then
   link_skills "$HOME/.agents/skills" codex/tm skills/tm-run || skill_status=1
+  install_hook codex || skill_status=1
   if [[ ${1:-} == --codex-only ]]; then exit "$skill_status"; fi
 fi
 
 if [[ ${1:-} == --copilot-only ]] || { [[ -z ${1:-} ]] && command -v copilot >/dev/null 2>&1; }; then
   link_skills "$HOME/.copilot/skills" copilot/tm skills/tm-run || skill_status=1
+  install_hook copilot || skill_status=1
   if [[ ${1:-} == --copilot-only ]]; then exit "$skill_status"; fi
 fi
 
@@ -87,6 +95,8 @@ if ! command -v claude > /dev/null 2>&1; then
   echo "claude CLI not found, tm plugin skipped"
   exit "$skill_status"
 fi
+
+install_hook claude || skill_status=1
 
 # Output is captured first: with pipefail, `claude ... | grep -q` can fail although it matched
 markets="$(claude plugin marketplace list 2>/dev/null || true)"

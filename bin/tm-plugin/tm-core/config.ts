@@ -11,6 +11,7 @@ const STRING_OPTIONS: Partial<Record<keyof TmConfig, readonly string[]>> = {
   adhdMode: ["on", "off"],
   workRules: ["on", "off"],
   stepModel: ["haiku", "sonnet", "opus"],
+  governor: ["on", "off"],
   auditMode: ["silent", "badge", "full"],
   reviewAgent: ["claude", "codex"],
 }
@@ -18,9 +19,11 @@ const STRING_OPTIONS: Partial<Record<keyof TmConfig, readonly string[]>> = {
 export const CONFIG_DEFAULTS = {
   adhdMode:           "on"     as "on" | "off",
   workRules:          "on"     as "on" | "off",
-  warnAt:             70,
-  proposeAt:          85,
-  blockAt:            95,
+  governor:           "on"     as "on" | "off",
+  softAt:             40,
+  hardAt:             60,
+  softTokens:         120000,
+  hardTokens:         180000,
   autoAdvance:        false,
   stopOnStepComplete: true,
   stepModel:          "sonnet" as "haiku" | "sonnet" | "opus",
@@ -55,9 +58,11 @@ export function formatConfig(cfg: TmConfig, edit: string): string {
         "",
         `  adhdMode           ${cfg.adhdMode}`,
         `  workRules          ${cfg.workRules}`,
-        `  warnAt             ${cfg.warnAt}%`,
-        `  proposeAt          ${cfg.proposeAt}%`,
-        `  blockAt            ${cfg.blockAt}%`,
+        `  governor           ${cfg.governor}  (hand off before the context fills; the lower of % and tokens wins)`,
+        `  softAt             ${cfg.softAt}%  (finish the step, then hand off)`,
+        `  hardAt             ${cfg.hardAt}%  (stop mid-step)`,
+        `  softTokens         ${cfg.softTokens}`,
+        `  hardTokens         ${cfg.hardTokens}`,
         `  autoAdvance        ${cfg.autoAdvance}`,
         `  stopOnStepComplete ${cfg.stopOnStepComplete}`,
         `  stepModel          ${cfg.stepModel}`,
@@ -100,8 +105,11 @@ export function setConfig(cfg: TmConfig, key: string, raw: string): { ok: true; 
     if (key === "maxParallel" && (!Number.isSafeInteger(number) || number < 1)) {
       return { ok: false, error: "maxParallel must be a positive integer" }
     }
-    if (["warnAt", "proposeAt", "blockAt"].includes(key) && (number < 0 || number > 100)) {
+    if ((key === "softAt" || key === "hardAt") && (number < 0 || number > 100)) {
       return { ok: false, error: `${key} must be between 0 and 100` }
+    }
+    if ((key === "softTokens" || key === "hardTokens") && (!Number.isSafeInteger(number) || number < 1)) {
+      return { ok: false, error: `${key} must be a positive integer` }
     }
     value = number
   }

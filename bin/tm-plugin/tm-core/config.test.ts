@@ -22,6 +22,14 @@ Deno.test("[config] plugin options seed from canonical defaults", () => {
   assertEquals(cfg.providers, CONFIG_DEFAULTS.providers);
 });
 
+Deno.test("[config] the governor is on with no saved config", () => {
+  const cfg = configFromPluginOptions({});
+  assertEquals(
+    [cfg.governor, cfg.softAt, cfg.hardAt, cfg.softTokens, cfg.hardTokens],
+    ["on", 40, 60, 120000, 180000],
+  );
+});
+
 Deno.test("[config] reject invalid enum, boolean and numeric values", () => {
   for (
     const [key, value] of [
@@ -30,8 +38,11 @@ Deno.test("[config] reject invalid enum, boolean and numeric values", () => {
       ["autoAdvance", "sometimes"],
       ["maxParallel", "-1"],
       ["maxParallel", "1.5"],
-      ["warnAt", "101"],
-      ["warnAt", ""],
+      ["softAt", "101"],
+      ["hardAt", ""],
+      ["softTokens", "0"],
+      ["hardTokens", "1.5"],
+      ["governor", "maybe"],
     ]
   ) {
     assert(!setConfig(CONFIG_DEFAULTS, key, value).ok, `${key}=${value}`);

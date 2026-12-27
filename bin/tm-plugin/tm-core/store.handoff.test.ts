@@ -11,6 +11,9 @@ import {
 } from "./store.ts"
 import type { Handoff, StepDetail } from "./types.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 // ── storePaths ───────────────────────────────────────────────────────────
 
 Deno.test("storePaths puts the index in the home folder", () => {

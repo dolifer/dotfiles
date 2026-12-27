@@ -16,7 +16,12 @@ import type { TmConfig } from "../tm-core/config"
 import { PLAN_SYSTEM, planRequest } from "../tm-core/plan"
 import { findTask } from "../tm-core/registry"
 import { worktreeTask } from "../tm-core/current"
-import { handoffPrompt } from "../tm-core/handoff"
+import { handoffPrompt, HANDOFF_RESULT } from "../tm-core/handoff"
+import { contextLimits, decide, MAX_RESTARTS } from "../tm-core/governor"
+import { claudeModUsage, UNKNOWN_USAGE } from "../tm-core/usage"
+import type { Usage } from "../tm-core/usage"
+import { wrapUpText } from "../tm-core/executors/governor-hook"
+import type { Worker } from "../tm-core/executors/governor-hook"
 import { formatDuration, MARKS } from "../tm-core/stats"
 import type { TaskStats } from "../tm-core/stats"
 import type { Task, StepDetail, Spec, Autonomy } from "../tm-core/types"
@@ -32,8 +37,9 @@ const stepTitle       = atom({ plugin: "tm", key: "stepTitle" } as const,       
 const projectRootAtom = atom({ plugin: "tm", key: "projectRoot" } as const,     "")
 const hereRootAtom    = atom({ plugin: "tm", key: "hereRoot" } as const,        "")
 const contextPct      = atom({ plugin: "tm", key: "contextPct" } as const,      0)
-const healthBlocked   = atom({ plugin: "tm", key: "healthBlocked" } as const,   false)
-const healthDeferred  = atom({ plugin: "tm", key: "healthDeferredOnce" } as const, false)
+const contextUse      = atom({ plugin: "tm", key: "contextUse" } as const,      UNKNOWN_USAGE as Usage)
+const closedSeen      = atom({ plugin: "tm", key: "closedSeen" } as const,      { task: "", closed: 0 })
+const governorHeld    = atom({ plugin: "tm", key: "governorHeld" } as const,    "")
 const statsAtom       = atom({ plugin: "tm", key: "stats" } as const,           null as TaskStats | null)
 const paneOpen        = atom({ plugin: "tm", key: "paneOpen" } as const,        false)
 
@@ -158,12 +164,15 @@ async function forkHandoff($: EngineInterface, id: string, slug: string, stepN: 
   return { written: reply?.isAnswered ? reply.text : "", asOf }
 }
 
-async function doWriteHandoff($: EngineInterface, slug: string, id: string, stepN: number): Promise<{ ok: boolean; text: string }> {
+// isWritten: the file now holds what the fork wrote, not the previous handoff marked stale
+async function doWriteHandoff($: EngineInterface, slug: string, id: string, stepN: number): Promise<{ ok: boolean; isWritten: boolean; text: string }> {
   const { written, asOf } = await forkHandoff($, id, slug, stepN)
   const r = await tm($, ["handoff", "--from-stdin", "--as-of", asOf], await read($, hereRootAtom), id, written)
   const said = r.out.split("\n").filter((l, i) => i === 0 || l.startsWith("WARNING:")).join("\n")
-  return { ok: r.ok, text: r.ok ? said : `Handoff not written: ${r.out}` }
+  return { ok: r.ok, isWritten: r.ok && isWrittenHandoff(said), text: r.ok ? said : `Handoff not written: ${r.out}` }
 }
+
+const isWrittenHandoff = (out: string) => out.startsWith(HANDOFF_RESULT.written)
 
 // The pane and prompt show this task, or none
 async function showTask($: EngineInterface, task: Task | null) {
@@ -216,8 +225,11 @@ async function loadConfig(read: (p: string) => Promise<string>, home: string): P
   } catch { return {} }
 }
 
+type Told = { readonly why: string; readonly next: string }
+const BY_USER: Told = { why: "The user resumed a tm task.", next: "Act on an ACTION line if there is one, then wait for the user's next message." }
+
 // Attaches the task to this session. text is for the person, context for the model
-async function resumeTask($: EngineInterface, target: string): Promise<{ ok: boolean; text: string; context: string }> {
+async function resumeTask($: EngineInterface, target: string, told = BY_USER): Promise<{ ok: boolean; text: string; context: string }> {
   const r = await tm($, ["resume", "--", target], await read($, hereRootAtom))
   if (!r.ok) return { ok: false, text: r.out, context: "" }
   await refresh($)
@@ -227,7 +239,29 @@ async function resumeTask($: EngineInterface, target: string): Promise<{ ok: boo
   return {
     ok: true,
     text: `${head.replace(/^# /, "")}\n${status}\n${behind ? "The handoff is behind: see the digest Claude got." : "Handoff is current."}`,
-    context: `The user resumed a tm task. \`tm resume\` printed:\n\n${r.out}\n\nAct on an ACTION line if there is one, then wait for the user's next message.`,
+    context: `${told.why} \`tm resume\` printed:\n\n${r.out}\n\n${told.next}`,
+  }
+}
+
+// Clears the conversation, then resumes the task in it. Only from a timer: /clear waits for the turn or command that
+// asks for it. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
+// Returns what failed and what to type, or null. A failed clear leaves the session on its old task.
+// /clear answers before the new conversation's start hook has put back the folder and settings, so it waits for that.
+let sessionStarted = () => {}
+async function clearAndResume($: EngineInterface, id: string, told = BY_USER): Promise<string | null> {
+  let isCleared = false
+  try {
+    const started = new Promise<void>(resolve => { sessionStarted = resolve })
+    await $.command.run({ command: "clear" })
+    isCleared = true
+    await Promise.race([started, $.clock.sleep(5000)])
+    const r = await resumeTask($, id, told)
+    if (!r.ok) throw new Error(r.text)
+    await $.session.append({ message: { type: "user", content: [{ type: "text", text: r.context }] } })
+    await $.session.append({ message: { type: "system", content: [{ type: "text", text: r.text }] } })
+    return null
+  } catch (err) {
+    return `${err instanceof Error ? err.message : err}. Run ${isCleared ? "" : "/clear, then "}/tm-resume ${id}`
   }
 }
 
@@ -242,6 +276,200 @@ async function setUp($: EngineInterface, seed: TmConfig): Promise<{ cwd: string;
   const fileCfg = await loadConfig((p) => $.fs.read(p), home)
   update($, configAtom, () => ({ ...seed, ...fileCfg }))
   return { cwd, home }
+}
+
+// ── Context governor ──────────────────────────────────────────────────────────
+// Soft limit: the session restarts once a step closes. Hard limit: it stops mid-step. A restart is a handoff, /clear,
+// tm resume and a new turn. /clear empties $.state, so the count of restarts is in $.store. The rest belongs to one
+// conversation and goes with it: closedSeen (steps closed when the context was last under the limits) and governorHeld
+// (the task and its closed steps when the governor gave up; a newly closed step makes it stale).
+
+let mainTurn = 0  // main-loop turns begun here (and commands that clear): a restart asked for by an earlier one is out of date
+
+type Overflow = { act: "stop" | "pause"; task: Task; closed: number; hasClosed: boolean; tokens: number; isHard: boolean }
+
+const closedSteps = (task: Task) => task.steps.filter(s => s.status === "done" || s.status === "skipped" || s.status === "review").length
+const commas = (n: number) => n.toLocaleString("en-US")
+const heldKey = (id: string, closed: number) => `${id}:${closed}`
+const restartKey = (id: string) => `governor:${id}`
+
+// Restarts since a step last closed
+async function restartsSince($: EngineInterface, id: string, closed: number): Promise<number> {
+  const saved = await $.store.get(restartKey(id)) as { closed?: number; restarts?: number } | undefined
+  return saved?.closed === closed ? saved.restarts ?? 0 : 0
+}
+
+// Subagents that still work: /clear would cut them off
+const runningAgents = async ($: EngineInterface) =>
+  (await $.agent.list()).filter(a => LIVE.has(a.status)).length
+
+// An Orca worker's brief is in its conversation, so it is never cleared: `tm hook` tells it to hand off
+async function isWorker($: EngineInterface): Promise<boolean> {
+  if (await $.env.get("TM_ROLE") === "worker") return true
+  return (await $.session.messages()).some(m =>
+    m.role === "user" && m.text.includes("You are a dispatched worker") && /^tm [A-Za-z]+-\d+ step \d+:/m.test(m.text))
+}
+
+// Whether the main session has to stop now. null: no, also without a task or without a known context size.
+async function overflow($: EngineInterface): Promise<Overflow | null> {
+  const id = await read($, activeTaskId), slug = await read($, activeTaskSlug)
+  if (!id || !slug) return null
+  const cfg = await read($, configAtom)
+  const usage = claudeModUsage((await $.session.usage()).context)
+  const now = decide(usage, cfg)
+  if (!("tokens" in now)) return null  // off or unknown
+  const task = await loadTask((p) => $.fs.read(p), await homeDir($), slug)
+  if (!task || task.status === "done") return null
+
+  const closed = closedSteps(task)
+  const seen = await read($, closedSeen)
+  const isNewBase = now.state === "ok" || seen.task !== id || closed < seen.closed
+  if (isNewBase && (seen.task !== id || seen.closed !== closed)) update($, closedSeen, () => ({ task: id, closed }))
+  const isHard = now.state === "hard"
+  const hasClosed = !isNewBase && closed !== seen.closed
+  if (!isHard && !hasClosed) return null
+
+  if (await read($, governorHeld) === heldKey(id, closed) || await isWorker($)) return null
+  const isPaused = decide(usage, cfg, await restartsSince($, id, closed)).state === "pause"
+  return { act: isPaused ? "pause" : "stop", task, closed, hasClosed, tokens: now.tokens, isHard }
+}
+
+// tm commands, with text piped or written into them. Not tm run: it hands out steps nobody would start.
+function isTmCommand(command: string): boolean {
+  const parts = command
+    .replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n?[ \t]*\2(?=\n|$)/g, "$3")
+    .replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "x")
+    .split(/&&|\|\||(?<!>)&(?!>)|[;|\n]/)
+    .map(p => p.trim().replace(/^(?:\w+=\S*\s+)+/, "").split(/\s+/))
+    .filter(w => w[0])
+  const isTm = (w: string[]) => /^(?:\S*\/)?tm$/.test(w[0]!)
+  return parts.some(isTm) && parts.every(w => isTm(w) ? w[1] !== "run" : /^(?:cd|cat|echo|printf)$/.test(w[0]!))
+}
+
+// Tools that ask, report or stop something; every other one is work
+const CONTROL_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode", "SendMessage", "TaskStop", "TaskOutput", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TodoWrite"])
+
+function stopText(o: Overflow): string {
+  return `tm context governor: this conversation holds ${commas(o.tokens)} tokens, over its ${o.isHard ? "hard" : "soft"} limit${o.isHard ? "" : ", and a step has just closed"}. ` +
+    "This call was refused and no part of it ran. Start no more work; tm commands still run, except tm run. End your turn now with one line on where you stopped. " +
+    `tm then writes the handoff, clears the conversation and continues ${o.task.id} here.`
+}
+
+// Gives up until a step closes, the conversation changes or /tm-governor on. Claude says why: a chat app may show
+// neither toasts nor command output, but it shows a reply. Only from a timer, as clearAndResume.
+async function holdGovernor($: EngineInterface, id: string, closed: number, text: string) {
+  update($, governorHeld, () => heldKey(id, closed))
+  $.ui.toast(text, { place: "bar", key: "tm-governor" })
+  await $.prompt.submit({ text: `Message from tm for the user. Reply with exactly this text and use no tool:\n\n${text}` }).catch(() => null)
+}
+
+// Once the hook or command that asks for it is over
+function restartLater($: EngineInterface, o: Overflow, turn: number, hasHandoff = false) {
+  $.clock.after(0, () => {
+    void restart($, o, turn, hasHandoff).catch((err: unknown) =>
+      $.ui.toast(`${o.task.id}: restart failed: ${err instanceof Error ? err.message : err}`, { place: "bar", key: "tm-governor" }))
+  })
+}
+
+async function restart($: EngineInterface, o: Overflow, turn: number, hasHandoff = false) {
+  const { id, slug, activeStep } = o.task
+  // a newer turn checks the limits again when it ends
+  const isLate = async () => turn !== mainTurn || await read($, activeTaskId) !== id || await runningAgents($) > 0 ||
+    (await read($, configAtom)).governor === "off"
+  if (await isLate()) return
+  if (!hasHandoff) {
+    const handoff = await doWriteHandoff($, slug, id, activeStep)
+    if (await isLate()) return
+    if (!handoff.isWritten) {
+      return holdGovernor($, id, o.closed, `${id}: the context is full (${commas(o.tokens)} tokens), but no new handoff could be written, so nothing was cleared: ${handoff.text.split("\n")[0]}. Run /tm-governor on to try again, or /tm-handoff, /clear and /tm-resume ${id}.`)
+    }
+  }
+  await $.store.set(restartKey(id), { closed: o.closed, restarts: await restartsSince($, id, o.closed) + 1 })
+
+  const spec = await loadSpec((p) => $.fs.read(p), await homeDir($), slug)
+  const auto = effectiveAutonomy(spec, (await read($, configAtom)).autonomy)
+  const isRun = auto === "auto-task" && !!spec && specState(spec) === "approved"
+  const task = await loadTask((p) => $.fs.read(p), await homeDir($), slug) ?? o.task
+  const step = task.activeStep
+  // guided and auto-step: the user starts the next step
+  const isWaiting = o.hasClosed && !isRun
+  const failed = await clearAndResume($, id, {
+    why: "tm cleared the conversation because its context was full, and resumed the task.",
+    next: `Begin your reply with this line: "tm: the context was full (${commas(o.tokens)} tokens), so the conversation was cleared. Now at ${id}, step ${step}."\n` +
+      "Act on an ACTION line if there is one. If the handoff waits for a decision of the user, ask for it and stop.",
+  })
+  if (failed) return holdGovernor($, id, o.closed, `${id}: the handoff is saved, but the restart failed: ${failed}.`)
+  try {
+    if (isRun) await $.command.run({ command: "tm:tm-run", args: id })
+    else await $.prompt.submit({ text: isWaiting
+      ? `A step of ${id} was closed. Tell the user that step ${step} is next and wait for their go-ahead.`
+      : `Continue step ${step} of ${id} from its handoff.` })
+  } catch (err) {
+    $.ui.toast(`${id} is resumed, but no turn started: ${err instanceof Error ? err.message : err}. Send a message to continue`, { place: "bar", key: "tm-governor" })
+  }
+}
+
+// ── Subagent workers ──────────────────────────────────────────────────────────
+// A worker over the hard limit is told once to save a handoff and return. It is never stopped or refused a call, and
+// the main session starts no second worker for its step before it has returned.
+
+const toldTurns = new Set<string>()  // worker runs already told
+const LIVE = new Set(["pending", "running", "waiting"])
+
+// The step a prompt hands out: a worker brief is recognised by its first line
+function briefStep(prompt: string): Worker | null {
+  const text = prompt.replace(/^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>)+/, "").trimStart()
+  const m = /^# Worker brief: ([A-Za-z]+-\d+) step (\d+)\b/.exec(text)
+  return m ? { taskId: m[1]!, step: Number(m[2]) } : null
+}
+
+// The step a subagent works on, from the prompt it was started with
+async function agentStep($: EngineInterface, agentId: string): Promise<Worker | null> {
+  const rows = await $.session.messages({ agentId })
+  if ("deny" in rows) return null
+  return briefStep(rows.find(m => m.role === "user" && m.text.trim())?.text ?? "")
+}
+
+// The wrap-up of tm hook, but a subagent reports with its last reply, not through Orca
+const subagentWrapUp = (w: Worker) =>
+  wrapUpText(w).replace(/^2\. .*$/m, () => `2. Make your last reply one line for the coordinator: \`handoff ${w.step}: <done; left>\`.`)
+
+// After a model step of a subagent that called tools: the message waits until those calls are done
+async function tellWorker($: EngineInterface, agentId: string, turnId: string, tokens: number) {
+  if (toldTurns.has(turnId)) return
+  const agent = (await $.agent.list()).find(a => a.id === agentId)
+  const usage = claudeModUsage({ tokens, window: agent?.contextWindowSize })
+  if (decide(usage, await read($, configAtom)).state !== "hard") return
+  const worker = await agentStep($, agentId)
+  if (!worker) return
+  const home = await homeDir($)
+  const found = findTask(await loadIndex((p) => $.fs.read(p), home), worker.taskId)
+  const task = found.ok ? await loadTask((p) => $.fs.read(p), home, found.entry.slug) : null
+  if (task?.steps.find(s => s.n === worker.step)?.status !== "running") return
+  const sent = await $.session.append({ agentId, message: { type: "user", content: [{ type: "text", text: subagentWrapUp(worker) }] } })
+  if (sent && "deny" in sent) return   // tried again after the next step
+  toldTurns.add(turnId)
+  $.ui.toast(`Step ${worker.step} worker at ${commas(tokens)} tokens: told to hand off`, { place: "bar", key: "tm-governor" })
+}
+
+// The steps a shell command hands to new workers
+function redispatched(command: string, activeId: string): Worker[] {
+  return [...command.matchAll(/(?:^|[;&|\n(])\s*(?:\w+=\S*\s+)*(?:\S*\/)?tm\s+run\b([^;&|\n]*)/g)].flatMap(([, args = ""]) => {
+    const step = /--redispatch\s+(\d+)/.exec(args)?.[1]
+    return step ? [{ taskId: /\b[A-Za-z]+-\d+\b/.exec(args)?.[0] ?? activeId, step: Number(step) }] : []
+  })
+}
+
+// Why these steps cannot get a new worker yet, or null
+async function stillWorking($: EngineInterface, wanted: readonly Worker[]): Promise<string | null> {
+  if (!wanted.length) return null
+  for (const agent of (await $.agent.list()).filter(a => LIVE.has(a.status))) {
+    const w = await agentStep($, agent.id)
+    if (w && wanted.some(x => x.step === w.step && x.taskId.toUpperCase() === w.taskId.toUpperCase())) {
+      return `tm: the worker on step ${w.step} of ${w.taskId} (agent ${agent.id}) has not returned. Wait for its last reply, then hand the step to a new worker.`
+    }
+  }
+  return null
 }
 
 // ── The /tm commands ──────────────────────────────────────────────────────────
@@ -349,6 +577,9 @@ async function runDone($: EngineInterface): Promise<Reply> {
   const updated = await loadTask((p) => $.fs.read(p), home, slug)
   if (!updated) return { text: done.out }
 
+  const over = await overflow($)
+  if (over?.act === "stop") restartLater($, over, ++mainTurn, isWrittenHandoff(handoff))   // ends one already on its way
+
   const nextStep = updated.steps.find(s => s.status === "active")
   update($, activeStepN, () => updated.activeStep)
   update($, stepTitle,   () => nextStep?.title ?? "")
@@ -364,7 +595,7 @@ async function runDone($: EngineInterface): Promise<Reply> {
     }
     return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}\n${handoff}` }
   }
-  return { text: `✓ Step ${task.activeStep} done.\nNext: step ${updated.activeStep}/${updated.steps.length} — ${nextStep?.title}\n${handoff}` }
+  return { text: `✓ Step ${task.activeStep} done.\nNext: step ${updated.activeStep}/${updated.steps.length} — ${nextStep?.title}\n${handoff}${over?.act === "stop" ? `\nThe context holds ${commas(over.tokens)} tokens: the conversation is cleared and ${task.id} resumed here.` : ""}` }
 }
 
 async function runHandoff($: EngineInterface): Promise<Reply> {
@@ -424,18 +655,10 @@ async function runSwitch($: EngineInterface, e: Typed): Promise<Reply> {
     }
   }
 
-  // /clear waits for the turn this command holds, so it runs once the reply is out. It drops the task; then the new
-  // one is resumed. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
-  // A failed clear leaves the session on its old task.
+  mainTurn++   // ends a restart already on its way
   $.clock.after(0, () => {
-    void (async () => {
-      await $.command.run({ command: "clear" })
-      const r = await resumeTask($, entry.id)
-      if (!r.ok) throw new Error(r.text)
-      await $.session.append({ message: { type: "user", content: [{ type: "text", text: r.context }] } })
-      await $.session.append({ message: { type: "system", content: [{ type: "text", text: r.text }] } })
-    })().catch((err: unknown) =>
-      $.ui.toast(`switch to ${entry.id} failed: ${err instanceof Error ? err.message : err}. Run /clear, then /tm-resume ${entry.id}`, { place: "bar", key: "tm-active" }))
+    void clearAndResume($, entry.id).then((failed) =>
+      failed && $.ui.toast(`switch to ${entry.id} failed: ${failed}`, { place: "bar", key: "tm-active" }))
   })
   return { text: `${currentId ? `${currentId}: ${handoff}\n` : ""}Switching to ${entry.id}: ${entry.title}. The conversation is cleared, then the task is resumed here.` }
 }
@@ -538,6 +761,36 @@ async function runConfig($: EngineInterface, e: Typed): Promise<Reply> {
   return { text: `✓ ${key} = ${set.value}  (saved to ${storePaths("~").configJson})` }
 }
 
+async function runGovernor($: EngineInterface, e: Typed): Promise<Reply> {
+  await refresh($)
+  const arg = (e.args ?? "").trim() || "status"
+  if (arg !== "on" && arg !== "off" && arg !== "status") return { text: "Usage: /tm-governor on|off|status" }
+  const id = await read($, activeTaskId), slug = await read($, activeTaskSlug)
+  if (arg !== "status") {
+    const saved = await runConfig($, { args: `governor ${arg}` })
+    if ((await read($, configAtom)).governor !== arg) return saved
+  }
+  if (arg === "on") {
+    update($, governorHeld, () => "")
+    if (id) await $.store.delete(restartKey(id))
+  }
+
+  const cfg = await read($, configAtom)
+  const usage = claudeModUsage((await $.session.usage()).context)
+  const { soft, hard } = contextLimits(usage.window, cfg)
+  const lines = [
+    `Governor: ${cfg.governor} (every session with a tm task)`,
+    `Limits here: soft ${commas(soft)}, hard ${commas(hard)} tokens`,
+    `Context: ${usage.tokens === null ? "not known yet" : `${commas(usage.tokens)} tokens`}`,
+  ]
+  const task = slug ? await loadTask((p) => $.fs.read(p), await homeDir($), slug) : null
+  if (!task) return { text: [...lines, "No active task, so this session is never stopped."].join("\n") }
+  const closed = closedSteps(task)
+  lines.push(`Restarts of ${id} since a step closed: ${await restartsSince($, id, closed)} of ${MAX_RESTARTS}`)
+  if (await read($, governorHeld) === heldKey(id, closed)) lines.push("Paused here until a step closes or /tm-governor on")
+  return { text: lines.join("\n") }
+}
+
 async function runSpec($: EngineInterface, e: Typed): Promise<Reply> {
   await refresh($)
   const id    = await read($, activeTaskId)
@@ -582,6 +835,7 @@ async function runCommand($: EngineInterface, name: string, e: Typed): Promise<R
     case "tm-cost": return runCost($)
     case "tm-doctor": return runDoctor($, e)
     case "tm-config": return runConfig($, e)
+    case "tm-governor": return runGovernor($, e)
     case "tm-spec": return runSpec($, e)
     case "tm-note": return runNote($, e)
     default: return null
@@ -650,6 +904,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "tm-audit",   description: "Show session audit findings" })
     await $.command.register({ name: "tm-cost",    description: "Show token/cost breakdown" })
     await $.command.register({ name: "tm-config",  description: "Show or set tm config — /tm-config [key] [value]" })
+    await $.command.register({ name: "tm-governor", description: "Context limits: hand off, clear and continue the task — /tm-governor on|off|status" })
     await $.command.register({ name: "tm-doctor",  description: "Check tm, Orca and the providers steps route to (read-only)" })
     await $.command.register({ name: "tm-note",    description: "Append a note to the active step — /tm-note <text>" })
     await $.command.register({ name: "tm-spec",    description: "Spec: show, approve, goal <text>, answer <n> <text>, ask <text>, stop <line>, autonomy <level>" })
@@ -692,7 +947,7 @@ export const register: Register = (on, options) => {
     return { ...result, sections }
   })
 
-  // ── prompt.submit: block at blockAt% ─────────────────────────────────────
+  // ── prompt.submit: a pasted command ──────────────────────────────────────
 
   on("prompt.submit", async ($, e, next) => {
     const ran = e.command || e.isMeta || e.attachments?.length ? null : await runTyped($, e.text)
@@ -700,64 +955,61 @@ export const register: Register = (on, options) => {
     if (ran !== null) return { drop: `tm: ${ran.split("\n").map(l => l.trim()).filter(Boolean).join(" · ")}` }
 
     await refresh($)
-    const blocked  = await read($, healthBlocked)
-    const deferred = await read($, healthDeferred)
-
-    if (blocked && !deferred) {
-      const pct = await read($, contextPct)
-      const { blockAt } = await read($, configAtom)
-      if (pct >= blockAt) {
-        const answer = await $.ui.ask(
-          `Context at ${pct}% — write handoff and compact before continuing?`,
-          ["Write handoff now", "Later (one turn only)"]
-        )
-        if (answer === "Write handoff now") {
-          const _slug  = await read($, activeTaskSlug)
-          const _id    = await read($, activeTaskId)
-          const _stepN = await read($, activeStepN)
-          const handoff = _slug && _id ? await doWriteHandoff($, _slug, _id, _stepN) : { ok: true, text: "No active task, so no handoff" }
-          if (!handoff.ok) return { drop: `${handoff.text}\nNothing was compacted.` }
-          update($, healthBlocked,  () => false)
-          update($, healthDeferred, () => false)
-          await $.session.compact({ instructions: "resume the active tm task from its handoff.md" })
-          return { drop: `${handoff.text}. Session compacted. Start fresh with /tm-status.` }
-        }
-        update($, healthDeferred, () => true)
-        return next(e)
-      }
-    }
-
-    if (deferred) update($, healthDeferred, () => false)
     return next(e)
-  }).catch(($, _err, next) => next.called ? next(_err) : { drop: "tm: health guard failed; prompt let through" })
+  })
 
-  // ── turn.complete: check context usage ───────────────────────────────────
+  // ── Context governor ──────────────────────────────────────────────────────
+  // Subagents (agentId) are never refused a call; a hook that fails lets the call through.
+
+  on("turn.start", ($, e, next) => {
+    if (e.agentId === undefined) mainTurn++
+    return next(e)
+  })
+
+  on("tool.call", async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    const over = await overflow($)
+    if (over?.act === "stop" && !CONTROL_TOOLS.has(e.tool) && !(e.tool === "Bash" && isTmCommand(e.command))) return { deny: stopText(over) }
+
+    const brief = e.tool === "Agent" ? briefStep(e.prompt) : null
+    const wanted = brief ? [brief] : e.tool === "Bash" ? redispatched(e.command, await read($, activeTaskId)) : []
+    const busy = await stillWorking($, wanted)
+    return busy ? { deny: busy } : next(e)
+  })
+
+  on("turn.step", async function* ($, e, next) {
+    const result = yield* next(e)
+    // a step without tool calls is the worker's last: it returns by itself
+    if (e.agentId !== undefined && result.usage && result.toolUses.length) {
+      const u = result.usage
+      await tellWorker($, e.agentId, e.turnId, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens + u.output_tokens)
+        .catch(() => { /* the worker goes on; tried again after its next step */ })
+    }
+    return result
+  })
 
   on("turn.complete", async ($, e, next) => {
     const result = await next(e)
+    if (e.agentId !== undefined) return result
     await refresh($)
-    const usage = await $.session.usage()
-    const pct   = Math.round(usage.context.percent ?? 0)
-    update($, contextPct, () => pct)
+    const { context } = await $.session.usage()
+    update($, contextPct, () => Math.round(context.percent ?? 0))
+    update($, contextUse, () => claudeModUsage(context))
 
-    const isBlocked = await read($, healthBlocked)
-    const { blockAt, proposeAt, warnAt } = await read($, configAtom)
-
-    if (pct >= blockAt) {
-      update($, healthBlocked, () => true)
-      $.ui.toast(`Context at ${pct}% — next prompt blocked. Run /tm-handoff first.`, { key: "tm-health", place: "bar" })
-    } else if (pct >= proposeAt && !isBlocked) {
-      const answer = await $.ui.ask(`Context at ${pct}% — write handoff now?`, ["Write handoff", "Later"])
-      if (answer === "Write handoff") {
-        const _slug  = await read($, activeTaskSlug)
-        const _id    = await read($, activeTaskId)
-        const _stepN = await read($, activeStepN)
-        if (_slug && _id) $.ui.toast((await doWriteHandoff($, _slug, _id, _stepN)).text)
-      }
-    } else if (pct >= warnAt) {
-      $.ui.toast(`Context at ${pct}%`, { key: "tm-health", place: "bar" })
+    // an interrupted or failed turn is the user's to go on with
+    const over = e.reason === "answer" ? await overflow($) : null
+    if (!over) return result
+    const { task, closed, tokens } = over
+    if (over.act === "pause") {
+      $.clock.after(0, () => { void holdGovernor($, task.id, closed, `${task.id}: tm restarted this session ${MAX_RESTARTS} times and no step closed, so it stops restarting (context: ${commas(tokens)} tokens). Check if step ${task.activeStep} is too big, or run /tm-governor on to go on.`) })
+      return result
     }
-
+    const agents = await runningAgents($)
+    if (agents) {
+      $.ui.toast(`Context at ${commas(tokens)} tokens: tm restarts ${task.id} when ${agents} subagent${agents > 1 ? "s are" : " is"} done`, { place: "bar", key: "tm-governor" })
+      return result
+    }
+    restartLater($, over, mainTurn)
     return result
   })
 
@@ -779,6 +1031,7 @@ export const register: Register = (on, options) => {
   on("command.run", { command: "tm-cost" }, ($) => runCost($))
   on("command.run", { command: "tm-doctor" }, ($, e) => runDoctor($, e))
   on("command.run", { command: "tm-config" }, ($, e) => runConfig($, e))
+  on("command.run", { command: "tm-governor" }, ($, e) => runGovernor($, e))
   on("command.run", { command: "tm-spec" }, ($, e) => runSpec($, e))
   on("command.run", { command: "tm-note" }, ($, e) => runNote($, e))
 
@@ -792,9 +1045,11 @@ export const register: Register = (on, options) => {
     const total  = await read($, totalStepsN)
     const stitle = await read($, stepTitle)
     const pct    = await read($, contextPct)
-    const { blockAt, proposeAt, warnAt } = await read($, configAtom)
-
-    const ctxColor = pct >= blockAt ? "red" : pct >= proposeAt ? "yellow" : pct >= warnAt ? "yellow" : "green"
+    const cfg    = await read($, configAtom)
+    const use    = await read($, contextUse)
+    const level  = decide(use, { ...cfg, governor: "on" }).state
+    const limits = contextLimits(use.window, cfg)
+    const ctxColor = level === "hard" ? "red" : level === "soft" ? "yellow" : "green"
     const saved = await read($, statsAtom)
     const stats = saved?.task === id ? saved : null
     const count = stats?.done ?? step
@@ -829,7 +1084,7 @@ export const register: Register = (on, options) => {
             <Box gap={1}>
               <Text dimColor>ctx</Text>
               <Text color={ctxColor}>{pct}%</Text>
-              <Text dimColor>warn@{warnAt}% block@{blockAt}%</Text>
+              <Text dimColor>{cfg.governor === "on" ? `restart at ${commas(limits.soft)}, stop at ${commas(limits.hard)} tokens` : "governor off"}</Text>
             </Box>
           </Box>
         ) : (
@@ -853,8 +1108,8 @@ export const register: Register = (on, options) => {
     const total = await read($, totalStepsN)
     const pct   = await read($, contextPct)
 
-    const { blockAt: ba, proposeAt: pa } = await read($, configAtom)
-    const ctxColor = pct >= ba ? "red" : pct >= pa ? "yellow" : undefined
+    const level = decide(await read($, contextUse), { ...await read($, configAtom), governor: "on" }).state
+    const ctxColor = level === "hard" ? "red" : level === "soft" ? "yellow" : undefined
     const bar = "█".repeat(Math.round((step / (total || 1)) * 5)) +
                 "░".repeat(5 - Math.round((step / (total || 1)) * 5))
 
@@ -883,6 +1138,7 @@ export const register: Register = (on, options) => {
       if (!r.ok) await $.ui.toast(`${held.id} not carried over: ${r.out}. Run /tm-attach ${held.id}`, { place: "bar", key: "tm-active" })
     }
     await refresh($, e.session_id)
+    sessionStarted()
     return result
   })
 }

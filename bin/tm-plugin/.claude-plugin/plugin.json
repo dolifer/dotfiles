@@ -17,23 +17,36 @@
       "default": "on",
       "description": "Token-budget rules for reviews, reads and command output"
     },
-    "warnAt": {
-      "title": "Warn at %",
-      "type": "number",
-      "default": 70,
-      "description": "Context % to show amber warning in pane"
+    "governor": {
+      "title": "Context governor",
+      "type": "string",
+      "options": ["on", "off"],
+      "default": "on",
+      "description": "Hand off and continue in a fresh context before the context fills"
     },
-    "proposeAt": {
-      "title": "Propose handoff at %",
+    "softAt": {
+      "title": "Soft limit %",
       "type": "number",
-      "default": 85,
-      "description": "Context % to propose handoff (toast + ask)"
+      "default": 40,
+      "description": "Context % at which to finish the step, then hand off"
     },
-    "blockAt": {
-      "title": "Block at %",
+    "hardAt": {
+      "title": "Hard limit %",
       "type": "number",
-      "default": 95,
-      "description": "Context % to block next prompt until handoff written"
+      "default": 60,
+      "description": "Context % at which to stop mid-step"
+    },
+    "softTokens": {
+      "title": "Soft limit tokens",
+      "type": "number",
+      "default": 120000,
+      "description": "Soft limit in tokens; the lower of this and the % wins"
+    },
+    "hardTokens": {
+      "title": "Hard limit tokens",
+      "type": "number",
+      "default": 180000,
+      "description": "Hard limit in tokens; the lower of this and the % wins"
     },
     "autoAdvance": {
       "title": "Auto-advance steps",

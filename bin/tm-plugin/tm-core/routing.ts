@@ -13,15 +13,15 @@ export type Route = { readonly agent: string; readonly model: string; readonly e
 export const DEFAULT_PROVIDERS: readonly string[] = ["claude", "codex", "copilot"]
 
 export const DEFAULT_ROUTING: Readonly<Record<StepKind, Route>> = {
-  plan:      { agent: "claude",  model: "opus" },
-  review:    { agent: "claude",  model: "opus" },
-  security:  { agent: "claude",  model: "opus" },
-  infra:     { agent: "claude",  model: "sonnet" },
+  plan:      { agent: "claude",  model: "opus", effort: "high" },
+  review:    { agent: "claude",  model: "opus", effort: "high" },
+  security:  { agent: "claude",  model: "opus", effort: "high" },
+  infra:     { agent: "claude",  model: "opus", effort: "low" },
   implement: { agent: "codex",   model: "gpt-6.3-astra" },
   test:      { agent: "codex",   model: "gpt-6.3-astra" },
   docs:      { agent: "codex",   model: "gpt-6.3-astra" },
   search:    { agent: "copilot", model: "auto" },
-  other:     { agent: "claude",  model: "sonnet" },
+  other:     { agent: "claude",  model: "opus", effort: "low" },
 }
 
 export type RoutingConfig = {
@@ -50,10 +50,10 @@ export function tableRoute(kind: StepKind, cfg: RoutingConfig): Route {
   return { agent, model, ...(effort ? { effort } : {}) }
 }
 
-// What claude falls back to for a kind: its default when that is claude, else sonnet
-export function claudeFallbackModel(kind: StepKind): string {
+// What claude falls back to for a kind: its default when that is claude, else opus low
+export function claudeFallback(kind: StepKind): Route {
   const d = DEFAULT_ROUTING[kind]
-  return d.agent === "claude" ? d.model : "sonnet"
+  return d.agent === "claude" ? d : { agent: "claude", model: "opus", effort: "low" }
 }
 
 // Claude names map to the three tiers subagents and `--model` take
@@ -70,7 +70,10 @@ export function pickRoute(kindIn: string | undefined, cfg: RoutingConfig, instal
   const agent = str(explicit.agent) ?? base.agent
   const enabled = cfg.providers ?? DEFAULT_PROVIDERS
   const usable = agent === "claude" || (installed.includes(agent) && (!!str(explicit.agent) || enabled.includes(agent)))
-  if (!usable) return { kind, agent: "claude", model: claudeFallbackModel(kind), fallbackFrom: agent }
+  if (!usable) {
+    const fb = claudeFallback(kind)
+    return { kind, ...fb, effort: str(explicit.effort) ?? fb.effort, fallbackFrom: agent }
+  }
   const other = agent !== base.agent                       // base.model belongs to another agent
   const model = str(explicit.model) ?? (other ? undefined : base.model)
   const effort = str(explicit.effort) ?? (other || !model ? undefined : base.effort)

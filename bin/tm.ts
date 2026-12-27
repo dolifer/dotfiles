@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca --allow-net=localhost
+#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run=gh,git,fzf,mmdc,npx,security,sh,orca,codex --allow-net=localhost
 // tm — task manager CLI
 // Usage: tm [command] [args]
 // Compile to ~/.local/bin/tm: see bin/tm-plugin/README.md
@@ -27,8 +27,7 @@ import {
 import type { RunPlan } from "./tm-plugin/tm-core/coordinator.ts"
 import {
   EMPTY_ORCA_STATE, OrcaError, clearGate, looksUnreachable, dispatchStep, ensureRepo, ensureRun, ensureTerminal, openGate, parseOrcaState,
-  callerTitleArgs, resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers,
-} from "./tm-plugin/tm-core/executors/orca.ts"
+  callerTitleArgs, resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers, keptRoute } from "./tm-plugin/tm-core/executors/orca.ts"
 import type { OrcaExec, OrcaState } from "./tm-plugin/tm-core/executors/orca.ts"
 import { installedAgents, orcaFinishNote } from "./tm-plugin/tm-core/executors/orca.ts"
 import { orcaReachable, syncSteps } from "./tm-plugin/tm-core/executors/orca-sync.ts"
@@ -37,8 +36,7 @@ import { DEFAULT_PROVIDERS, formatRoute, isStepKind, pickRoute, subagentRoute } 
 import { STEP_KINDS } from "./tm-plugin/tm-core/routing.ts"
 import type { RoutingConfig, StepKind } from "./tm-plugin/tm-core/routing.ts"
 import {
-  decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL,
-} from "./tm-plugin/tm-core/coordinator.ts"
+  decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL, handedOff, handoffCount, MAX_HANDOFFS, tooManyHandoffs } from "./tm-plugin/tm-core/coordinator.ts"
 import {
   buildPrBody, conventionProblems, dispositions, isDispositionKind, openedPr, pendingComments, prNextAction,
   replyText, summariseChecks,
@@ -70,6 +68,9 @@ import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import { formatStats, taskStats } from "./tm-plugin/tm-core/stats.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
+import { findHook, HOOK_PROVIDERS, hookFile, hookOutput, hookSession, hookUsage, isHookProvider, withHook, mainWrapUpText, workerStep, wrapUpText } from "./tm-plugin/tm-core/executors/governor-hook.ts"
+import { codexHook, trustCodexHook, withCodex } from "./tm-plugin/tm-core/executors/codex-trust.ts"
+import { decide } from "./tm-plugin/tm-core/governor.ts"
 import { buildInfo, UPDATE_SCRIPT, versionLine } from "./tm-plugin/tm-core/build.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
@@ -638,13 +639,15 @@ async function syncLocked(task: Task, mode: "auto" | "cheap" | "full", exec0?: O
     const details = await loadDetails(task)
     const rcfg = routingCfg(await readTmConfig())
     const installed = await installedAgents(exec)
-    const latest = dispatches(await readEvents(task.slug))
+    const events = await readEvents(task.slug)
+    const latest = dispatches(events)
     const steps: SyncStep[] = task.steps.map(s => {
       const d = details.get(s.n) ?? null
       const r = pickRoute(d?.kind, rcfg, installed, { agent: d?.agent, model: d?.model, effort: d?.effort })
       return {
         n: s.n, title: s.title, status: s.status, deps: [...effectiveDeps(s.n, d)],
         route: { kind: r.kind, agent: r.agent, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}) },
+        handedOff: handedOff(events, s.n),
         attemptStarted: !!latest.get(s.n) && state0.steps[String(s.n)]?.tmDispatch === latest.get(s.n)!.id,
       }
     })
@@ -659,6 +662,7 @@ async function syncLocked(task: Task, mode: "auto" | "cheap" | "full", exec0?: O
       const now = (await loadTask(task.slug)) ?? task
       if (now.steps.find(x => x.n === m.n)?.status !== "running") continue
       const ts = new Date().toISOString()
+      if (m.to === "pending") { await releaseHandoff(now, m.n, ts); continue }
       if (m.to === "failed") await appendEvents(task.slug, [{ ts, task: task.id, type: "step.fail", step: m.n, note: m.note }])
       await changeStatus(now, m.n, m.to, ts, m.note)
     }
@@ -950,6 +954,8 @@ async function cmdDone(args: string[] = []): Promise<void> {
     return after
   })
 
+  if (!IS_WORKER) await nameOrcaCaller(updated)
+
   if (finalStatus === "review") {
     console.log(`◐ Step ${stepN} waits for review (${detail?.gate} gate). Accept with: tm accept ${stepN} --task ${task.id}`)
   } else if (updated.status === "done") {
@@ -974,6 +980,7 @@ async function cmdAccept(args: string[]): Promise<void> {
   if (step?.status !== "review") { console.error(`Step ${n} is not waiting for review`); Deno.exit(1) }
   const ts = new Date().toISOString()
   const updated = await updateTask(task, t => markStepDone(t, n, ts.slice(0, 10)), ts, "accepted")
+  if (!IS_WORKER) await nameOrcaCaller(updated)
   console.log(updated.status === "done"
     ? `✓ Step ${n} accepted · ${task.id} complete`
     : `✓ Step ${n} accepted ${whatsNext(updated, n)}`)
@@ -1015,10 +1022,10 @@ function changeStatus(task: Task, n: number, to: Step["status"], ts: string, not
 
 // A --via orca loop can make many passes in one process. Name its tab only once.
 let attemptedTitle = false
-async function nameOrcaCaller(task: Task): Promise<void> {
+async function nameOrcaCaller(task: Pick<Task, "id" | "title" | "activeStep"> & { readonly status: string }): Promise<void> {
   if (attemptedTitle) return
   attemptedTitle = true
-  const args = callerTitleArgs(k => Deno.env.get(k), task.id, task.title)
+  const args = callerTitleArgs(k => Deno.env.get(k), task.id, task.title, task.status === "done" ? 0 : task.activeStep)
   if (!args) return
   try {
     await new Deno.Command("orca", {
@@ -1049,7 +1056,9 @@ async function cmdRun(args: string[]): Promise<void> {
     // the worker on a running step is gone (session ended, machine slept): hand the step to a new worker
     const n = stepArg(task, redispatch, "Usage: tm run --redispatch <n>")
     if (task.steps.find(x => x.n === n)!.status !== "running") { console.error(`Step ${n} is not running`); Deno.exit(1) }
-    const prev = dispatches(await readEvents(task.slug)).get(n)
+    const events = await readEvents(task.slug)
+    if (handoffCount(events, n) > MAX_HANDOFFS) { await failForHandoffs(task, n, ts); const reason = tooManyHandoffs(n); console.log(json ? JSON.stringify({ stop: { kind: "blocked", reason } }) : `■ stop: ${reason}`); return }
+    const prev = dispatches(events).get(n)
     const attempt = (prev?.attempt ?? 0) + 1
     const id = dispatchId(task.id, n, attempt)
     await appendEvents(task.slug, [{ ts, task: task.id, type: "run.dispatch", step: n, id, attempt, note: "redispatch" }])
@@ -1177,7 +1186,10 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
       const installed = await installedAgents(exec)
       for (const d of [...plan.dispatch, ...orphans]) {
         const detail = details.get(d.n) ?? null
-        const route = pickRoute(detail?.kind, rcfg, installed, { agent: detail?.agent, model: detail?.model, effort: detail?.effort })
+        const picked = pickRoute(detail?.kind, rcfg, installed, { agent: detail?.agent, model: detail?.model, effort: detail?.effort })
+        // a replacement for a handed-off worker runs on what that worker ran on, whatever the config says now
+        const kept = handoffCount(await readEvents(task.slug), d.n) ? keptRoute(state, d.n) : undefined
+        const route = kept ? { kind: picked.kind, ...kept, fallbackFrom: undefined } : picked
         try {
           state = await dispatchStep(exec, state, {
             step: d.n, title: d.title, brief: await briefFor(task, d.n), tmDispatch: d.id, taskId: task.id, kind: route.kind,
@@ -1228,8 +1240,17 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
         if (n === undefined) continue
         task = await reload()
         const status = task.steps.find(s => s.n === n)?.status
-        // a worker that gave up without telling tm: record it so the run does not wait forever
-        if (m.payload?.outcome === "failed" && status === "running") {
+        const events = await readEvents(task.slug)
+        const current = !m.payload?.dispatchId || m.payload.dispatchId === state.steps[String(n)]?.dispatchId
+        // a handed-off worker has finished: now, and only now, the step is free for its replacement
+        if (m.type === "worker_done" && current && status === "running" && handedOff(events, n)) {
+          await releaseHandoff(task, n, new Date().toISOString())
+          console.log(`· step ${n}: handed off`)
+          continue
+        }
+        // a worker that gave up without telling tm: record it so the run does not wait forever.
+        // An earlier worker's late report says nothing about the one running now
+        if (current && m.payload?.outcome === "failed" && status === "running") {
           const ts = new Date().toISOString()
           const reason = (m.body || m.subject || "worker reported failure").trim()
           await appendNote(taskFiles(task.slug).stepDetailMd(n), `Failed: ${reason}`, ts)
@@ -1290,6 +1311,129 @@ async function briefFor(task: Task, n: number): Promise<string> {
   return buildBrief({
     task, step: n, detail, spec: await loadSpecFor(task), checkout: checkoutOf(task),
     stepNotes: section((await readFile(paths.stepDetailMd(n))) ?? "", "Notes"), deps,
+    handoff: (await readFile(stepHandoffPath(task, n))) ?? "",
+  })
+}
+
+const stepHandoffPath = (task: Task, n: number) => `${taskFiles(task.slug).dir}/handoff-step-${n}.md`
+
+async function failForHandoffs(task: Task, n: number, ts: string): Promise<void> {
+  await appendEvents(task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: tooManyHandoffs(n) }])
+  await changeStatus(task, n, "failed", ts, "too many handoffs")
+}
+
+// The handed-off worker has finished: free the step for its replacement, unless it handed off too often
+function releaseHandoff(task: Task, n: number, ts: string): Promise<void> {
+  return locked(async () => {
+    const events = await readEvents(task.slug)
+    if (!handedOff(events, n)) return   // already handed to a new worker
+    if (handoffCount(events, n) > MAX_HANDOFFS) await failForHandoffs(task, n, ts)
+    else await changeStatus(task, n, "pending", ts, "handoff")
+  })
+}
+
+// tm handoff <n> --from-stdin: a worker out of context leaves a note for its replacement. Not a failure:
+// the step stays running until the worker has finished.
+async function cmdStepHandoff(task: Task, raw: string): Promise<void> {
+  const n = stepArg(task, raw, "Usage: tm handoff <n> --from-stdin")
+  const note = (await new Response(Deno.stdin.readable).text()).trim()
+  if (!note) { console.error("Empty handoff note: nothing saved"); Deno.exit(1) }
+  const status = task.steps.find(s => s.n === n)!.status
+  if (status !== "running") { console.error(`Step ${n} is ${status}, not running`); Deno.exit(1) }
+  const ts = new Date().toISOString()
+  const count = await locked(async () => {
+    const events = await readEvents(task.slug)
+    await appendText(stepHandoffPath(task, n), `### Handoff at ${ts}\n\n${note}\n\n`)
+    await appendEvents(task.slug, [{ ts, task: task.id, type: "step.handoff", step: n, note: note.split("\n")[0].slice(0, 200) }])
+    return handoffCount(events, n) + 1
+  })
+  console.log(count > MAX_HANDOFFS
+    ? `Handoff saved. ${tooManyHandoffs(n, true)}. Report and stop.`
+    : `Handoff saved for step ${n} (${count}/${MAX_HANDOFFS}). Report to the coordinator and stop.`)
+}
+
+// tm governor [on|off|status]: the setting and its limits. /tm-governor also knows one session's context and restarts.
+async function cmdGovernor(args: string[]): Promise<void> {
+  const arg = args[0] ?? "status"
+  if (args.length > 1 || !["on", "off", "status"].includes(arg)) { console.error("Usage: tm governor [on|off|status]"); Deno.exit(1) }
+  if (arg !== "status") return cmdConfig(["governor", arg])
+  const cfg = { ...CONFIG_DEFAULTS, ...await readTmConfig() } as typeof CONFIG_DEFAULTS
+  console.log(`governor: ${cfg.governor}\nsoft limit: ${cfg.softAt}% of the window or ${cfg.softTokens} tokens, whichever is less\nhard limit: ${cfg.hardAt}% or ${cfg.hardTokens} tokens`)
+}
+
+// tm hook <provider>          run after each tool call (stdin: the hook payload)
+// tm hook install [provider]  add it to the provider's hook file or update it there, keeping the rest; trust it in Codex
+async function cmdHook(args: string[]): Promise<void> {
+  if (args[0] === "install") {
+    const wanted = args.length > 1 ? args.slice(1) : [...HOOK_PROVIDERS]
+    let failed = false
+    for (const p of wanted) {
+      if (!isHookProvider(p)) { console.error(`Unknown provider: ${p} (${HOOK_PROVIDERS.join(", ")})`); Deno.exit(1) }
+      const path = hookFile(p, HOME)
+      try {
+        const old = await readFile(path)
+        const next = withHook(p, old, HOME)
+        if (next !== null) {
+          await Deno.mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true })
+          await Deno.writeTextFile(path, next)
+        }
+        console.log(`${p}: hook ${next === null ? "already in" : findHook(p, old) ? "updated in" : "added to"} ${path}`)
+      } catch (e) { console.error(`${p}: hook not installed: ${(e as Error).message}`); failed = true; continue }
+      if (p !== "codex") continue
+      try {
+        console.log(`codex: hook ${await withCodex(HOME, rpc => trustCodexHook(rpc, HOME)) === "already" ? "already trusted" : "trusted"}`)
+      } catch (e) {
+        console.error(`codex: hook not trusted, so Codex skips it: ${(e as Error).message}. Start codex and trust it with /hooks`)
+        failed = true
+      }
+    }
+    if (failed) Deno.exit(1)
+    return
+  }
+  const provider = args[0]
+  if (!isHookProvider(provider)) { console.error("Usage: tm hook <claude|codex|copilot>  |  tm hook install [provider]"); Deno.exit(1) }
+  let note: string | null = null
+  // a hook must never break the tool call it follows
+  try { note = await wrapUp(provider, await new Response(Deno.stdin.readable).text()) } catch (e) { console.error(`tm hook: ${(e as Error).message}`) }
+  const out = hookOutput(provider, note)
+  if (out) console.log(out)
+}
+
+async function wrapUp(provider: typeof HOOK_PROVIDERS[number], stdin: string): Promise<string | null> {
+  const session = hookSession(provider, stdin, HOME)
+  if (!session) return null
+  const log = await readFile(session.log)
+  if (log === null) return null
+  const cfg = { ...CONFIG_DEFAULTS, ...await readTmConfig() } as typeof CONFIG_DEFAULTS
+  const { state } = decide(hookUsage(provider, log), cfg)
+  if (state !== "hard" && state !== "soft") return null
+  const worker = workerStep(provider, log)
+  if (!worker) return provider === "claude" ? null : wrapUpMain(provider, session.sessionId, state)
+  if (state !== "hard") return null
+  const found = await findEntryAcrossProjects(worker.taskId)
+  const task = found ? await loadTask(found.entry.slug) : null
+  if (task?.steps.find(s => s.n === worker.step)?.status !== "running") return null
+  const id = worker.dispatch ?? session.sessionId
+  return locked(async () => {
+    if ((await readEvents(task.slug)).some(e => e.type === "governor.wrapup" && e.id === id)) return null
+    await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "governor.wrapup", step: worker.step, id }])
+    return wrapUpText(worker)
+  })
+}
+
+// A main session is told once per limit. Copilot gives its commands no session id: its task is the worktree's.
+async function wrapUpMain(provider: "codex" | "copilot", sessionId: string, state: "soft" | "hard"): Promise<string | null> {
+  const ref = provider === "codex"
+    ? await readSessionPointer(pointerIo, HOME, `codex-${sessionId}`)
+    : worktreeTask((await loadIndex()).tasks, CWD, HOME)?.id
+  const found = ref ? findTask(await loadIndex(), ref) : null
+  const task = found?.ok ? await loadTask(found.entry.slug) : null
+  if (!task || task.status === "done") return null
+  const id = `${sessionId}:${state}`
+  return locked(async () => {
+    if ((await readEvents(task.slug)).some(e => e.type === "governor.wrapup" && e.id === id)) return null
+    await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "governor.wrapup", id }])
+    return mainWrapUpText(provider, task.id, state === "hard")
   })
 }
 
@@ -2677,6 +2821,8 @@ function writeHandoff(task: Task, stepN: number, isClosing = false, written: str
 async function cmdHandoff(args: string[]): Promise<void> {
   const asOf = takeAsOf(args)
   const { task } = await activeOrExit()
+  const step = args.find(a => /^\d+$/.test(a))
+  if (step) return cmdStepHandoff(task, step)
   const written = args.includes("--from-stdin") ? await new Response(Deno.stdin.readable).text() : null
   const result = await writeHandoff(task, task.activeStep, false, written, written === null ? null : await snapshotOf(task, asOf))
   console.log(`${result}\n${taskFiles(task.slug).handoffMd}`)
@@ -2852,6 +2998,7 @@ async function cmdResume(id: string): Promise<void> {
       return next
     })
     status = "Attached to this session."
+    if (!IS_WORKER) await nameOrcaCaller(task)
   }
   const paths = taskFiles(task.slug)
   const handoff = await readFile(paths.handoffMd)
@@ -2876,7 +3023,7 @@ async function cmdDoctor(args: string[]): Promise<void> {
   const root = findProjectRoot()
   const report = await runDoctor({
     exec: makeOrcaExec(root, 5000), env: (k) => Deno.env.get(k), home: HOME, root, readFile,
-    version: versionLine(BUILD),
+    version: versionLine(BUILD), codexHook: () => withCodex(HOME, rpc => codexHook(rpc, HOME), 4500),
     dirState: async (p) => { try { for await (const _ of Deno.readDir(p)) break; return "ok" } catch (e) { return e instanceof Deno.errors.NotFound ? "missing" : "unreadable" } },
     current: async () => {
       const hit = await resolveActiveTask()
@@ -3036,6 +3183,7 @@ async function cmdAttach(id: string): Promise<void> {
   }
   if ((await loadTask(entry.slug))?.status === "done") { console.error(`${entry.id} is done and cannot be attached; read it with tm show ${entry.id}`); Deno.exit(1) }
   await setActive(entry.id)
+  if (!IS_WORKER) await nameOrcaCaller(entry)
   console.log(`Attached to ${entry.id}: ${entry.title}`)
   console.log(`Step ${entry.activeStep}/${entry.totalSteps} active`)
 }
@@ -3918,6 +4066,8 @@ switch (cmd) {
   case "resume":     await cmdResume(rest[0] ?? TASK_FLAG); break
   case "config":     await cmdConfig(rest); break
   case "doctor":     await cmdDoctor(rest); break
+  case "hook":       await cmdHook(rest); break
+  case "governor":   await cmdGovernor(rest); break
   case "audit":      await cmdAudit(rest); break
   case "cost":       await cmdCost(rest); break
   case "completion": cmdCompletion(rest[0]); break

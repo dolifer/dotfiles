@@ -23,6 +23,7 @@ export type SyncStep = {
   readonly deps: readonly number[]
   readonly route: OrcaRoute & { readonly kind?: string }
   readonly attemptStarted: boolean          // the step's current tm attempt has an Orca worker
+  readonly handedOff?: boolean              // that worker saved a handoff: once Orca says it has ended, its replacement may start
 }
 
 export type SyncInput = {
@@ -38,7 +39,7 @@ export type SyncInput = {
   readonly onState?: (s: OrcaState) => Promise<void> | void   // called after every Orca object is made, so a crash loses at most one
 }
 
-export type Mirror = { readonly n: number; readonly to: "failed" | "review"; readonly note: string }
+export type Mirror = { readonly n: number; readonly to: "failed" | "review" | "pending"; readonly note: string }
 
 export type SyncResult = {
   readonly state: OrcaState
@@ -145,7 +146,9 @@ async function syncOnce(exec: OrcaExec, start: OrcaState, input: SyncInput, trac
     const remote = byId.get(link.taskId)
     if (!remote?.status) continue
     if (s.status === "running" && s.attemptStarted) {
-      if (remote.status === "failed") out.mirrored.push({ n: s.n, to: "failed", note: "Orca task failed" })
+      if (s.handedOff) {
+        if (remote.status === "failed" || remote.status === "completed") out.mirrored.push({ n: s.n, to: "pending", note: "handoff" })
+      } else if (remote.status === "failed") out.mirrored.push({ n: s.n, to: "failed", note: "Orca task failed" })
       else if (remote.status === "completed") out.mirrored.push({ n: s.n, to: "review", note: "Orca task completed without tm evidence: check it, then tm accept" })
     }
     // tm -> Orca: a closed step completes its task, a failed one fails it

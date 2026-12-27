@@ -11,8 +11,9 @@ declare module 'claude-code' {
       projectRoot:        string
       hereRoot:           string
       contextPct:         number
-      healthBlocked:      boolean
-      healthDeferredOnce: boolean
+      contextUse:         { tokens: number | null; window: number | null }
+      closedSeen:         { task: string; closed: number }
+      governorHeld:       string
       paneOpen:           boolean
       stats:              {
         task: string; title: string; total: number; done: number
@@ -23,20 +24,25 @@ declare module 'claude-code' {
         }[]
       } | null
       config:             {
-        adhdMode:           string
-        warnAt:             number
-        proposeAt:          number
-        blockAt:            number
+        adhdMode:           "on" | "off"
+        workRules:          "on" | "off"
+        governor:           "on" | "off"
+        softAt:             number
+        hardAt:             number
+        softTokens:         number
+        hardTokens:         number
         autoAdvance:        boolean
         stopOnStepComplete: boolean
-        stepModel:          string
-        auditMode:          string
+        stepModel:          "haiku" | "sonnet" | "opus"
+        auditMode:          "silent" | "badge" | "full"
         ghIssues:           boolean
         autonomy:           "guided" | "auto-step" | "auto-task"
         maxParallel:        number
         reviewAgent:        "claude" | "codex"
         prNoToolNames:      boolean
         commitSteps:        boolean
+        providers:          string[]
+        routing:            Record<string, { agent: string; model: string; effort?: string }>
       }
     }
   }
