@@ -27,7 +27,7 @@ The CLI does not use a Copilot session ID, so a Copilot session holds no current
 tm update
 ```
 
-This gets the newest dotfiles (local edits are kept), rebuilds `~/.local/bin/tm`, refreshes the Claude Code plugin and the Codex and Copilot skills, [installs and trusts the hook](#install-the-hook), and checks that Claude Code took the new version. `dot update` does the same as part of the full dotfiles install. The first install is `dot install`, or `bash ~/.dotfiles/scripts/tm-plugin.sh` for tm alone. In open Claude sessions, run `/reload-plugins` or restart afterwards.
+This gets the newest dotfiles (local edits are kept), rebuilds `~/.local/bin/tm`, refreshes the Claude Code plugin and the Codex and Copilot skills, [installs and trusts the hook](#install-the-hook), and checks that Claude Code took the new version. It also repairs an earlier install: a marketplace registered from another folder is registered again, a disabled plugin is enabled, a plugin that will not update is installed again, and dead or other-clone skill links are replaced. The clone is `$DOTFILES`, else `~/.dotfiles`, else the one `tm` was built from. `dot update` does the same as part of the full dotfiles install. The first install is `dot install`, or `bash ~/.dotfiles/scripts/tm-plugin.sh` for tm alone. In open Claude sessions, run `/reload-plugins` or restart afterwards.
 
 The version is semver from [GitVersion](https://gitversion.net) (`GitVersion.yml`), worked out when `tm` is built, plus the commit: `0.3.0+<commit>` on the tag `v0.3.0`, `0.3.1-4+<commit>` four commits later, with `.edits` added for uncommitted changes. To release, tag main: `git tag v0.4.0 && git push origin v0.4.0`. `+semver: minor` or `+semver: major` in a commit message raises that part. Without GitVersion the installer uses `git describe`. `tm version` shows the version; `claude plugin list` shows the commit part. `plugin.json` has no version number on purpose, because Claude Code skips an update when the number stays the same.
 
@@ -342,3 +342,7 @@ Set plugin options via `/config tm.*` or in `.claude/settings.json` under `plugi
 | `commitSteps` | `true` | A step that closes with passing checks commits the files it owns |
 | `providers` | `claude,codex,copilot` | Agents steps may be routed to |
 | `routing` | table above | Per kind: `agent model [effort]`; set with `/tm-config routing <kind> <agent> <model> [effort]` |
+
+## Step tables
+
+Every command that shows or changes a task prints its steps, progress, handoff state and the next command. A terminal, Codex and Copilot get a text table. In an Orca chat the same is an HTML card: an agent running `tm` puts the card line in its reply, and after a `/tm-*` command the Claude mod starts a short reply that posts it (one extra model turn).

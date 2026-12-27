@@ -6,6 +6,7 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   new:        ['"<title>" [--body <text>] [--gh <n>] | --from-stdin', "create a task (steps optional: plan them with tm plan)"],
   status:     ["", "active task, step and spec"],
   stats:      ["[<task-id>] [--json]", "progress, time and retries per step"],
+  report:     ["[<task-id>] [--json]", "completion report: steps, audit findings and tokens of every recorded session"],
   next:       ["[<task-id>] [--json]", "steps that can start now, and why the rest wait"],
   run:        ["[<task-id>] [--json] [--max <n>] [--retry <n>] [--redispatch <n>] [--via orca [--once] [--timeout <min>]]", "coordinator's next move"],
   brief:      ["[<n>]", "brief for the worker on step n"],

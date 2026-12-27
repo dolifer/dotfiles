@@ -5,7 +5,7 @@ import { auditCalls, formatAudit, isBlobDump, isSleepWait, shellReads } from "./
 import { extractSessionSummary, parseJsonl } from "./analyse.ts"
 
 // Run inside Orca, a test must never rename the real chat or terminal
-for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CHAT_SCRATCH_DIR"]) Deno.env.delete(k)
 
 const call = (name: string, input: Record<string, unknown>, isError = false) => ({ name, input, isError })
 const read = (p: string) => call("Read", { file_path: p })

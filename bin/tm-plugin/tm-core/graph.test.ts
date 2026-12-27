@@ -12,7 +12,7 @@ import { markStepDone } from "./store.ts"
 import type { Spec, StepDetail, StepStatus, Task } from "./types.ts"
 
 // Run inside Orca, a test must never rename the real chat or terminal
-for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CHAT_SCRATCH_DIR"]) Deno.env.delete(k)
 
 const approved = (() => {
   const r = approveSpec(emptySpec("TM-1", "t", "goal"), "2026-12-20")

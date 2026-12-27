@@ -6,7 +6,7 @@
 import { assert, assertEquals } from "jsr:@std/assert"
 
 // Run inside Orca, a test must never rename the real chat or terminal
-for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CHAT_SCRATCH_DIR"]) Deno.env.delete(k)
 
 const at = (path: string) => new URL(path, import.meta.url).href
 
@@ -612,3 +612,101 @@ Deno.test({ name: "[hooks] Claude Code accepts the plugin", ignore: !hasClaude, 
   const r = await new Deno.Command("claude", { args: ["plugin", "validate", new URL("..", import.meta.url).pathname] }).output()
   assert(r.success, new TextDecoder().decode(r.stdout) + new TextDecoder().decode(r.stderr))
 } })
+
+// ── The completion report ────────────────────────────────────────────────────
+
+const COMPLETION = ENGINE + `
+await Deno.mkdir(app + "/.git", { recursive: true })
+const out = {}
+const idOf = r => r.stdout.match(/TM-\\d+/)?.[0] ?? (() => { throw new Error("tm new: " + r.stdout + r.stderr) })()
+const make = async title => idOf(await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title, steps: ["only"] })))
+const count = text => text.split("📊").length - 1
+const snapshot = () => {
+  const files = []
+  const walk = dir => { for (const e of Deno.readDirSync(dir)) e.isDirectory ? walk(dir + "/" + e.name) : files.push([dir + "/" + e.name, Deno.readTextFileSync(dir + "/" + e.name)]) }
+  walk(HOME + "/.tm")
+  return JSON.stringify(files.sort())
+}
+
+// tm done, from a terminal; a later tm run does not repeat it
+const a = await make("Done")
+const done = (await tm(["done", "--task", a], app)).stdout
+const rerun = (await tm(["run", a], app)).stdout
+out.done = [count(done), done.includes("tm analyse " + a), count(rerun)]
+
+// a worker closes the last step; the coordinator's tm run prints it
+const b = await make("Worker")
+const worker = (await tm(["done", "--task", b], app, { TM_ROLE: "worker" })).stdout
+const first = (await tm(["run", b], app)).stdout, second = (await tm(["run", b], app)).stdout
+out.run = [count(worker), count(first), count(second)]
+
+// a gated last step: tm done parks it, tm accept finishes the task
+const c = idOf(await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title: "Gated", steps: [{ title: "only", gate: "human" }] })))
+await tm(["spec", "autonomy", "auto-step", "--task", c], app)
+const parked = (await tm(["done", "--task", c, "--evidence", "-"], app, {}, "{}")).stdout
+const accepted = (await tm(["accept", "--task", c], app)).stdout
+out.accept = [count(parked), count(accepted)]
+
+// /tm-done: the mod shows the report, then asks
+const s = engine("s1", app)
+s.questions = []; s.logged = []
+s.ui.ask = async q => { s.questions.push(q); return s.say() }
+s.ui.log = text => { s.logged.push(text) }
+await fire("session.start", s)
+const close = async (title, say) => {
+  const id = await make(title)
+  await command("tm-attach", s, id)
+  s.say = say
+  s.questions.length = s.logged.length = 0
+  s.later = undefined
+  const text = (await command("tm-done", s)).text
+  const before = snapshot()
+  s.later?.()
+  await new Promise(r => setTimeout(r, 50))
+  await s.idle()
+  return { id, reports: count(text), hasCommand: text.includes("tm analyse"), asked: [...s.questions], logged: s.logged.join("\\n"), isUnchanged: snapshot() === before }
+}
+out.no = await close("No", async () => "No")
+out.dismissed = await close("Dismissed", async () => { throw new Error("dismissed") })
+out.yes = await close("Yes", async () => "Analyse")
+console.log(JSON.stringify(out))
+`
+
+Deno.test("completion: each path prints the report once; a declined question changes nothing", async () => {
+  const out = await play(COMPLETION)
+  assertEquals(out.done, [1, true, 0])
+  assertEquals(out.run, [0, 1, 0])
+  assertEquals(out.accept, [0, 1])
+  for (const r of [out.no, out.dismissed]) {
+    assertEquals([r.reports, r.hasCommand, r.asked.length, r.logged, r.isUnchanged], [1, false, 1, "", true])
+  }
+  assert(out.yes.logged.includes(`Analysing ${out.yes.id}`), JSON.stringify(out.yes))
+})
+
+const CARDS = ENGINE + `
+await Deno.mkdir(app + "/.git", { recursive: true })
+await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title: "Cards", steps: ["one", "two"] }))
+const s = engine("s1", app)
+await fire("session.start", s)
+await command("tm-attach", s, "TM-001")
+const show = async () => {
+  s.prompts.length = 0
+  s.later = undefined
+  const text = (await command("tm-status", s)).text
+  s.later?.()
+  await s.idle()
+  return { text, prompts: [...s.prompts] }
+}
+const out = { terminal: await show() }
+Deno.env.set("ORCA_CHAT_SCRATCH_DIR", await Deno.makeTempDir({ dir: HOME }))
+out.orca = await show()
+console.log(JSON.stringify(out))
+`
+
+Deno.test("[hooks] a command shows a text table in a terminal, and has the model post the card in Orca", async () => {
+  const { terminal, orca } = await play(CARDS)
+  assert(terminal.text.includes("│ 1 ") && terminal.prompts.length === 0, terminal.text)
+  assert(!orca.text.includes("│") && !orca.text.includes("orca-visual"), orca.text)
+  assertEquals(orca.prompts.length, 1)
+  assert(orca.prompts[0].includes('::orca-visual{file="TM-001-steps-'), orca.prompts[0])
+})

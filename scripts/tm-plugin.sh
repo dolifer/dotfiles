@@ -63,6 +63,8 @@ link_skills() {
     src="$DOTFILES/bin/tm-plugin/$skill"
     dst="$dest_root/${skill##*/}"
     if [[ "$dst" -ef "$src" ]]; then continue; fi
+    # a dead link, or one into another clone's tm, is ours to replace
+    if [[ -L "$dst" ]] && { [[ ! -e "$dst" ]] || [[ "$(readlink "$dst")" == */bin/tm-plugin/"$skill" ]]; }; then rm "$dst"; fi
     if [[ -e "$dst" || -L "$dst" ]]; then
       echo "Keeping existing $dst (expected a link to $src)" >&2
       status=1
@@ -98,24 +100,47 @@ fi
 
 install_hook claude || skill_status=1
 
-# Output is captured first: with pipefail, `claude ... | grep -q` can fail although it matched
-markets="$(claude plugin marketplace list 2>/dev/null || true)"
-if grep -q "$MARKETPLACE" <<<"$markets"; then
-  claude plugin marketplace update "$MARKETPLACE"
+# The install repairs what an earlier one left behind: a marketplace registered from another folder, a plugin
+# that is disabled, or a copy that would not update. Output is captured first: with pipefail,
+# `claude ... | grep -q` can fail although it matched.
+add_market() { claude plugin marketplace add "$DOTFILES"; }
+install_plugin() { claude plugin install "$PLUGIN" --scope user; }
+reinstall_plugin() {
+  claude plugin uninstall "$PLUGIN" --keep-data || true
+  install_plugin
+}
+# Trust what Claude Code recorded, not its messages
+took_commit() {
+  local list
+  list="$(claude plugin list 2>/dev/null || true)"
+  grep -A3 "$PLUGIN" <<<"$list" | grep "$COMMIT" >/dev/null
+}
+
+markets="$(claude plugin marketplace list --json 2>/dev/null || true)"
+if ! grep -q "\"$MARKETPLACE\"" <<<"$markets"; then
+  add_market
 else
-  claude plugin marketplace add "$DOTFILES"
+  source_dir="$(awk -F'"' -v m="$MARKETPLACE" '$2=="name"{hit=($4==m)} hit && $2=="path"{print $4; exit}' <<<"$markets")"
+  if [[ ! "$source_dir" -ef "$DOTFILES" ]] || ! claude plugin marketplace update "$MARKETPLACE"; then
+    echo "Registering the $MARKETPLACE marketplace again, from $DOTFILES"
+    claude plugin marketplace remove "$MARKETPLACE" || true
+    add_market
+  fi
 fi
 
 plugins="$(claude plugin list 2>/dev/null || true)"
-if grep -q "$PLUGIN" <<<"$plugins"; then
-  claude plugin update "$PLUGIN"
+if ! grep -q "$PLUGIN" <<<"$plugins"; then
+  install_plugin
 else
-  claude plugin install "$PLUGIN" --scope user
+  claude plugin update "$PLUGIN" || reinstall_plugin
+  if grep -A5 "$PLUGIN" <<<"$plugins" | grep 'disabled' >/dev/null; then claude plugin enable "$PLUGIN"; fi
 fi
 
-# Trust what Claude Code recorded, not the messages above
-plugins="$(claude plugin list 2>/dev/null || true)"
-if ! grep -A3 "$PLUGIN" <<<"$plugins" | grep "$COMMIT" >/dev/null; then
+if ! took_commit; then
+  echo "Claude Code kept an old tm, installing it again"
+  reinstall_plugin
+fi
+if ! took_commit; then
   echo "Claude Code did not take tm $COMMIT (see: claude plugin list)" >&2
   exit 1
 fi
