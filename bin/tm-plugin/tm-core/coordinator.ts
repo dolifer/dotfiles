@@ -95,8 +95,10 @@ export function handedOff(events: readonly TmEvent[], step: number): boolean {
   return pending
 }
 
-export const tooManyHandoffs = (n: number) =>
-  `step ${n} handed off more than ${MAX_HANDOFFS} times: it does not fit one context; split it (tm plan), or tm run --retry ${n}`
+// A step still running must be closed as failed first: --retry refuses it until then
+export const tooManyHandoffs = (n: number, isRunning = false) =>
+  `step ${n} handed off more than ${MAX_HANDOFFS} times: it does not fit one context; ` +
+  `${isRunning ? `once its worker has finished, tm run --redispatch ${n} marks it failed; then ` : ""}split it (tm plan), or tm run --retry ${n}`
 
 // ── the decision ─────────────────────────────────────────────────────────────
 
@@ -185,7 +187,7 @@ export function decideRun(
   }
   if (!permits.runSteps) return stopped("plan", "stop line plan: planning only, no step runs")
   const spent = task.steps.find(s => s.status !== "done" && s.status !== "skipped" && handoffCount(events, s.n) > MAX_HANDOFFS)
-  if (spent) return stopped("handoff", tooManyHandoffs(spent.n))
+  if (spent) return stopped("handoff", tooManyHandoffs(spent.n, spent.status === "running"))
 
   const slots = Math.max(0, (opts.maxParallel ?? DEFAULT_MAX_PARALLEL) - inFlight.length)
   const dispatch: Dispatch[] = next.ready.slice(0, slots).map(r => {

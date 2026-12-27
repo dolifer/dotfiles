@@ -156,6 +156,10 @@ Deno.test("[handoff] the third on one step stops the run; a retry starts the cou
   const plan = decideRun(task(["failed", "pending"]), parallel, spec(), three, auto)
   assertEquals([plan.stop?.kind, plan.dispatch], ["handoff", []])
   assertStringIncludes(plan.stop!.reason, "step 1 handed off")
+  assert(!plan.stop!.reason.includes("--redispatch"))
+  // --retry refuses a running step: the way out starts with --redispatch
+  const running = decideRun(task(["running", "pending"]), parallel, spec(), three, auto).stop!.reason
+  assert(running.includes("--redispatch 1") && running.indexOf("--redispatch 1") < running.indexOf("--retry 1"), running)
   assertEquals(handoffCount([...three, ev("step.status", 1, "retry")], 1), 0)
 })
 

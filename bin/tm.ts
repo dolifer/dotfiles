@@ -662,6 +662,7 @@ async function syncLocked(task: Task, mode: "auto" | "cheap" | "full", exec0?: O
       const now = (await loadTask(task.slug)) ?? task
       if (now.steps.find(x => x.n === m.n)?.status !== "running") continue
       const ts = new Date().toISOString()
+      if (m.to === "pending") { await releaseHandoff(now, m.n, ts); continue }
       if (m.to === "failed") await appendEvents(task.slug, [{ ts, task: task.id, type: "step.fail", step: m.n, note: m.note }])
       await changeStatus(now, m.n, m.to, ts, m.note)
     }
@@ -1243,14 +1244,13 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
         const current = !m.payload?.dispatchId || m.payload.dispatchId === state.steps[String(n)]?.dispatchId
         // a handed-off worker has finished: now, and only now, the step is free for its replacement
         if (m.type === "worker_done" && current && status === "running" && handedOff(events, n)) {
-          const ts = new Date().toISOString()
-          if (handoffCount(events, n) > MAX_HANDOFFS) await failForHandoffs(task, n, ts)
-          else await changeStatus(task, n, "pending", ts, "handoff")
+          await releaseHandoff(task, n, new Date().toISOString())
           console.log(`· step ${n}: handed off`)
           continue
         }
-        // a worker that gave up without telling tm: record it so the run does not wait forever
-        if (m.payload?.outcome === "failed" && status === "running") {
+        // a worker that gave up without telling tm: record it so the run does not wait forever.
+        // An earlier worker's late report says nothing about the one running now
+        if (current && m.payload?.outcome === "failed" && status === "running") {
           const ts = new Date().toISOString()
           const reason = (m.body || m.subject || "worker reported failure").trim()
           await appendNote(taskFiles(task.slug).stepDetailMd(n), `Failed: ${reason}`, ts)
@@ -1322,6 +1322,16 @@ async function failForHandoffs(task: Task, n: number, ts: string): Promise<void>
   await changeStatus(task, n, "failed", ts, "too many handoffs")
 }
 
+// The handed-off worker has finished: free the step for its replacement, unless it handed off too often
+function releaseHandoff(task: Task, n: number, ts: string): Promise<void> {
+  return locked(async () => {
+    const events = await readEvents(task.slug)
+    if (!handedOff(events, n)) return   // already handed to a new worker
+    if (handoffCount(events, n) > MAX_HANDOFFS) await failForHandoffs(task, n, ts)
+    else await changeStatus(task, n, "pending", ts, "handoff")
+  })
+}
+
 // tm handoff <n> --from-stdin: a worker out of context leaves a note for its replacement. Not a failure:
 // the step stays running until the worker has finished.
 async function cmdStepHandoff(task: Task, raw: string): Promise<void> {
@@ -1338,7 +1348,7 @@ async function cmdStepHandoff(task: Task, raw: string): Promise<void> {
     return handoffCount(events, n) + 1
   })
   console.log(count > MAX_HANDOFFS
-    ? `Handoff saved. ${tooManyHandoffs(n)}. Report and stop.`
+    ? `Handoff saved. ${tooManyHandoffs(n, true)}. Report and stop.`
     : `Handoff saved for step ${n} (${count}/${MAX_HANDOFFS}). Report to the coordinator and stop.`)
 }
 
