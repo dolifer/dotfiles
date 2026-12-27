@@ -1,7 +1,7 @@
 // tm-core/root.test.ts — a repo's tasks stay in the repo, and each session holds its own current one
 // Run: deno test --allow-all bin/tm-plugin/tm-core/root.test.ts
 
-import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
+import { assert, assertEquals, assertStringIncludes, assertRejects } from "jsr:@std/assert"
 import { rootCandidates } from "./store.ts"
 
 // Run inside Orca, a test must never rename the real chat or terminal
@@ -37,7 +37,8 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
   const repo = `${home}/code/app`
   await Deno.mkdir(`${repo}/.git`, { recursive: true })
   const run = cliIn(home)
-  const tm = (cwd: string, args: string[], input = "") => run(cwd, args, input, { CLAUDE_CODE_SESSION_ID: "one" })
+  let chat = "one"  // a new one stands for /clear: a chat takes one task
+  const tm = (cwd: string, args: string[], input = "") => run(cwd, args, input, { CLAUDE_CODE_SESSION_ID: chat })
   const create = (cwd: string, title: string) => tm(cwd, ["new", "--from-stdin"], JSON.stringify({ title, steps: ["one"] }))
   try {
     await create(home, "Home task")
@@ -46,9 +47,12 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
     await tm(repo, ["note", "from the repo"])
     assertStringIncludes(await tm(repo, ["show"]), "Home task")
 
+    chat = "repo"
     assertStringIncludes(await create(repo, "Repo task"), `Root: ${repo}\n`)
+    chat = "repo2"
     await create(repo, "Second repo task")
     assertStringIncludes(await tm(repo, ["status"]), "TM-003")
+    chat = "two"
     await tm(repo, ["switch", "TM-002"])
     assertStringIncludes(await tm(repo, ["show"]), "Repo task")
 
@@ -58,6 +62,7 @@ Deno.test("[root] tm new in a repo stays there, and home tasks stay reachable", 
     await tm(other, ["attach", "TM-002"])
     assertStringIncludes(await tm(other, ["status"]), "TM-002 ›")
 
+    chat = "three"
     // the CLI forms of /tm-new, /tm-plan, /tm-done, /tm-handoff and /tm-config
     assertStringIncludes(await tm(repo, ["new", "Empty one"]), "Next: tm plan")
     assertStringIncludes(await tm(repo, ["plan", "keep", "it", "small"]), "Extra context: keep it small")
@@ -86,8 +91,12 @@ Deno.test("[root] Codex threads, Claude sessions and the shell keep separate tas
     assertStringIncludes(await codex("a", "status"), "TM-002 ›")
     assertStringIncludes(await codex("b", "status"), "TM-003 ›")
     assertStringIncludes(await codex("", "status"), "TM-001 ›")
-    await codex("", "attach", "TM-003")
-    assertStringIncludes(await codex("", "status"), "TM-003 ›")
+    // a chat takes one task; a cleared one is a new thread
+    await assertRejects(() => codex("", "attach", "TM-003"), Error, "type /clear, then: tm resume TM-003")
+    assertStringIncludes(await codex("", "status"), "TM-001 ›")
+    assertStringIncludes(await codex("", "new", "Later"), "Not attached: this chat is on TM-001")
+    await codex("c", "attach", "TM-003")
+    assertStringIncludes(await codex("c", "status"), "TM-003 ›")
     assertStringIncludes(await tm(repo, ["status"], "", { CLAUDE_CODE_SESSION_ID: "a" }), "No active task in this session.")
     assertStringIncludes(await tm(repo, ["status", "--task", "TM-001"]), "TM-001 ›")
     assertEquals(Array.from(Deno.readDirSync(`${home}/.tm/tasks/TM-002-first`)).some(f => f.name === "sessions.json"), false)

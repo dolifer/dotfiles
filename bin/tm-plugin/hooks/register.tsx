@@ -514,6 +514,12 @@ async function runNew($: EngineInterface, e: Typed): Promise<Reply> {
   if (!id) return { text: made.out }
   const found = findTask(await loadIndex((p) => $.fs.read(p), await homeDir($)), id)
   const slug = found.ok ? found.entry.slug : ""
+  // a chat takes one task: this one is taken in a cleared chat
+  const current = await read($, activeTaskId)
+  if (current && current !== id) {
+    const moved = await runSwitch($, { ...e, args: id })
+    return { text: `Created ${id}: ${title}\n${moved.text}` }
+  }
   update($, projectRootAtom, () => root)
 
   update($, activeTaskId,    () => id)
@@ -620,10 +626,19 @@ async function runCheckpoint($: EngineInterface, e: Typed): Promise<Reply> {
   return { text: r.ok ? r.out : `Checkpoint not saved: ${r.out}` }
 }
 
+// Another task than this chat's is taken the way /tm-switch takes it
+async function isOtherTask($: EngineInterface, target: string): Promise<boolean> {
+  const current = await read($, activeTaskId)
+  if (!current) return false
+  const found = findTask(await loadIndex((p) => $.fs.read(p), await homeDir($)), target)
+  return found.ok && found.entry.id !== current && found.entry.status !== "done"
+}
+
 async function runResume($: EngineInterface, e: Typed): Promise<Reply> {
   await refresh($)
   const target = e.args?.trim() || await read($, activeTaskId)
   if (!target) return { text: "Usage: /tm-resume <task-id>" }
+  if (await isOtherTask($, target)) return runSwitch($, { ...e, args: target })
   const r = await resumeTask($, target)
   if (!r.ok) return { text: `Not resumed: ${r.text}` }
   return { text: r.text, isTextDisplayOnly: true, context: [r.context] }
@@ -648,7 +663,7 @@ async function runSwitch($: EngineInterface, e: Typed): Promise<Reply> {
   if (currentId) {
     const curSlug  = await read($, activeTaskSlug)
     const curStepN = await read($, activeStepN)
-    if (curSlug) {
+    if (curSlug && (await loadTask((p) => $.fs.read(p), home, curSlug))?.status !== "done") {
       const r = await doWriteHandoff($, curSlug, currentId, curStepN)
       if (!r.ok) return { text: `${r.text}\nStill on ${currentId}.` }
       handoff = r.text
@@ -666,6 +681,8 @@ async function runSwitch($: EngineInterface, e: Typed): Promise<Reply> {
 async function runAttach($: EngineInterface, e: Typed): Promise<Reply> {
   const targetId = e.args?.trim()
   if (!targetId) return { text: "Usage: /tm-attach <task-id>" }
+  await refresh($)
+  if (await isOtherTask($, targetId)) return runSwitch($, { ...e, args: targetId })
 
   const home = await homeDir($)
   const here = await read($, hereRootAtom)

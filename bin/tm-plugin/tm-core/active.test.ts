@@ -1,7 +1,7 @@
 // tm-core/active.test.ts — which task a command is about, with real processes: sessions, terminals, worktrees, workers
 // Run: deno test --allow-all bin/tm-plugin/tm-core/active.test.ts
 
-import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
+import { assert, assertEquals, assertStringIncludes, assertRejects } from "jsr:@std/assert"
 import { parseTask, storePaths, taskPaths } from "./store.ts"
 import { sessionsDir } from "./current.ts"
 
@@ -216,7 +216,9 @@ Deno.test("[active] tm switch --task pauses the task the session held", async ()
     const one = { CLAUDE_CODE_SESSION_ID: "one" }
     await s.create("Second", { CLAUDE_CODE_SESSION_ID: "other" })
     await s.create("First", one)
-    await s.tm(s.app, ["switch", "--task", "TM-001"], one)
+    await assertRejects(() => s.tm(s.app, ["switch", "TM-001"], one), Error, "This chat is on TM-002, and TM-001 needs a new chat: type /tm-switch TM-001")
+    // the cleared chat takes it, and the named task is paused
+    await s.tm(s.app, ["switch", "TM-001", "--task", "TM-002"], { CLAUDE_CODE_SESSION_ID: "cleared" })
     assertEquals([(await s.task("TM-001")).status, (await s.task("TM-002")).status], ["active", "paused"])
   } finally {
     await s.clean()
