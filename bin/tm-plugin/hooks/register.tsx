@@ -20,6 +20,8 @@ import { handoffPrompt, HANDOFF_RESULT } from "../tm-core/handoff"
 import { contextLimits, decide, MAX_RESTARTS } from "../tm-core/governor"
 import { claudeModUsage, UNKNOWN_USAGE } from "../tm-core/usage"
 import type { Usage } from "../tm-core/usage"
+import { wrapUpText } from "../tm-core/executors/governor-hook"
+import type { Worker } from "../tm-core/executors/governor-hook"
 import { formatDuration, MARKS } from "../tm-core/stats"
 import type { TaskStats } from "../tm-core/stats"
 import type { Task, StepDetail, Spec, Autonomy } from "../tm-core/types"
@@ -295,7 +297,7 @@ async function restartsSince($: EngineInterface, id: string, closed: number): Pr
 
 // Subagents that still work: /clear would cut them off
 const runningAgents = async ($: EngineInterface) =>
-  (await $.agent.list()).filter(a => a.status === "pending" || a.status === "running" || a.status === "waiting").length
+  (await $.agent.list()).filter(a => LIVE.has(a.status)).length
 
 // An Orca worker's brief is in its conversation, so it is never cleared: `tm hook` tells it to hand off
 async function isWorker($: EngineInterface): Promise<boolean> {
@@ -400,6 +402,69 @@ async function restart($: EngineInterface, o: Overflow, turn: number, hasHandoff
   } catch (err) {
     $.ui.toast(`${id} is resumed, but no turn started: ${err instanceof Error ? err.message : err}. Send a message to continue`, { place: "bar", key: "tm-governor" })
   }
+}
+
+// ── Subagent workers ──────────────────────────────────────────────────────────
+// A worker over the hard limit is told once to save a handoff and return. It is never stopped or refused a call, and
+// the main session starts no second worker for its step before it has returned.
+
+const toldTurns = new Set<string>()  // worker runs already told
+const LIVE = new Set(["pending", "running", "waiting"])
+
+// The step a prompt hands out: a worker brief is recognised by its first line
+function briefStep(prompt: string): Worker | null {
+  const text = prompt.replace(/^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>)+/, "").trimStart()
+  const m = /^# Worker brief: ([A-Za-z]+-\d+) step (\d+)\b/.exec(text)
+  return m ? { taskId: m[1]!, step: Number(m[2]) } : null
+}
+
+// The step a subagent works on, from the prompt it was started with
+async function agentStep($: EngineInterface, agentId: string): Promise<Worker | null> {
+  const rows = await $.session.messages({ agentId })
+  if ("deny" in rows) return null
+  return briefStep(rows.find(m => m.role === "user" && m.text.trim())?.text ?? "")
+}
+
+// The wrap-up of tm hook, but a subagent reports with its last reply, not through Orca
+const subagentWrapUp = (w: Worker) =>
+  wrapUpText(w).replace(/^2\. .*$/m, () => `2. Make your last reply one line for the coordinator: \`handoff ${w.step}: <done; left>\`.`)
+
+// After a model step of a subagent that called tools: the message waits until those calls are done
+async function tellWorker($: EngineInterface, agentId: string, turnId: string, tokens: number) {
+  if (toldTurns.has(turnId)) return
+  const agent = (await $.agent.list()).find(a => a.id === agentId)
+  const usage = claudeModUsage({ tokens, window: agent?.contextWindowSize })
+  if (decide(usage, await read($, configAtom)).state !== "hard") return
+  const worker = await agentStep($, agentId)
+  if (!worker) return
+  const home = await homeDir($)
+  const found = findTask(await loadIndex((p) => $.fs.read(p), home), worker.taskId)
+  const task = found.ok ? await loadTask((p) => $.fs.read(p), home, found.entry.slug) : null
+  if (task?.steps.find(s => s.n === worker.step)?.status !== "running") return
+  const sent = await $.session.append({ agentId, message: { type: "user", content: [{ type: "text", text: subagentWrapUp(worker) }] } })
+  if (sent && "deny" in sent) return   // tried again after the next step
+  toldTurns.add(turnId)
+  $.ui.toast(`Step ${worker.step} worker at ${commas(tokens)} tokens: told to hand off`, { place: "bar", key: "tm-governor" })
+}
+
+// The steps a shell command hands to new workers
+function redispatched(command: string, activeId: string): Worker[] {
+  return [...command.matchAll(/(?:^|[;&|\n(])\s*(?:\w+=\S*\s+)*(?:\S*\/)?tm\s+run\b([^;&|\n]*)/g)].flatMap(([, args = ""]) => {
+    const step = /--redispatch\s+(\d+)/.exec(args)?.[1]
+    return step ? [{ taskId: /\b[A-Za-z]+-\d+\b/.exec(args)?.[0] ?? activeId, step: Number(step) }] : []
+  })
+}
+
+// Why these steps cannot get a new worker yet, or null
+async function stillWorking($: EngineInterface, wanted: readonly Worker[]): Promise<string | null> {
+  if (!wanted.length) return null
+  for (const agent of (await $.agent.list()).filter(a => LIVE.has(a.status))) {
+    const w = await agentStep($, agent.id)
+    if (w && wanted.some(x => x.step === w.step && x.taskId.toUpperCase() === w.taskId.toUpperCase())) {
+      return `tm: the worker on step ${w.step} of ${w.taskId} (agent ${agent.id}) has not returned. Wait for its last reply, then hand the step to a new worker.`
+    }
+  }
+  return null
 }
 
 // ── The /tm commands ──────────────────────────────────────────────────────────
@@ -899,8 +964,23 @@ export const register: Register = (on, options) => {
   on("tool.call", async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     const over = await overflow($)
-    if (over?.act !== "stop" || CONTROL_TOOLS.has(e.tool) || (e.tool === "Bash" && isTmCommand(e.command))) return next(e)
-    return { deny: stopText(over) }
+    if (over?.act === "stop" && !CONTROL_TOOLS.has(e.tool) && !(e.tool === "Bash" && isTmCommand(e.command))) return { deny: stopText(over) }
+
+    const brief = e.tool === "Agent" ? briefStep(e.prompt) : null
+    const wanted = brief ? [brief] : e.tool === "Bash" ? redispatched(e.command, await read($, activeTaskId)) : []
+    const busy = await stillWorking($, wanted)
+    return busy ? { deny: busy } : next(e)
+  })
+
+  on("turn.step", async function* ($, e, next) {
+    const result = yield* next(e)
+    // a step without tool calls is the worker's last: it returns by itself
+    if (e.agentId !== undefined && result.usage && result.toolUses.length) {
+      const u = result.usage
+      await tellWorker($, e.agentId, e.turnId, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens + u.output_tokens)
+        .catch(() => { /* the worker goes on; tried again after its next step */ })
+    }
+    return result
   })
 
   on("turn.complete", async ($, e, next) => {

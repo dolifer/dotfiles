@@ -325,6 +325,74 @@ out.run = seen()
 console.log(JSON.stringify(out))
 `
 
+const WORKERS = ENGINE + `
+await Deno.mkdir(app + "/.git", { recursive: true })
+await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title: "Workers", steps: ["a", "b"] }))
+for (const a of [["goal", "g"], ["autonomy", "auto-task"], ["approve"]]) await tm(["spec", "TM-001", ...a], app)
+const run = (...args) => tm(["run", "TM-001", ...args], app)
+await run("--json", "--max", "1")
+const brief = async () => (await tm(["brief", "1", "--task", "TM-001"], app)).stdout
+const out = {}
+const s = engine("s1", app)
+await fire("session.start", s)
+await command("tm-attach", s, "TM-001")
+s.context = { tokens: 50000, window: 1000000 }
+
+const chats = { w1: [{ role: "user", text: await brief(), toolUses: [] }], other: [{ role: "user", text: "Review this:\\n# Worker brief: TM-001 step 1", toolUses: [] }] }
+s.session.messages = async a => a?.agentId ? chats[a.agentId] ?? { deny: "gone" } : []
+s.agents = [{ id: "w1", status: "running", contextWindowSize: 1000000 }, { id: "other", status: "running", contextWindowSize: 1000000 }]
+const log = []
+s.session.append = async a => { log.push("told " + a.agentId); s.rows.push(a); return s.refuse ? { deny: "no" } : {} }
+const call = async (tool, e = {}) => (await hooks.get("tool.call")(s, { tool, ...e }, async () => { log.push("ran " + tool); return {} })).deny ?? ""
+// one model step, then the tools it asked for
+const step = async (agentId, tokens, tools = ["Edit", "Bash"], turnId = "t-" + agentId) => {
+  const result = { turnId, index: 0, answer: "", toolUses: tools.map(name => ({ name })), usage: { input_tokens: 1, cache_read_input_tokens: tokens - 3, cache_creation_input_tokens: 1, output_tokens: 1 } }
+  const it = hooks.get("turn.step")(s, { agentId, turnId, index: 0 }, async function* () { yield "chunk"; return result })
+  const chunks = []
+  let r
+  while (!(r = await it.next()).done) chunks.push(r.value)
+  const denied = []
+  for (const t of tools) denied.push(await call(t, { agentId, command: "npm test" }))
+  return { same: r.value === result, chunks, denied, told: s.rows.length }
+}
+out.under = await step("w1", 150000)
+out.last = await step("w1", 185000, [])
+s.refuse = true
+out.refused = await step("w1", 185000)
+s.refuse = false
+s.rows.length = log.length = 0
+out.over = [await step("w1", 185000), await step("w1", 190000)]
+out.log = [...log]
+out.row = s.rows[0]
+out.others = [await step("other", 900000), await step(undefined, 900000)]
+// a 200k window: 60%
+s.agents[0].contextWindowSize = 200000
+out.small = await step("w1", 121000, ["Edit"], "t2")
+
+// the worker saves its note and still runs: nobody replaces it
+out.saved = await tm(["handoff", "1", "--from-stdin", "--task", "TM-001"], app, { TM_ROLE: "worker" }, "half done")
+const redispatch = "tm run TM-001 --redispatch 1"
+const next = await brief()
+const tries = async () => [await call("Bash", { command: redispatch }), await call("Bash", { command: "cd /x && tm run --redispatch 1 --json" }), await call("Agent", { prompt: next })]
+out.busy = await tries()
+s.agents[0].status = "waiting"
+out.waiting = await tries()
+out.free = [await call("Agent", { prompt: next.replace("step 1", "step 2") }), await call("Agent", { prompt: "look around" }), await call("Bash", { command: "tm run TM-001 --redispatch 2" }), await call("Bash", { command: "tm run TM-001 --json" }), await call("Bash", { command: "tm run TM-002 --redispatch 1" })]
+s.agents[0].status = "completed"
+out.returned = await tries()
+out.redispatch = (await run("--redispatch", "1")).stdout
+out.next = next
+await tm(["fail", "1", "stop", "--task", "TM-001"], app, { TM_ROLE: "worker" })
+s.agents[0].status = "running"
+out.closed = await step("w1", 190000, ["Edit"], "t3")
+await command("tm-governor", s, "off")
+await run("--retry", "1", "--json")
+out.off = await step("w1", 190000, ["Edit"], "t4")
+await command("tm-governor", s, "on")
+out.on = await step("w1", 190000, ["Edit"], "t4")
+console.log(JSON.stringify(out))
+`
+
 const TM_HOOK = ENGINE + `
 await Deno.mkdir(app + "/.git", { recursive: true })
 await Deno.mkdir(wt)
@@ -477,6 +545,28 @@ Deno.test("[hooks] the context governor: soft, hard, waiting, pause, failures", 
   assert(out.done.includes("the conversation is cleared and TM-001 resumed here"), out.done)
   assertEquals([out.afterDone.ran, out.afterDone.asked, out.afterDone.prompts.length], [["clear"], 1, 1])
   assertEquals([out.run.ran, out.run.prompts], [["clear", "tm:tm-run TM-001"], []])
+})
+
+Deno.test("[hooks] a subagent worker over the hard limit keeps its calls, hands off, and is replaced only after it returns", async () => {
+  const out = await play(WORKERS)
+  assertEquals(out.under, { same: true, chunks: ["chunk"], denied: ["", ""], told: 0 })
+  assertEquals([out.last.told, out.refused.told], [0, 1])
+  // told once, tried again after a refusal, and every call of the worker runs
+  assertEquals(out.over.map((s: { denied: string[]; told: number }) => [s.denied, s.told]), [[["", ""], 1], [["", ""], 1]])
+  assertEquals(out.log, ["told w1", "ran Edit", "ran Bash", "ran Edit", "ran Bash"])
+  assertEquals([out.row.agentId, out.row.message.type], ["w1", "user"])
+  const text = out.row.message.content[0].text
+  assert(text.startsWith("tm context governor:") && text.includes("tm handoff 1 --from-stdin --task TM-001") && text.includes("`handoff 1: <done; left>`"), text)
+  assert(!text.includes("orca"), text)
+  assertEquals([...out.others, out.small].map((s: { told: number }) => s.told), [1, 1, 2])
+
+  assertEquals(out.saved.exitCode, 0, out.saved.stderr)
+  for (const deny of [...out.busy, ...out.waiting]) assert(deny.includes("step 1 of TM-001 (agent w1) has not returned"), JSON.stringify(out.busy))
+  assertEquals([out.free, out.returned], [["", "", "", "", ""], ["", "", ""]])
+  assert(out.redispatch.includes("handed to a new worker"), out.redispatch)
+  assert(out.next.includes("## Handoff from the previous worker") && out.next.includes("half done"), out.next)
+  // a step no longer running, and the governor turned off
+  assertEquals([out.closed.told, out.off.told, out.on.told], [2, 2, 3])
 })
 
 Deno.test("[hooks] tm hook tells a Codex or Copilot main session with a task to hand off, once per limit", async () => {
