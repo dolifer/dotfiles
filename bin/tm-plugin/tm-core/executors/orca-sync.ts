@@ -23,6 +23,7 @@ export type SyncStep = {
   readonly deps: readonly number[]
   readonly route: OrcaRoute & { readonly kind?: string }
   readonly attemptStarted: boolean          // the step's current tm attempt has an Orca worker
+  readonly handedOff?: boolean              // that worker saved a handoff: its Orca status is not a failure
 }
 
 export type SyncInput = {
@@ -144,7 +145,7 @@ async function syncOnce(exec: OrcaExec, start: OrcaState, input: SyncInput, trac
     const link = state.steps[String(s.n)]
     const remote = byId.get(link.taskId)
     if (!remote?.status) continue
-    if (s.status === "running" && s.attemptStarted) {
+    if (s.status === "running" && s.attemptStarted && !s.handedOff) {
       if (remote.status === "failed") out.mirrored.push({ n: s.n, to: "failed", note: "Orca task failed" })
       else if (remote.status === "completed") out.mirrored.push({ n: s.n, to: "review", note: "Orca task completed without tm evidence: check it, then tm accept" })
     }

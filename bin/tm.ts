@@ -27,8 +27,7 @@ import {
 import type { RunPlan } from "./tm-plugin/tm-core/coordinator.ts"
 import {
   EMPTY_ORCA_STATE, OrcaError, clearGate, looksUnreachable, dispatchStep, ensureRepo, ensureRun, ensureTerminal, openGate, parseOrcaState,
-  callerTitleArgs, resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers,
-} from "./tm-plugin/tm-core/executors/orca.ts"
+  callerTitleArgs, resolvedGates, serialiseOrcaState, stepOfMessage, waitForWorkers, keptRoute } from "./tm-plugin/tm-core/executors/orca.ts"
 import type { OrcaExec, OrcaState } from "./tm-plugin/tm-core/executors/orca.ts"
 import { installedAgents, orcaFinishNote } from "./tm-plugin/tm-core/executors/orca.ts"
 import { orcaReachable, syncSteps } from "./tm-plugin/tm-core/executors/orca-sync.ts"
@@ -37,8 +36,7 @@ import { DEFAULT_PROVIDERS, formatRoute, isStepKind, pickRoute, subagentRoute } 
 import { STEP_KINDS } from "./tm-plugin/tm-core/routing.ts"
 import type { RoutingConfig, StepKind } from "./tm-plugin/tm-core/routing.ts"
 import {
-  decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL,
-} from "./tm-plugin/tm-core/coordinator.ts"
+  decideRun, formatRun, buildBrief, section, dispatches, dispatchId, DEFAULT_MAX_PARALLEL, handedOff, handoffCount, MAX_HANDOFFS, tooManyHandoffs } from "./tm-plugin/tm-core/coordinator.ts"
 import {
   buildPrBody, conventionProblems, dispositions, isDispositionKind, openedPr, pendingComments, prNextAction,
   replyText, summariseChecks,
@@ -70,6 +68,8 @@ import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import { formatStats, taskStats } from "./tm-plugin/tm-core/stats.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
+import { HOOK_PROVIDERS, hookFile, hookOutput, hookSession, hookUsage, isHookProvider, withHook, workerStep, wrapUpText } from "./tm-plugin/tm-core/executors/governor-hook.ts"
+import { decide } from "./tm-plugin/tm-core/governor.ts"
 import { buildInfo, UPDATE_SCRIPT, versionLine } from "./tm-plugin/tm-core/build.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
 import type { Spec, StopLine, Gate, TmEvent, CheckResult, Evidence, Autonomy } from "./tm-plugin/tm-core/types.ts"
@@ -638,13 +638,15 @@ async function syncLocked(task: Task, mode: "auto" | "cheap" | "full", exec0?: O
     const details = await loadDetails(task)
     const rcfg = routingCfg(await readTmConfig())
     const installed = await installedAgents(exec)
-    const latest = dispatches(await readEvents(task.slug))
+    const events = await readEvents(task.slug)
+    const latest = dispatches(events)
     const steps: SyncStep[] = task.steps.map(s => {
       const d = details.get(s.n) ?? null
       const r = pickRoute(d?.kind, rcfg, installed, { agent: d?.agent, model: d?.model, effort: d?.effort })
       return {
         n: s.n, title: s.title, status: s.status, deps: [...effectiveDeps(s.n, d)],
         route: { kind: r.kind, agent: r.agent, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}) },
+        handedOff: handedOff(events, s.n),
         attemptStarted: !!latest.get(s.n) && state0.steps[String(s.n)]?.tmDispatch === latest.get(s.n)!.id,
       }
     })
@@ -1049,7 +1051,9 @@ async function cmdRun(args: string[]): Promise<void> {
     // the worker on a running step is gone (session ended, machine slept): hand the step to a new worker
     const n = stepArg(task, redispatch, "Usage: tm run --redispatch <n>")
     if (task.steps.find(x => x.n === n)!.status !== "running") { console.error(`Step ${n} is not running`); Deno.exit(1) }
-    const prev = dispatches(await readEvents(task.slug)).get(n)
+    const events = await readEvents(task.slug)
+    if (handoffCount(events, n) > MAX_HANDOFFS) { await failForHandoffs(task, n, ts); console.log(`■ stop: ${tooManyHandoffs(n)}`); return }
+    const prev = dispatches(events).get(n)
     const attempt = (prev?.attempt ?? 0) + 1
     const id = dispatchId(task.id, n, attempt)
     await appendEvents(task.slug, [{ ts, task: task.id, type: "run.dispatch", step: n, id, attempt, note: "redispatch" }])
@@ -1177,7 +1181,10 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
       const installed = await installedAgents(exec)
       for (const d of [...plan.dispatch, ...orphans]) {
         const detail = details.get(d.n) ?? null
-        const route = pickRoute(detail?.kind, rcfg, installed, { agent: detail?.agent, model: detail?.model, effort: detail?.effort })
+        const picked = pickRoute(detail?.kind, rcfg, installed, { agent: detail?.agent, model: detail?.model, effort: detail?.effort })
+        // a replacement for a handed-off worker runs on what that worker ran on, whatever the config says now
+        const kept = handoffCount(await readEvents(task.slug), d.n) ? keptRoute(state, d.n) : undefined
+        const route = kept ? { kind: picked.kind, ...kept, fallbackFrom: undefined } : picked
         try {
           state = await dispatchStep(exec, state, {
             step: d.n, title: d.title, brief: await briefFor(task, d.n), tmDispatch: d.id, taskId: task.id, kind: route.kind,
@@ -1228,6 +1235,16 @@ async function runViaOrca(task: Task, root: string, cfg: Record<string, unknown>
         if (n === undefined) continue
         task = await reload()
         const status = task.steps.find(s => s.n === n)?.status
+        const events = await readEvents(task.slug)
+        const current = !m.payload?.dispatchId || m.payload.dispatchId === state.steps[String(n)]?.dispatchId
+        // a handed-off worker has finished: now, and only now, the step is free for its replacement
+        if (m.type === "worker_done" && current && status === "running" && handedOff(events, n)) {
+          const ts = new Date().toISOString()
+          if (handoffCount(events, n) > MAX_HANDOFFS) await failForHandoffs(task, n, ts)
+          else await changeStatus(task, n, "pending", ts, "handoff")
+          console.log(`· step ${n}: handed off`)
+          continue
+        }
         // a worker that gave up without telling tm: record it so the run does not wait forever
         if (m.payload?.outcome === "failed" && status === "running") {
           const ts = new Date().toISOString()
@@ -1290,6 +1307,79 @@ async function briefFor(task: Task, n: number): Promise<string> {
   return buildBrief({
     task, step: n, detail, spec: await loadSpecFor(task), checkout: checkoutOf(task),
     stepNotes: section((await readFile(paths.stepDetailMd(n))) ?? "", "Notes"), deps,
+    handoff: (await readFile(stepHandoffPath(task, n))) ?? "",
+  })
+}
+
+const stepHandoffPath = (task: Task, n: number) => `${taskFiles(task.slug).dir}/handoff-step-${n}.md`
+
+async function failForHandoffs(task: Task, n: number, ts: string): Promise<void> {
+  await appendEvents(task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: tooManyHandoffs(n) }])
+  await changeStatus(task, n, "failed", ts, "too many handoffs")
+}
+
+// tm handoff <n> --from-stdin: a worker out of context leaves a note for its replacement. Not a failure:
+// the step stays running until the worker has finished.
+async function cmdStepHandoff(task: Task, raw: string): Promise<void> {
+  const n = stepArg(task, raw, "Usage: tm handoff <n> --from-stdin")
+  const note = (await new Response(Deno.stdin.readable).text()).trim()
+  if (!note) { console.error("Empty handoff note: nothing saved"); Deno.exit(1) }
+  const status = task.steps.find(s => s.n === n)!.status
+  if (status !== "running") { console.error(`Step ${n} is ${status}, not running`); Deno.exit(1) }
+  const ts = new Date().toISOString()
+  const count = await locked(async () => {
+    const events = await readEvents(task.slug)
+    await appendText(stepHandoffPath(task, n), `### Handoff at ${ts}\n\n${note}\n\n`)
+    await appendEvents(task.slug, [{ ts, task: task.id, type: "step.handoff", step: n, note: note.split("\n")[0].slice(0, 200) }])
+    return handoffCount(events, n) + 1
+  })
+  console.log(count > MAX_HANDOFFS
+    ? `Handoff saved. ${tooManyHandoffs(n)}. Report and stop.`
+    : `Handoff saved for step ${n} (${count}/${MAX_HANDOFFS}). Report to the coordinator and stop.`)
+}
+
+// tm hook <provider>          run after each tool call of a worker (stdin: the hook payload)
+// tm hook install [provider]  add it to the provider's hook file, keeping what is there
+async function cmdHook(args: string[]): Promise<void> {
+  if (args[0] === "install") {
+    const wanted = args.length > 1 ? args.slice(1) : [...HOOK_PROVIDERS]
+    for (const p of wanted) {
+      if (!isHookProvider(p)) { console.error(`Unknown provider: ${p} (${HOOK_PROVIDERS.join(", ")})`); Deno.exit(1) }
+      const path = hookFile(p, HOME)
+      const next = withHook(p, await readFile(path), HOME)
+      if (next === null) { console.log(`${p}: hook already in ${path}`); continue }
+      await Deno.mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true })
+      await Deno.writeTextFile(path, next)
+      console.log(`${p}: hook added to ${path}${p === "codex" ? "; start codex once and trust it (/hooks), or Codex skips it" : ""}`)
+    }
+    return
+  }
+  const provider = args[0]
+  if (!isHookProvider(provider)) { console.error("Usage: tm hook <claude|codex|copilot>  |  tm hook install [provider]"); Deno.exit(1) }
+  let note: string | null = null
+  // a hook must never break the tool call it follows
+  try { note = await wrapUp(provider, await new Response(Deno.stdin.readable).text()) } catch (e) { console.error(`tm hook: ${(e as Error).message}`) }
+  const out = hookOutput(provider, note)
+  if (out) console.log(out)
+}
+
+async function wrapUp(provider: typeof HOOK_PROVIDERS[number], stdin: string): Promise<string | null> {
+  const session = hookSession(provider, stdin, HOME)
+  if (!session) return null
+  const log = await readFile(session.log)
+  if (log === null) return null
+  const cfg = { ...CONFIG_DEFAULTS, ...await readTmConfig() } as typeof CONFIG_DEFAULTS
+  if (decide(hookUsage(provider, log), cfg).state !== "hard") return null
+  const worker = workerStep(provider, log)
+  if (!worker) return null
+  const found = await findEntryAcrossProjects(worker.taskId)
+  const task = found ? await loadTask(found.entry.slug) : null
+  if (task?.steps.find(s => s.n === worker.step)?.status !== "running") return null
+  const id = worker.dispatch ?? session.sessionId
+  return locked(async () => {
+    if ((await readEvents(task.slug)).some(e => e.type === "governor.wrapup" && e.id === id)) return null
+    await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "governor.wrapup", step: worker.step, id }])
+    return wrapUpText(worker)
   })
 }
 
@@ -2677,6 +2767,8 @@ function writeHandoff(task: Task, stepN: number, isClosing = false, written: str
 async function cmdHandoff(args: string[]): Promise<void> {
   const asOf = takeAsOf(args)
   const { task } = await activeOrExit()
+  const step = args.find(a => /^\d+$/.test(a))
+  if (step) return cmdStepHandoff(task, step)
   const written = args.includes("--from-stdin") ? await new Response(Deno.stdin.readable).text() : null
   const result = await writeHandoff(task, task.activeStep, false, written, written === null ? null : await snapshotOf(task, asOf))
   console.log(`${result}\n${taskFiles(task.slug).handoffMd}`)
@@ -3918,6 +4010,7 @@ switch (cmd) {
   case "resume":     await cmdResume(rest[0] ?? TASK_FLAG); break
   case "config":     await cmdConfig(rest); break
   case "doctor":     await cmdDoctor(rest); break
+  case "hook":       await cmdHook(rest); break
   case "audit":      await cmdAudit(rest); break
   case "cost":       await cmdCost(rest); break
   case "completion": cmdCompletion(rest[0]); break

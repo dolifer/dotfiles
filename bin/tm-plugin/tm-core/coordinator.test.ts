@@ -1,10 +1,8 @@
 // tm-core/coordinator.test.ts — what tm run decides, stop lines, resume, worker briefs
 // Run: deno test bin/tm-plugin/tm-core/coordinator.test.ts
 
-import { assert, assertEquals } from "jsr:@std/assert"
-import {
-  BRIEF_MAX_CHARS, buildBrief, decideRun, dispatches, formatRun, section, stopLinePermits,
-} from "./coordinator.ts"
+import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
+import { BRIEF_MAX_CHARS, buildBrief, decideRun, dispatches, formatRun, section, stopLinePermits, handedOff, handoffCount } from "./coordinator.ts"
 import { approveSpec, emptySpec, setStopLine } from "./spec.ts"
 import type { Spec, StepDetail, StepStatus, StopLine, Task, TmEvent } from "./types.ts"
 
@@ -134,4 +132,36 @@ Deno.test("[brief] section reads one markdown section", () => {
   assertEquals(section(md, "Notes"), "use the cache\nline 2")
   assertEquals(section(md, "Unverified"), "")
   assertEquals(section(md, "Missing"), "")
+})
+
+const ev = (type: TmEvent["type"], step = 1, note?: string): TmEvent => ({ ts: "2026-01-01T00:00:00Z", task: "TM-001", type, step, ...(note ? { note } : {}) })
+const sent = ev("run.dispatch")
+
+Deno.test("[handoff] a running step is replaced only after release, and is no failure", () => {
+  const events = [sent, ev("step.handoff")]
+  const running = decideRun(task(["running"]), details({}), spec(), events, auto)
+  assertEquals(running.dispatch, [])
+  assertEquals(running.inFlight[0].handedOff, true)
+  assertEquals(running.failed, [])
+  // released: the next attempt starts
+  const released = decideRun(task(["pending"]), details({}), spec(), events, auto)
+  assertEquals([released.dispatch[0].n, released.stop], [1, undefined])
+  assertEquals(handedOff([...events, sent], 1), false)
+})
+
+Deno.test("[handoff] the third on one step stops the run; a retry starts the count again", () => {
+  const two = [ev("step.handoff"), ev("step.handoff")]
+  assertEquals(decideRun(task(["pending", "pending"]), parallel, spec(), two, auto).stop, undefined)
+  const three = [...two, ev("step.handoff")]
+  const plan = decideRun(task(["failed", "pending"]), parallel, spec(), three, auto)
+  assertEquals([plan.stop?.kind, plan.dispatch], ["handoff", []])
+  assertStringIncludes(plan.stop!.reason, "step 1 handed off")
+  assertEquals(handoffCount([...three, ev("step.status", 1, "retry")], 1), 0)
+})
+
+Deno.test("[handoff] the brief carries the note in full", () => {
+  const note = "x".repeat(BRIEF_MAX_CHARS) + " END"
+  const brief = buildBrief({ task: task(["running"]), step: 1, detail: null, spec: spec(), handoff: note })
+  assertStringIncludes(brief, note)
+  assertStringIncludes(brief, "## Finish")
 })

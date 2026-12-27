@@ -5,6 +5,7 @@ import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
 import { formatDoctor, runDoctor } from "./doctor.ts"
 import type { Check, DoctorDeps } from "./doctor.ts"
 import type { OrcaExec } from "./executors/orca.ts"
+import { withHook } from "./executors/governor-hook.ts"
 
 const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" })
 const claudeModels = [{ id: "claude-opus-5-6", label: "Opus 5.6" }, { id: "claude-sonnet-5-5", label: "Sonnet 5.5" }, { id: "claude-haiku-5", label: "Haiku 5" }]
@@ -37,10 +38,18 @@ function fakeExec(replies: Replies): { exec: OrcaExec; calls: string[] } {
   return { exec, calls }
 }
 
+const hook = (p: string) => withHook(p as "claude", null, "/h")!
+const HOOKS: Record<string, string> = {
+  "/h/.claude/settings.json": hook("claude"),
+  "/h/.codex/hooks.json": hook("codex"),
+  "/h/.codex/config.toml": '[hooks.state."/h/.codex/hooks.json:post_tool_use:0:0"]\ntrusted_hash = "sha256:x"\n',
+  "/h/.copilot/hooks/tm.json": hook("copilot"),
+}
+
 function deps(replies: Replies, over: Partial<DoctorDeps> = {}, files: Record<string, string> = {}, env: Record<string, string> = {}): DoctorDeps {
   return {
     exec: fakeExec(replies).exec, env: (k) => env[k], home: "/h", root: "/r", version: "tm 0.2.0 (test)", timeoutMs: 80,
-    readFile: (p) => Promise.resolve(files[p] ?? null),
+    readFile: (p) => Promise.resolve(p in files ? files[p] : HOOKS[p] ?? null),
     dirState: () => Promise.resolve("ok"),
     current: () => Promise.resolve({ mode: "session", id: "TM-001", dir: "/h/.tm/tasks/tm-001" }),
     ...over,
@@ -182,4 +191,12 @@ Deno.test("[doctor] orca.json of the active task: readable, absent, broken", asy
   assertStringIncludes(find(good.checks, "orca:json")!.message, "run run_1, 1 step(s)")
   assertEquals(find((await runDoctor(deps(green()))).checks, "orca:json")?.level, "INFO")
   assertEquals(find((await runDoctor(deps(green(), {}, { [path]: "{nope" }))).checks, "orca:json")?.level, "WARN")
+})
+
+Deno.test("[doctor] reports a missing and an untrusted worker hook", async () => {
+  const r = await runDoctor(deps(green(), {}, { "/h/.claude/settings.json": "{}", "/h/.codex/config.toml": "" }))
+  assertEquals(find(r.checks, "provider:claude:hook")?.level, "WARN")
+  assertStringIncludes(find(r.checks, "provider:claude:hook")!.fix!, "tm hook install claude")
+  assertStringIncludes(find(r.checks, "provider:codex:hook")!.message, "not trusted")
+  assertEquals(find(r.checks, "provider:copilot:hook")?.level, "PASS")
 })

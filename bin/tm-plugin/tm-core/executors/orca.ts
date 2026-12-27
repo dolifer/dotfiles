@@ -273,6 +273,11 @@ export type OrcaMessage = {
   readonly payload?: { readonly taskId?: string; readonly dispatchId?: string; readonly outcome?: string }
 }
 
+// The route a replacement keeps: exactly what the worker it replaces was started with
+export function keptRoute(state: OrcaState, step: number): OrcaRoute | undefined {
+  return state.steps[String(step)]?.route
+}
+
 // Block until a worker reports (or the timeout passes); returns what arrived
 export async function waitForWorkers(exec: OrcaExec, state: OrcaState, timeoutMs: number): Promise<OrcaMessage[]> {
   const r = await orca<{ messages?: OrcaMessage[] }>(exec, orch(

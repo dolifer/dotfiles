@@ -6,6 +6,7 @@ import { DEFAULT_PROVIDERS, STEP_KINDS, claudeFallback, formatRoute, parseProvid
 import type { RoutingConfig, StepKind } from "./routing.ts"
 import { newestClaudeIds, orca, parseOrcaState } from "./executors/orca.ts"
 import type { OrcaExec } from "./executors/orca.ts"
+import { codexTrusted, findHook, hookFile, isHookProvider } from "./executors/governor-hook.ts"
 
 export type Level = "PASS" | "WARN" | "FAIL" | "INFO"
 export type Check = { readonly id: string; readonly section: "tm" | "orca" | "providers"; readonly level: Level; readonly message: string; readonly fix?: string }
@@ -190,6 +191,22 @@ export async function runDoctor(deps: DoctorDeps, opts: { provider?: string } = 
   const kindsOf = (agent: string) => STEP_KINDS.filter(k => table[k].agent === agent)
   const only = opts.provider
   const wanted = (agent: string) => !only || only === agent
+
+  // Workers are told to hand off by `tm hook`: without it they run into auto-compaction
+  if (!absent && saved.governor !== "off") {
+    for (const agent of enabled.filter(isHookProvider).filter(wanted)) {
+      const path = hookFile(agent, deps.home)
+      const file = await guarded(() => deps.readFile(path), ms)
+      const at = file.ok ? findHook(agent, file.value) : null
+      const id = `provider:${agent}:hook`
+      if (!at) add("providers", id, "WARN", `${agent}: tm hook is not in ${path}: its workers never hand off`, `tm hook install ${agent}`)
+      else if (agent === "codex") {
+        const toml = await guarded(() => deps.readFile(`${deps.home}/.codex/config.toml`), ms)
+        if (toml.ok && codexTrusted(toml.value, path, at)) add("providers", id, "PASS", "codex: tm hook installed and trusted")
+        else add("providers", id, "WARN", "codex: tm hook is not trusted, Codex skips it silently", "start codex and trust the hook with /hooks")
+      } else add("providers", id, "PASS", `${agent}: tm hook installed`)
+    }
+  }
 
   if (!absent) {
     // Routed agents that are not enabled: config-only, true with or without Orca running

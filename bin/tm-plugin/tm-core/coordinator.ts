@@ -15,6 +15,8 @@ import type { PickedRoute, StepKind } from "./routing.ts"
 export const DEFAULT_MAX_PARALLEL = 3
 // ~2,000 tokens at ~4 characters a token
 export const BRIEF_MAX_CHARS = 8000
+// Replacements one step gets for running out of context; the next handoff stops the run
+export const MAX_HANDOFFS = 2
 
 // ── stop line ────────────────────────────────────────────────────────────────
 
@@ -71,6 +73,31 @@ function lastNote(events: readonly TmEvent[], type: TmEvent["type"]): Map<number
   return out
 }
 
+// Handoffs of a step since its last retry
+export function handoffCount(events: readonly TmEvent[], step: number): number {
+  let n = 0
+  for (const e of events) {
+    if (e.step !== step) continue
+    if (e.type === "step.handoff") n++
+    if (e.type === "step.status" && e.note === "retry") n = 0
+  }
+  return n
+}
+
+// The step's latest worker saved a handoff; its replacement starts once it has finished
+export function handedOff(events: readonly TmEvent[], step: number): boolean {
+  let pending = false
+  for (const e of events) {
+    if (e.step !== step) continue
+    if (e.type === "step.handoff") pending = true
+    if (e.type === "run.dispatch") pending = false
+  }
+  return pending
+}
+
+export const tooManyHandoffs = (n: number) =>
+  `step ${n} handed off more than ${MAX_HANDOFFS} times: it does not fit one context; split it (tm plan), or tm run --retry ${n}`
+
 // ── the decision ─────────────────────────────────────────────────────────────
 
 export type Dispatch = {
@@ -85,9 +112,9 @@ export type Dispatch = {
   readonly route?: PickedRoute  // where tm sends it, filled in by the caller that knows the providers
 }
 
-export type InFlight = { readonly n: number; readonly title: string; readonly id?: string; readonly since?: string }
+export type InFlight = { readonly n: number; readonly title: string; readonly id?: string; readonly since?: string; readonly handedOff?: boolean }
 
-export type StopKind = "autonomy" | "plan" | "review" | "pr" | "done" | "gate" | "blocked"
+export type StopKind = "autonomy" | "plan" | "review" | "pr" | "done" | "gate" | "blocked" | "handoff"
 
 export type RunPlan = {
   readonly task: string
@@ -128,7 +155,7 @@ export function decideRun(
 
   const inFlight: InFlight[] = task.steps.filter(s => s.status === "running").map(s => {
     const d = sent.get(s.n)
-    return { n: s.n, title: s.title, ...(d ? { id: d.id, since: d.ts } : {}) }
+    return { n: s.n, title: s.title, ...(d ? { id: d.id, since: d.ts } : {}), ...(handedOff(events, s.n) ? { handedOff: true } : {}) }
   })
   const review = task.steps.filter(s => s.status === "review").map(s => s.n)
   const questions = task.steps.filter(s => s.status === "blocked").map(s => ({ n: s.n, question: asks.get(s.n) ?? "" }))
@@ -157,6 +184,8 @@ export function decideRun(
     return stopped("done", `all steps done; ${tail}`)
   }
   if (!permits.runSteps) return stopped("plan", "stop line plan: planning only, no step runs")
+  const spent = task.steps.find(s => s.status !== "done" && s.status !== "skipped" && handoffCount(events, s.n) > MAX_HANDOFFS)
+  if (spent) return stopped("handoff", tooManyHandoffs(spent.n))
 
   const slots = Math.max(0, (opts.maxParallel ?? DEFAULT_MAX_PARALLEL) - inFlight.length)
   const dispatch: Dispatch[] = next.ready.slice(0, slots).map(r => {
@@ -189,7 +218,9 @@ export function formatRun(plan: RunPlan): string {
     lines.push(`▶ start step ${d.n}: ${d.title}  [${d.id}${on}]`)
     lines.push(`    brief: tm brief ${d.n} ${at}`)
   }
-  for (const f of plan.inFlight) lines.push(`◐ step ${f.n} running${f.id ? ` (${f.id} since ${f.since})` : ""}`)
+  for (const f of plan.inFlight) lines.push(f.handedOff
+    ? `◐ step ${f.n} handed off; replace it only after its worker has finished (subagent: tm run --redispatch ${f.n} ${at})`
+    : `◐ step ${f.n} running${f.id ? ` (${f.id} since ${f.since})` : ""}`)
   for (const n of plan.review) lines.push(`? step ${n} waits for review: tm accept ${n} ${at}`)
   for (const q of plan.questions) lines.push(`! step ${q.n} asks: ${q.question}  → tm ask ${q.n} --answer <text> ${at}`)
   for (const f of plan.failed) lines.push(`✗ step ${f.n} failed: ${f.reason}  → tm run --retry ${f.n} ${at}`)
@@ -220,6 +251,7 @@ export type BriefInput = {
   readonly spec: Spec | null
   readonly checkout?: string                                        // where the task's work happens
   readonly stepNotes?: string                                       // "## Notes" of step-N.md (questions and answers)
+  readonly handoff?: string                                         // notes of the workers that ran out of context; never clipped
   readonly deps?: readonly { readonly n: number; readonly title: string; readonly evidence: string }[]
 }
 
@@ -269,6 +301,9 @@ export function buildBrief(input: BriefInput): string {
     "Never run tm run, tm accept or another step's commands. Reply with one line: done, asked or failed, and why.",
   ].join("\n")
 
-  // the finish protocol always survives; context above it is clipped to fit the budget
-  return clip(out.join("\n"), BRIEF_MAX_CHARS - finish.length) + finish
+  const handoff = input.handoff?.trim()
+    ? `\n\n## Handoff from the previous worker\nContinue from here; do not redo what it lists as done.\n\n${input.handoff.trim()}`
+    : ""
+  // the handoff and the finish protocol always survive; context above them is clipped to fit the budget
+  return clip(out.join("\n"), Math.max(2000, BRIEF_MAX_CHARS - finish.length - handoff.length)) + handoff + finish
 }
