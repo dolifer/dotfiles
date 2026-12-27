@@ -68,7 +68,7 @@ import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import { formatStats, taskStats } from "./tm-plugin/tm-core/stats.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
-import { HOOK_PROVIDERS, hookFile, hookOutput, hookSession, hookUsage, isHookProvider, withHook, workerStep, wrapUpText } from "./tm-plugin/tm-core/executors/governor-hook.ts"
+import { HOOK_PROVIDERS, hookFile, hookOutput, hookSession, hookUsage, isHookProvider, withHook, mainWrapUpText, workerStep, wrapUpText } from "./tm-plugin/tm-core/executors/governor-hook.ts"
 import { decide } from "./tm-plugin/tm-core/governor.ts"
 import { buildInfo, UPDATE_SCRIPT, versionLine } from "./tm-plugin/tm-core/build.ts"
 import { buildReviewerBrief, formatFinding, parseVerdict, routeFindings } from "./tm-plugin/tm-core/review.ts"
@@ -1338,7 +1338,16 @@ async function cmdStepHandoff(task: Task, raw: string): Promise<void> {
     : `Handoff saved for step ${n} (${count}/${MAX_HANDOFFS}). Report to the coordinator and stop.`)
 }
 
-// tm hook <provider>          run after each tool call of a worker (stdin: the hook payload)
+// tm governor [on|off|status]: the setting and its limits. /tm-governor also knows one session's context and restarts.
+async function cmdGovernor(args: string[]): Promise<void> {
+  const arg = args[0] ?? "status"
+  if (args.length > 1 || !["on", "off", "status"].includes(arg)) { console.error("Usage: tm governor [on|off|status]"); Deno.exit(1) }
+  if (arg !== "status") return cmdConfig(["governor", arg])
+  const cfg = { ...CONFIG_DEFAULTS, ...await readTmConfig() } as typeof CONFIG_DEFAULTS
+  console.log(`governor: ${cfg.governor}\nsoft limit: ${cfg.softAt}% of the window or ${cfg.softTokens} tokens, whichever is less\nhard limit: ${cfg.hardAt}% or ${cfg.hardTokens} tokens`)
+}
+
+// tm hook <provider>          run after each tool call (stdin: the hook payload)
 // tm hook install [provider]  add it to the provider's hook file, keeping what is there
 async function cmdHook(args: string[]): Promise<void> {
   if (args[0] === "install") {
@@ -1369,9 +1378,11 @@ async function wrapUp(provider: typeof HOOK_PROVIDERS[number], stdin: string): P
   const log = await readFile(session.log)
   if (log === null) return null
   const cfg = { ...CONFIG_DEFAULTS, ...await readTmConfig() } as typeof CONFIG_DEFAULTS
-  if (decide(hookUsage(provider, log), cfg).state !== "hard") return null
+  const { state } = decide(hookUsage(provider, log), cfg)
+  if (state !== "hard" && state !== "soft") return null
   const worker = workerStep(provider, log)
-  if (!worker) return null
+  if (!worker) return provider === "claude" ? null : wrapUpMain(provider, session.sessionId, state)
+  if (state !== "hard") return null
   const found = await findEntryAcrossProjects(worker.taskId)
   const task = found ? await loadTask(found.entry.slug) : null
   if (task?.steps.find(s => s.n === worker.step)?.status !== "running") return null
@@ -1380,6 +1391,22 @@ async function wrapUp(provider: typeof HOOK_PROVIDERS[number], stdin: string): P
     if ((await readEvents(task.slug)).some(e => e.type === "governor.wrapup" && e.id === id)) return null
     await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "governor.wrapup", step: worker.step, id }])
     return wrapUpText(worker)
+  })
+}
+
+// A main session is told once per limit. Copilot gives its commands no session id: its task is the worktree's.
+async function wrapUpMain(provider: "codex" | "copilot", sessionId: string, state: "soft" | "hard"): Promise<string | null> {
+  const ref = provider === "codex"
+    ? await readSessionPointer(pointerIo, HOME, `codex-${sessionId}`)
+    : worktreeTask((await loadIndex()).tasks, CWD, HOME)?.id
+  const found = ref ? findTask(await loadIndex(), ref) : null
+  const task = found?.ok ? await loadTask(found.entry.slug) : null
+  if (!task || task.status === "done") return null
+  const id = `${sessionId}:${state}`
+  return locked(async () => {
+    if ((await readEvents(task.slug)).some(e => e.type === "governor.wrapup" && e.id === id)) return null
+    await appendEvents(task.slug, [{ ts: new Date().toISOString(), task: task.id, type: "governor.wrapup", id }])
+    return mainWrapUpText(provider, task.id, state === "hard")
   })
 }
 
@@ -4011,6 +4038,7 @@ switch (cmd) {
   case "config":     await cmdConfig(rest); break
   case "doctor":     await cmdDoctor(rest); break
   case "hook":       await cmdHook(rest); break
+  case "governor":   await cmdGovernor(rest); break
   case "audit":      await cmdAudit(rest); break
   case "cost":       await cmdCost(rest); break
   case "completion": cmdCompletion(rest[0]); break

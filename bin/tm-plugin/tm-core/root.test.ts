@@ -4,6 +4,9 @@
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert"
 import { rootCandidates } from "./store.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 const cli = new URL("../../tm.ts", import.meta.url).pathname
 
 Deno.test("[root] the home folder is searched only when you are in it", () => {

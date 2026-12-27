@@ -16,6 +16,9 @@ import { assert, assertEquals, assertMatch, assertStringIncludes } from "https:/
 import { join } from "https://deno.land/std@0.224.0/path/mod.ts"
 import { exists } from "https://deno.land/std@0.224.0/fs/mod.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 import {
   parseTask, serialiseTask, parseIndex, serialiseIndex,
   taskPaths, nextTaskId, makeSlug,

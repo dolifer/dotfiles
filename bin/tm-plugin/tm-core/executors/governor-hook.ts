@@ -1,5 +1,6 @@
-// tm-core/executors/governor-hook.ts — `tm hook <provider>`: run after each tool call of an Orca worker.
-// Over the hard limit it tells the worker, once, to hand off. It never aborts a worker or refuses a call.
+// tm-core/executors/governor-hook.ts — `tm hook <provider>`: run after each tool call.
+// Over the hard limit it tells an Orca worker, once, to hand off. It never aborts a worker or refuses a call.
+// A Codex or Copilot main session with a task is told at both limits; Claude's is restarted by the mod.
 // Pure: tm.ts reads the files and records the events.
 
 import { claudeUsage, codexUsage, copilotUsage } from "../usage.ts"
@@ -65,6 +66,17 @@ export function wrapUpText(w: Worker): string {
     `tm context governor: this worker is over its context limit. Reach a clean point (no half-edited file), start no new work, then:`,
     `1. Save a handoff note for the worker that continues step ${w.step} (done, left, traps, files): pipe it to \`TM_ROLE=worker tm handoff ${w.step} --from-stdin --task ${w.taskId}\`.`,
     `2. Report with \`orca orchestration send --type worker_done --outcome failed --subject "step ${w.step} handoff" --body "HANDOFF: <done; left>"\`, using the ids from your preamble.`,
+    `3. Stop.`,
+  ].join("\n")
+}
+
+// These sessions cannot clear themselves, so the user starts the next one
+export function mainWrapUpText(provider: HookProvider, taskId: string, isHard: boolean): string {
+  return [
+    `tm context governor: this session is over its ${isHard ? "hard" : "soft"} context limit. ` +
+      (isHard ? "Reach a clean point (no half-edited file) and start no new work, then:" : `Finish the active step of ${taskId} and close it, start no other step, then:`),
+    `1. Save the handoff (## Decisions made, ## Traps to avoid, ## Files touched, ## Next step): pipe it to \`tm checkpoint ${taskId} --handoff-stdin "<one line>"\`.`,
+    `2. Tell the user that the context is full and that a new ${provider === "copilot" ? "Copilot" : "Codex"} session in this folder continues with: tm resume ${taskId}`,
     `3. Stop.`,
   ].join("\n")
 }

@@ -7,6 +7,9 @@ import { capped, handoffTime as timeOf, parseLog } from "./resume.ts"
 import { isoLocal, parseTask, storePaths, taskPaths } from "./store.ts"
 import { sessionPointerPath } from "./current.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 const cli = new URL("../../tm.ts", import.meta.url).pathname
 const OLD = "2020-01-01T00:00:00Z"
 const BODY = "## Decisions made\n- Use a lock file\n\n## Traps to avoid\n- Do not poll\n\n## Files touched\n- a/x.txt\n\n## Next step — paste to resume\nStart with the parser."

@@ -4,6 +4,9 @@ import { assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.
 import { auditCalls, formatAudit, isBlobDump, isSleepWait, shellReads } from "./audit.ts"
 import { extractSessionSummary, parseJsonl } from "./analyse.ts"
 
+// Run inside Orca, a test must never rename the real chat or terminal
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+
 const call = (name: string, input: Record<string, unknown>, isError = false) => ({ name, input, isError })
 const read = (p: string) => call("Read", { file_path: p })
 const edit = (p: string, isError = false) => call("Edit", { file_path: p }, isError)
