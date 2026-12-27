@@ -32,6 +32,11 @@ dot() {
     reload|rl)
       exec zsh
       ;;
+    orca-reload)
+      # Detached: quitting Orca can take this terminal down before `open` runs.
+      nohup sh -c 'pkill -x Orca; sleep 5; open -a Orca' >/dev/null 2>&1 &!
+      echo "Restarting Orca, back in about 5s"
+      ;;
     install)
       "$DOTFILES/install.sh"
       ;;
@@ -48,6 +53,7 @@ Usage: dot <command>
   diff [args]     git diff of the repo
   update          sync with origin (keeps local edits, survives rewritten history), re-run install, restart zsh
   reload          restart zsh to pick up config changes
+  orca-reload     quit and reopen the Orca app
   install         re-run install.sh
   doctor          check that tools, links and git signing are set up
 EOF
@@ -138,6 +144,7 @@ _dot_complete() {
     'diff:git diff of the repo'
     'update:sync with origin and re-run install'
     'reload:restart zsh to pick up config changes'
+    'orca-reload:quit and reopen the Orca app'
     'install:re-run install.sh'
     'doctor:check the setup'
     'help:show usage'
