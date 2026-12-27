@@ -268,7 +268,7 @@ Change them with `/tm-config softTokens 100000` or `tm config softTokens 100000`
 | Claude subagent worker (`/tm-run`) | Hard limit only, the same message. Its step is not handed out again before it has returned |
 | Codex or Copilot main session | It cannot clear itself. It is told to save the handoff and to give you the command for a new session: `tm resume <id>` |
 
-It does not loop. After two restarts with no step closed, a main session says so and stops restarting until a step closes or you run `/tm-governor on`. The third handoff of one step fails the step: split it, or run `tm run --retry <n>`. If the handoff cannot be written, nothing is cleared.
+It does not loop. After two restarts with no step closed, a main session says so and stops restarting until a step closes or you run `/tm-governor on`. The third handoff of one step fails the step: split it, or run `tm run --retry <n>`. For a subagent worker, first run `tm run --redispatch <n>` once it has returned: that marks the step failed. If the handoff cannot be written, nothing is cleared.
 
 ### Install the hook
 
@@ -286,6 +286,7 @@ Codex skips a hook that is not trusted, and changing or moving its entry in `hoo
 ### Limitations
 
 - Keep the limits well above the size a session starts with. With many MCP servers and skills a Claude session can hold about 60,000 tokens after its first tool calls; a limit below that only leads to the pause. Codex and Copilot workers started at about 15,000 and 21,000 tokens.
+- The governor stops when the last step closes: the task is then done and no session holds it, so the review and the PR run without restarts. If that session fills up, run `/tm-run <id>` in a new one.
 - `tm hook` runs after a tool call and reads the usage of the call before it, so a worker can go over the limit by one or two calls.
 - A Claude worker's transcript does not give its window size. The hook assumes 200,000 tokens, so the hard limit is 120,000 by default, also on a 1M model.
 - Nothing forces a worker to obey: one that ignores the message keeps running. In tests Haiku took it for a prompt injection, so do not route long steps to Haiku.
