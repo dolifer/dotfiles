@@ -156,7 +156,7 @@ Deno.test("[report] the step list is a table in a terminal and in a card", () =>
   const text = stepListText(task, "Step 1 done", "nothing")
   assertStringIncludes(text, "│ 1   │ ✓ done     │ a|b")
   assert(text.split("\n").every(l => [...l].length <= 80), text)
-  assertStringIncludes(stepCardHtml(task, "c", "n"), "<td>✓ done</td>")
+  assertStringIncludes(stepCardHtml(task, "c", "n"), '<span class="pill">✓ done</span>')
 })
 
 Deno.test("[report] detail lines say progress, handoff state and what to type", () => {

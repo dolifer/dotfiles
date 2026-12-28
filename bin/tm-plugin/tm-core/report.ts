@@ -331,6 +331,15 @@ const page = (title: string, body: string) => `<!doctype html>
   th, td { text-align: right; padding: 2px 6px; vertical-align: middle; border-bottom: 1px solid var(--border, #ddd) }
   th:first-child, td:first-child { text-align: left }
   td.bar { width: 90px }
+  table.steps th, table.steps td { text-align: left; padding: 6px 8px }
+  table.steps td:nth-child(-n+2), table.steps th:nth-child(-n+2) { width: 1%; white-space: nowrap }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border, #ddd) }
+  tr.current .pill { border-color: var(--chart-1, #2563eb) }
+  .progress { display: flex; align-items: center; gap: 10px; margin: 10px 0 6px }
+  .track { flex: 1; height: 8px; border-radius: 4px; background: var(--muted, #eee); overflow: hidden }
+  .next { margin: 12px 0 6px; padding: 8px 16px; border-radius: var(--radius, 8px); background: var(--muted, #f4f4f4); font-weight: 600 }
+  p.warn { color: var(--destructive, #d9534f) }
+  code { font-family: var(--font-mono, ui-monospace, monospace); padding: 1px 6px; border-radius: 4px; background: var(--muted, #eee) }
   i { display: block; height: 7px; border-radius: 3px; background: var(--chart-1, #2563eb) }
 </style>
 ${body}
@@ -376,15 +385,22 @@ export function stepListText(task: Task, changed: string, next: string, details:
 
 export function stepCardHtml(task: Task, changed: string, next: string, details: readonly string[] = []): string {
   const rows = task.steps.map(s =>
-    `<tr class="${stepClass[s.status]}"><td>${s.n}</td><td>${stateOf(s)}</td><td>${escape(s.title)}</td></tr>`
+    `<tr class="${stepClass[s.status]}"><td>${s.n}</td><td><span class="pill">${stateOf(s)}</span></td><td>${escape(s.title)}</td></tr>`
   ).join("\n")
+  const closed = task.steps.filter(s => stepClass[s.status] === "done").length
+  const percent = Math.round(closed / (task.steps.length || 1) * 100)
+  // the bar says the progress; the command to type is set apart
+  const lines = details.filter(l => !l.startsWith("Progress:")).map(l =>
+    l.startsWith("Do: ") ? `<p>Do: <code>${escape(l.slice(4))}</code></p>` : `<p${l.includes("stale") ? ' class="warn"' : ""}>${escape(l)}</p>`)
   return page(`${task.id} steps`, `<h1>${escape(`${task.id} — ${task.title}`)}</h1>
 <p>${escape(changed)}</p>
-<table>
+<div class="progress"><div class="track"><i style="width:${percent}%"></i></div><strong>${closed}/${task.steps.length} done</strong></div>
+<table class="steps">
 <tr><th>#</th><th>state</th><th>step</th></tr>
 ${rows}
 </table>
-<p>${[`Next: ${next}`, ...details].map(escape).join("<br>\n")}</p>`)
+<div class="next">Next: ${escape(next)}</div>
+${lines.join("\n")}`)
 }
 
 // What happens now, in one line
