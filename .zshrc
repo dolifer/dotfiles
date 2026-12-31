@@ -65,8 +65,12 @@ zinit snippet OMZP::git
 zinit wait lucid for \
   zsh-users/zsh-history-substring-search \
   OMZP::direnv \
-  OMZP::docker \
   OMZP::docker-compose
+
+# Only when docker really runs: a removed or half-upgraded OrbStack leaves a dangling
+# /usr/local/bin/docker, which passes the plugin's own $+commands check and prints errors
+zinit wait lucid if'[[ -x $commands[docker] ]]' for \
+  OMZP::docker
 
 # --- Custom plugins (turbo) ---
 zinit wait lucid blockf for \
