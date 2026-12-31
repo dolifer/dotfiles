@@ -6,7 +6,7 @@
 import { assert, assertEquals } from "jsr:@std/assert"
 
 // Run inside Orca, a test must never rename the real chat or terminal
-for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CHAT_SCRATCH_DIR"]) Deno.env.delete(k)
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CHAT_SCRATCH_DIR", "ORCA_STRUCTURED_SESSION"]) Deno.env.delete(k)
 
 const at = (path: string) => new URL(path, import.meta.url).href
 
@@ -45,7 +45,8 @@ function engine(sid, cwd, turns = 0) {
   const $ = {
     sid, state: new Map(), toasts: [], rows: [],
     env: { get: async k => Deno.env.get(k) },
-    session: { cwd: async () => cwd, turns: async () => turns, usage: async () => ({ context: $.context }), messages: async () => $.messages, append: async a => { $.rows.push(a.message) } },
+    session: { cwd: async () => cwd, turns: async () => turns, usage: async () => ({ context: $.context }), messages: async () => $.messages, append: async a => { $.rows.push(a.message) }, compact: async a => { $.compacted.push(a); return $.compaction } },
+    compacted: [], compaction: { messages: [] },
     process: {
       hookEnv: async () => ({ CLAUDE_CODE_SESSION_ID: $.sid }),
       run: async (argv, o) => { if (!o.cwd) throw new Error("init.cwd is a non-empty path"); $.busy++; try { return await tm(argv.slice(1), o.cwd, o.env, o.stdin) } finally { $.busy-- } },
@@ -444,6 +445,37 @@ const out = {
 console.log(JSON.stringify(out))
 `
 
+// An Orca native chat: a /clear there is lost, because Orca resumes the session it started the chat with
+const ORCA_CHAT = ENGINE + `
+Deno.env.set("ORCA_STRUCTURED_SESSION", "1")
+await Deno.mkdir(app + "/.git", { recursive: true })
+for (const title of ["One", "Two"]) await tm(["new", "--from-stdin"], app, {}, JSON.stringify({ title, steps: ["a", "b"] }))
+const s = engine("s1", app)
+await fire("session.start", s)
+await command("tm-attach", s, "TM-001")
+s.reply = { isAnswered: true, text: "## Decisions made\\n- chat\\n\\n## Next step\\nGo on." }
+const restart = async () => {
+  await fire("turn.start", s)
+  s.context = { tokens: 185000, window: 1000000, percent: 18.5 }
+  const deny = (await fire("tool.call", s, { tool: "Edit" })).deny
+  await fire("turn.complete", s, { reason: "answer" })
+  s.later()
+  await s.idle()
+  return deny
+}
+const out = {}
+out.deny = await restart()
+out.restart = [s.ran.length, s.compacted.length, task(s), pointers(), s.rows[0].content[0].text, [...s.prompts]]
+s.compaction = { skip: "vetoed" }
+s.reply.text = s.reply.text.replace("- chat", "- again")
+s.prompts.length = 0
+await restart()
+out.skipped = s.prompts
+s.later = undefined
+out.switch = [(await command("tm-switch", s, "TM-002")).text, s.later === undefined, s.ran.length, task(s)]
+console.log(JSON.stringify(out))
+`
+
 // Runs one script in a child Claude Code: "claude-code" is the stub, HOME is temporary
 async function play(script: string) {
   const home = await Deno.realPath(await Deno.makeTempDir({ prefix: "tm-hooks-" }))
@@ -573,6 +605,18 @@ Deno.test("[hooks] the context governor: soft, hard, waiting, pause, failures", 
   assertEquals([out.afterDone.ran, out.afterDone.asked, out.afterDone.prompts.length], [["clear"], 1, 1])
   assertEquals([out.hardClosed.ran, out.hardClosed.prompts], [["clear"], ["A step of TM-001 was closed. Tell the user that step 5 is next and wait for their go-ahead."]])
   assertEquals([out.run.ran, out.run.prompts], [["clear", "tm:tm-run TM-001"], []])
+})
+
+Deno.test("[hooks] an Orca chat is compacted, never cleared; another task waits for the user's /clear", async () => {
+  const out = await play(ORCA_CHAT)
+  assert(out.deny.includes("compacts the conversation"), out.deny)
+  const [ran, compacted, held, pointers, forClaude, prompts] = out.restart
+  assertEquals([ran, compacted, held, pointers], [0, 1, "TM-001", { s1: "TM-001" }])
+  assert(forClaude.includes("# Task TM-001") && forClaude.includes("so the conversation was compacted"), forClaude)
+  assertEquals(prompts, ["Continue step 1 of TM-001 from its handoff."])
+  assert(out.skipped[0].includes("the compaction was skipped: vetoed. Run /compact, then /tm-resume TM-001"), out.skipped[0])
+  assert(out.switch[0].includes("Not switched") && out.switch[0].includes("Type /clear, then /tm-resume TM-002"), out.switch[0])
+  assertEquals(out.switch.slice(1), [true, 0, "TM-001"])
 })
 
 Deno.test("[hooks] a subagent worker over the hard limit keeps its calls, hands off, and is replaced only after it returns", async () => {
