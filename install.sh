@@ -158,7 +158,11 @@ load_profile() {
 # --- Brew bundle ---
 # Fails when brew bundle does, so a package that didn't install is reported
 bundle() {
-  brew bundle --file="$1" 2>&1 | { grep -E '^(Installing|Upgrading|Using)|[Ff]ailed|Error' || true; } | indent
+  # Upgrading Orca replaces the app under its open terminals and agent chats, which then crash or disconnect.
+  # While it runs it is left alone: it updates itself, and the next run with it closed upgrades it.
+  local skip="${HOMEBREW_BUNDLE_CASK_SKIP:-}"
+  if pgrep -x Orca >/dev/null 2>&1; then skip="$skip orca stablyai/orca/orca"; fi
+  HOMEBREW_BUNDLE_CASK_SKIP="$skip" brew bundle --file="$1" 2>&1 | { grep -E '^(Installing|Upgrading|Using)|[Ff]ailed|Error' || true; } | indent
 }
 
 install_software() {
