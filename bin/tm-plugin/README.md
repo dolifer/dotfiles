@@ -15,7 +15,7 @@ Claude Code and Codex use the same CLI, configuration and `~/.tm` store. Codex u
 
 ## GitHub Copilot
 
-From the dotfiles checkout, run `bash scripts/tm-plugin.sh --copilot-only` with Deno installed. This builds `~/.local/bin/tm` and links the `tm` and `tm-run` skills under `~/.copilot/skills`. The normal installer links them when the `copilot` CLI is on `PATH`. Keep the checkout in place and `~/.local/bin` on `PATH`.
+From the dotfiles checkout, run `bash scripts/tm-plugin.sh --copilot-only` with Deno installed. This builds `~/.local/bin/tm` and links the `tm`, `tm-run` and `tm-learn` skills under `~/.copilot/skills`. The normal installer links them when the `copilot` CLI is on `PATH`. Keep the checkout in place and `~/.local/bin` on `PATH`.
 
 Copilot loads the task-management skill for ordinary `tm` requests and `tm-run` for autonomous coordination. The coordinator uses `tm run <id> --json --max 1` and Copilot's native subagent delegation when available. The Claude pane and transcript reports remain Claude-specific; the [context governor](#context-governor) covers Copilot too, through `tm hook`.
 
@@ -27,7 +27,7 @@ The CLI does not use a Copilot session ID, so a Copilot session holds no current
 tm update
 ```
 
-This gets the newest dotfiles (local edits are kept), rebuilds `~/.local/bin/tm`, refreshes the Claude Code plugin and the Codex and Copilot skills, [installs and trusts the hook](#install-the-hook), and checks that Claude Code took the new version. `dot update` does the same as part of the full dotfiles install. The first install is `dot install`, or `bash ~/.dotfiles/scripts/tm-plugin.sh` for tm alone. In open Claude sessions, run `/reload-plugins` or restart afterwards.
+This gets the newest dotfiles (local edits are kept), rebuilds `~/.local/bin/tm`, refreshes the Claude Code plugin and the Codex and Copilot skills, [installs and trusts the hook](#install-the-hook), and checks that Claude Code took the new version. It also repairs an earlier install: a marketplace registered from another folder is registered again, a disabled plugin is enabled, a plugin that will not update is installed again, and dead or other-clone skill links are replaced. The clone is `$DOTFILES`, else `~/.dotfiles`, else the one `tm` was built from. `dot update` does the same as part of the full dotfiles install. The first install is `dot install`, or `bash ~/.dotfiles/scripts/tm-plugin.sh` for tm alone. In open Claude sessions, run `/reload-plugins` or restart afterwards.
 
 The version is semver from [GitVersion](https://gitversion.net) (`GitVersion.yml`), worked out when `tm` is built, plus the commit: `0.3.0+<commit>` on the tag `v0.3.0`, `0.3.1-4+<commit>` four commits later, with `.edits` added for uncommitted changes. To release, tag main: `git tag v0.4.0 && git push origin v0.4.0`. `+semver: minor` or `+semver: major` in a commit message raises that part. Without GitVersion the installer uses `git describe`. `tm version` shows the version; `claude plugin list` shows the commit part. `plugin.json` has no version number on purpose, because Claude Code skips an update when the number stays the same.
 
@@ -317,6 +317,12 @@ On by default: every session also gets a few token-budget rules (`WORK_RULES` in
 
 `/tm-audit` checks the current session for: re-reads after edit, repeat reads of an unchanged file (Read or `cat`/`sed -n`/`head`), the same command run twice, sleep-wait loops, ToolSearch repeats, and base64 or large byte ranges printed into the transcript. Sleeps in code being written, sampling loops and retries with backoff don't count.
 
+## Learning from a finished task
+
+`/tm-learn <id>` (the `tm-learn` skill, in Claude Code, Codex and Copilot) reads the completion report and names at most five causes of waste or retries with their evidence. Each gets a fix as a diff: tm config or routing, the project's CLAUDE.md, or tm's own prompts and rules. It asks about each one, applies only the approved ones and never commits or pushes. Transcript findings (`tm analyse`, the audit) cover Claude sessions only.
+
+`tm learn` keeps the record in `~/.tm/learn.jsonl`, and a rejected fix is not offered again. A fix is matched by its cause and target, not its wording; a CLAUDE.md rejection holds for that project only. To get a fix offered again, record it as accepted (`tm learn <id> accept <cause> <target> "<change>"`) or delete its line.
+
 ## Configuration
 
 Set plugin options via `/config tm.*` or in `.claude/settings.json` under `pluginConfigs.tm.options`. `providers` and `routing` are structured values; set them with `/tm-config` or `tm config`. `/tm-config <key> <value>` overrides plugin options and persists across sessions:
@@ -342,3 +348,7 @@ Set plugin options via `/config tm.*` or in `.claude/settings.json` under `plugi
 | `commitSteps` | `true` | A step that closes with passing checks commits the files it owns |
 | `providers` | `claude,codex,copilot` | Agents steps may be routed to |
 | `routing` | table above | Per kind: `agent model [effort]`; set with `/tm-config routing <kind> <agent> <model> [effort]` |
+
+## Step tables
+
+Every command that shows or changes a task prints its steps, progress, handoff state and the next command. A terminal, Codex and Copilot get a text table. In an Orca chat the same is an HTML card: an agent running `tm` puts the card line in its reply, and after a `/tm-*` command the Claude mod starts a short reply that posts it (one extra model turn).

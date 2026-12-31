@@ -16,6 +16,8 @@ import {
 } from "./tm-plugin/tm-core/store.ts"
 import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-plugin/tm-core/types.ts"
 import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
+import { offer, parseDecisions, proposalError, rejected } from "./tm-plugin/tm-core/learn.ts"
+import type { Proposal } from "./tm-plugin/tm-core/learn.ts"
 import {
   DEFAULT_STOP_LINE, parseSpec, serialiseSpec, emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine,
   isStopLine, formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy, setAutonomy, setGoal,
@@ -66,6 +68,11 @@ import {
 } from "./tm-plugin/tm-core/current.ts"
 import type { PointerIo } from "./tm-plugin/tm-core/current.ts"
 import { formatStats, taskStats } from "./tm-plugin/tm-core/stats.ts"
+import {
+  buildReport, cardLine, claudeSessionUse, codexSessionUse, copilotSessionUse, formatReport, nextLine,
+  detailLines, reportHtml, sessionKey as logKeyOf, splitSessionKey, stepCardHtml, stepListText,
+} from "./tm-plugin/tm-core/report.ts"
+import type { Provider, Report, SessionInput } from "./tm-plugin/tm-core/report.ts"
 import { cliHelp, COMMANDS } from "./tm-plugin/tm-core/cli-help.ts"
 import { formatDoctor, runDoctor } from "./tm-plugin/tm-core/doctor.ts"
 import { findHook, HOOK_PROVIDERS, hookFile, hookOutput, hookSession, hookUsage, isHookProvider, withHook, mainWrapUpText, workerStep, wrapUpText } from "./tm-plugin/tm-core/executors/governor-hook.ts"
@@ -84,6 +91,9 @@ const CWD        = Deno.cwd()
 const SESSION_ID = Deno.env.get("CLAUDE_CODE_SESSION_ID") || Deno.env.get("CLAUDE_SESSION_ID") || ""
 const codexThread = Deno.env.get("CODEX_THREAD_ID") || Deno.env.get("CODEX_SESSION_ID")
 const sessionKey = SESSION_ID || (codexThread ? `codex-${codexThread}` : "")
+// The id sessions.json keeps for the session running this command: its log names its usage
+const COPILOT_SESSION = Deno.env.get("COPILOT_AGENT_SESSION_ID") || ""
+const LOG_KEY = SESSION_ID || (codexThread ? `codex-${codexThread}` : COPILOT_SESSION ? `copilot-${COPILOT_SESSION}` : "")
 // Whose current-task pointer this is; empty in a plain terminal (and for Copilot), where no task is ever assumed
 const POINTER_ID = validSessionId(sessionKey) ? sessionKey : ""
 
@@ -582,6 +592,7 @@ async function cmdStatus(): Promise<void> {
   console.log(`${task.id} › step ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}`)
   const spec = await loadSpecFor(task)
   if (spec) console.log(formatSpecStatus(spec))
+  await stepCard(task.slug, "Status")
 }
 
 // ── tm done / tm accept / tm next ───────────────────────────────────────────
@@ -954,7 +965,7 @@ async function cmdDone(args: string[] = []): Promise<void> {
       const handoff = await writeHandoff(task, stepN, true, written, snap)
       if (written !== null) console.log(handoff)
     }
-    if (SESSION_ID) await recordSession(after, [stepN], after.status === "done" ? "done" : "step-done")
+    await recordSession(after, [stepN], after.status === "done" ? "done" : "step-done")
     return after
   })
 
@@ -969,6 +980,8 @@ async function cmdDone(args: string[] = []): Promise<void> {
   } else {
     console.log(`✓ Step ${stepN} done ${whatsNext(updated, stepN)}`)
   }
+  await stepCard(task.slug, finalStatus === "review" ? `Step ${stepN} waits for review` : `Step ${stepN} done`)
+  await completionReport(task.slug)
 }
 
 // tm accept [<n>] — accept a step waiting in review (default: the only one waiting)
@@ -988,6 +1001,9 @@ async function cmdAccept(args: string[]): Promise<void> {
   console.log(updated.status === "done"
     ? `✓ Step ${n} accepted · ${task.id} complete`
     : `✓ Step ${n} accepted ${whatsNext(updated, n)}`)
+  await stepCard(task.slug, `Step ${n} accepted`)
+  await recordSession(updated, [n], "accepted")
+  await completionReport(task.slug)
 }
 
 // ── tm run / tm brief / tm ask / tm fail ─────────────────────────────────────
@@ -1070,6 +1086,7 @@ async function cmdRun(args: string[]): Promise<void> {
     await nameOrcaCaller(task)
     if (json) console.log(JSON.stringify({ redispatch: { n, id, attempt } }))
     else console.log(`▶ step ${n} handed to a new worker [${id}]\n    brief: tm brief ${n} --task ${task.id}`)
+    if (!json) await stepCard(task.slug, `Step ${n} handed to a new worker`)
     return
   }
 
@@ -1078,7 +1095,11 @@ async function cmdRun(args: string[]): Promise<void> {
   const maxParallel = isNaN(max) || max < 1 ? DEFAULT_MAX_PARALLEL : max
 
   const via = opt("--via")
-  if (via === "orca") return runViaOrca(task, root, cfg, maxParallel, args)
+  if (via === "orca") {
+    await runViaOrca(task, root, cfg, maxParallel, args)
+    if (!json) { await stepCard(task.slug, "Run pass finished"); await completionReport(task.slug) }
+    return
+  }
   if (via) { console.error(`Unknown executor: ${via} (use --via orca, or leave it out for subagents)`); Deno.exit(1) }
 
   const pass = await runPass(task, cfg, maxParallel)
@@ -1090,6 +1111,8 @@ async function cmdRun(args: string[]): Promise<void> {
   console.log(formatRun(plan))
   for (const n of routed.notes) console.log(`  note: ${n}`)
   if (plan.stop?.kind === "review") console.log(`  reviewer: ${reviewAgent} (tm reviewer brief --task ${plan.task}, then tm reviewer verdict --task ${plan.task})`)
+  await stepCard(task.slug, "Run pass finished")
+  await completionReport(task.slug)
   if (plan.stop?.kind === "autonomy") Deno.exit(1)
 }
 
@@ -1300,6 +1323,7 @@ async function cmdBrief(args: string[]): Promise<void> {
   const { task } = await activeOrExit()
   const n = stepArg(task, args[0] ?? String(task.activeStep), "Usage: tm brief <n>")
   console.log(await briefFor(task, n))
+  if (IS_WORKER) await recordSession(task, [n], "brief")
 }
 
 async function briefFor(task: Task, n: number): Promise<string> {
@@ -1346,6 +1370,7 @@ async function cmdStepHandoff(task: Task, raw: string): Promise<void> {
   const status = task.steps.find(s => s.n === n)!.status
   if (status !== "running") { console.error(`Step ${n} is ${status}, not running`); Deno.exit(1) }
   const ts = new Date().toISOString()
+  await recordSession(task, [n], "handoff")
   const count = await locked(async () => {
     const events = await readEvents(task.slug)
     await appendText(stepHandoffPath(task, n), `### Handoff at ${ts}\n\n${note}\n\n`)
@@ -1355,6 +1380,7 @@ async function cmdStepHandoff(task: Task, raw: string): Promise<void> {
   console.log(count > MAX_HANDOFFS
     ? `Handoff saved. ${tooManyHandoffs(n, true)}. Report and stop.`
     : `Handoff saved for step ${n} (${count}/${MAX_HANDOFFS}). Report to the coordinator and stop.`)
+  await stepCard(task.slug, `Step ${n} handed off to a new worker`)
 }
 
 // tm governor [on|off|status]: the setting and its limits. /tm-governor also knows one session's context and restarts.
@@ -1409,6 +1435,7 @@ async function wrapUp(provider: typeof HOOK_PROVIDERS[number], stdin: string): P
   if (!session) return null
   const log = await readFile(session.log)
   if (log === null) return null
+  await recordWorker(provider, session.sessionId, log)
   const cfg = { ...CONFIG_DEFAULTS, ...await readTmConfig() } as typeof CONFIG_DEFAULTS
   const { state } = decide(hookUsage(provider, log), cfg)
   if (state !== "hard" && state !== "soft") return null
@@ -1460,12 +1487,15 @@ async function cmdAsk(args: string[]): Promise<void> {
     await appendEvents(task.slug, [{ ts, task: task.id, type: "step.answer", step: n, note: text }])
     await changeStatus(task, n, "pending", ts, "answered")
     console.log(`✓ Step ${n} answered; the next tm run ${task.id} starts it again with the answer in its brief`)
+    await stepCard(task.slug, `Step ${n} answered`)
     return
   }
   await appendNote(paths.stepDetailMd(n), `Q: ${text}`, ts)
   await appendEvents(task.slug, [{ ts, task: task.id, type: "step.ask", step: n, note: text }])
   await changeStatus(task, n, "blocked", ts, "question")
   console.log(`? Step ${n} waits for an answer: ${text}`)
+  await recordSession(task, [n], "ask")
+  await stepCard(task.slug, `Step ${n} asks: ${text}`)
 }
 
 // tm fail <n> <reason> — the worker cannot finish; tm run --retry <n> puts it back
@@ -1479,6 +1509,8 @@ async function cmdFail(args: string[]): Promise<void> {
   await appendEvents(task.slug, [{ ts, task: task.id, type: "step.fail", step: n, note: reason }])
   await changeStatus(task, n, "failed", ts, "failed")
   console.log(`✗ Step ${n} failed: ${reason}\n  Retry after a fix: tm run --retry ${n} --task ${task.id}`)
+  await recordSession(task, [n], "fail")
+  await stepCard(task.slug, `Step ${n} failed: ${reason}`)
 }
 
 function appendNote(path: string, note: string, ts: string): Promise<void> {
@@ -1573,7 +1605,7 @@ async function cmdReviewer(args: string[]): Promise<void> {
       ts, task: task.id, type: "review.verdict", id: head, note: blocking.length ? `${blocking.length} blocking` : "passed",
     }])
     for (const f of verdict.findings.filter(f => f.severity === "nit")) console.log(`  nit: ${formatFinding(f)}`)
-    if (!blocking.length) { console.log(`✓ Review passed for ${head.slice(0, 12)}: the push may go ahead (review.md)`); return }
+    if (!blocking.length) { console.log(`✓ Review passed for ${head.slice(0, 12)}: the push may go ahead (review.md)`); await stepCard(task.slug, "Review passed"); return }
 
     // blocking findings reopen the steps that own them; the next tm run hands them back to workers
     const { byStep, unrouted } = routeFindings(blocking, task, await loadDetails(task))
@@ -1589,6 +1621,7 @@ async function cmdReviewer(args: string[]): Promise<void> {
     for (const [n, fs] of byStep) console.log(`↺ step ${n} reopened: ${fs.length} blocking finding(s)`)
     for (const f of unrouted) console.log(`! not owned by any step, for the coordinator: ${formatFinding(f)}`)
     console.log(`✗ Review blocked the push: ${blocking.length} blocking finding(s) (review.md). Next: tm run --task ${task.id}`)
+    await stepCard(task.slug, "Review blocked the push")
     Deno.exit(1)
   }
 
@@ -1764,6 +1797,7 @@ async function cmdNext(args: string[]): Promise<void> {
   if (json) { console.log(JSON.stringify({ ...next, autonomy }, null, 2)); return }
 
   console.log(formatNext(task, next, autonomy))
+  await stepCard(task.slug, "What can start now")
 }
 
 // tm stats [<task-id>] [--json]: progress, time and retries, read from the event log
@@ -2829,10 +2863,12 @@ async function cmdHandoff(args: string[]): Promise<void> {
   const { task } = await activeOrExit()
   const step = args.find(a => /^\d+$/.test(a))
   if (step) return cmdStepHandoff(task, step)
+  await recordSession(task, [task.activeStep], "handoff")
   const written = args.includes("--from-stdin") ? await new Response(Deno.stdin.readable).text() : null
   const result = await writeHandoff(task, task.activeStep, false, written, written === null ? null : await snapshotOf(task, asOf))
   console.log(`${result}\n${taskFiles(task.slug).handoffMd}`)
   for (const w of warningLines(await readFile(taskFiles(task.slug).handoffMd))) console.log(w)
+  await stepCard(task.slug, "Handoff written")
 }
 
 // ── tm checkpoint / resume ───────────────────────────────────────────────────
@@ -2859,6 +2895,7 @@ async function cmdCheckpoint(args: string[]): Promise<void> {
     await appendText(paths.logMd, logEntry(line, snap ? isoLocal(new Date(snap.at)) : undefined))
     return snap && await writeHandoff(task, task.activeStep, false, written, snap)
   })
+  await recordSession(task, [task.activeStep], "checkpoint")
   console.log(`checkpoint saved: ${task.id}`)
   if (result === HANDOFF_RESULT.written) console.log(result)
   else {
@@ -2868,6 +2905,7 @@ async function cmdCheckpoint(args: string[]): Promise<void> {
       : "there is only the empty template: fill it in"}`)
   }
   for (const w of warningLines(await readFile(paths.handoffMd))) console.log(w)
+  await stepCard(task.slug, "Checkpoint saved")
 }
 
 // Of these files (changed now, or gone from that list) the ones that count as news for this task, and how to
@@ -3193,6 +3231,7 @@ async function cmdNote(note: string): Promise<void> {
   const stepN = task.activeStep
   await appendNote(taskFiles(task.slug).stepDetailMd(stepN), note, new Date().toISOString().replace("T", " "))
   console.log(`✓ Note added to step ${stepN}`)
+  await stepCard(task.slug, `Note added to step ${stepN}`)
 }
 
 async function cmdAttach(id: string): Promise<void> {
@@ -3211,6 +3250,7 @@ async function cmdAttach(id: string): Promise<void> {
   if (!IS_WORKER) await nameOrcaCaller(entry)
   console.log(`Attached to ${entry.id}: ${entry.title}`)
   console.log(`Step ${entry.activeStep}/${entry.totalSteps} active`)
+  await stepCard(entry.slug, "Attached")
 }
 
 async function cmdWorktree(id: string): Promise<void> {
@@ -3281,7 +3321,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(import list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach checkpoint resume worktree context completion help)
+  cmds=(import list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost learn note switch attach checkpoint resume worktree context completion help)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id": *"[^"]*"' | command sed 's/.*: *"//;s/"//')"})
   local state
   _arguments \\
@@ -3303,7 +3343,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach checkpoint resume worktree context completion help"
+  local cmds="list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost learn note switch attach checkpoint resume worktree context completion help"
   case "\$prev" in
     --task|show|switch|attach|checkpoint|resume|worktree)
       local ids
@@ -3869,11 +3909,11 @@ async function cmdServe(): Promise<void> {
 
 // ── Session tracking helper ───────────────────────────────────────────────────
 
-async function recordSession(task: Task, steps: number[], note: string): Promise<void> {
-  if (!SESSION_ID) return
+async function recordSession(task: Task, steps: number[], note: string, key = LOG_KEY): Promise<void> {
+  if (!validSessionId(key)) return
   const logPath = sessionLogPath(taskFiles(task.slug).dir)
   const ref: SessionRef = {
-    sessionId:   SESSION_ID,
+    sessionId:   key,
     startedAt:   new Date().toISOString(),
     projectRoot: projectOf(task),
     steps,
@@ -3883,6 +3923,186 @@ async function recordSession(task: Task, steps: number[], note: string): Promise
     const raw = await readFile(logPath)
     await writeFile(logPath, serialiseSessionLog(appendSession(raw ? parseSessionLog(raw) : null, task.id, ref)))
   })
+}
+
+// A worker that stops without running a tm command is still on its step: the hook records it once
+async function recordWorker(provider: Provider, sessionId: string, log: string): Promise<void> {
+  const worker = workerStep(provider, log)
+  if (!worker) return
+  const found = await findEntryAcrossProjects(worker.taskId)
+  const task = found ? await loadTask(found.entry.slug) : null
+  if (!task) return
+  const key = logKeyOf(provider, sessionId)
+  const raw = await readFile(sessionLogPath(taskFiles(task.slug).dir))
+  const known = raw ? parseSessionLog(raw)?.sessions.find(s => s.sessionId === key) : undefined
+  if (!known?.steps.includes(worker.step)) await recordSession(task, [worker.step], "worker", key)
+}
+
+// ── The step list card and tm report ─────────────────────────────────────────
+
+async function writeCard(name: string, html: string, title: string): Promise<void> {
+  const dir = Deno.env.get("ORCA_CHAT_SCRATCH_DIR")
+  if (!dir) return
+  const file = `${name}-${Date.now()}.html`
+  await Deno.writeTextFile(`${dir}/${file}`, html)
+  console.log(`Put this line in your reply, outside a code block:\n${cardLine(file, title)}`)
+}
+
+// Shown after every step change. A card that cannot be drawn never fails the command.
+async function stepCard(slug: string, changed: string): Promise<void> {
+  try {
+    const task = await loadTask(slug)
+    if (!task) return
+    const next = nextLine(task)
+    const details = detailLines(task, await readFile(taskFiles(slug).handoffMd))
+    console.log(`\n${stepListText(task, changed, next, details)}`)
+    await writeCard(`${task.id}-steps`, stepCardHtml(task, changed, next, details), `${task.id} steps`)
+  } catch (e) { console.error(`step card not drawn: ${(e as Error).message}`) }
+}
+
+async function filesUnder(dir: string): Promise<string[]> {
+  const out: string[] = []
+  try {
+    for await (const e of Deno.readDir(dir)) {
+      if (e.isDirectory) out.push(...await filesUnder(`${dir}/${e.name}`))
+      else if (e.name.endsWith(".jsonl")) out.push(`${dir}/${e.name}`)
+    }
+  } catch { /* no such folder: nothing logged there */ }
+  return out
+}
+
+type Entries = ReturnType<typeof parseJsonl>
+
+// The session's own transcript first, then its subagents'
+async function claudeLogs(id: string): Promise<string[]> {
+  const projects = `${HOME}/.claude/projects`
+  const logs: string[] = []
+  try {
+    for await (const dir of Deno.readDir(projects)) {
+      const own = await readFile(`${projects}/${dir.name}/${id}.jsonl`)
+      if (own !== null) logs.push(own)
+      for (const path of await filesUnder(`${projects}/${dir.name}/${id}/subagents`)) logs.push(await readFile(path) ?? "")
+    }
+  } catch { /* no transcripts on this machine */ }
+  return logs
+}
+
+// Codex keeps a subagent in its own rollout, which names its parent. Only files written since the task began are read.
+async function codexLogs(ids: readonly string[], since: number): Promise<Map<string, string[]>> {
+  const rollouts: { id: string; parent?: string; log: string }[] = []
+  if (ids.length) {
+    for (const path of await filesUnder(`${HOME}/.codex/sessions`)) {
+      const info = await Deno.stat(path).catch(() => null)
+      if (!info || (info.mtime?.getTime() ?? since) < since) continue
+      const log = await readFile(path) ?? ""
+      const meta = parseJsonl(log.slice(0, log.indexOf("\n") + 1 || log.length))[0]?.payload as { id?: string; parent_thread_id?: string } | undefined
+      if (meta?.id) rollouts.push({ id: meta.id, parent: meta.parent_thread_id, log })
+    }
+  }
+  const under = (id: string): string[] => rollouts.filter(r => r.parent === id).flatMap(r => [r.log, ...under(r.id)])
+  return new Map(ids.map(id => {
+    const own = rollouts.find(r => r.id === id)
+    return [id, own ? [own.log, ...under(id)] : []]
+  }))
+}
+
+async function collectReport(task: Task): Promise<Report> {
+  const events = await readEvents(task.slug)
+  const raw = await readFile(sessionLogPath(taskFiles(task.slug).dir))
+  const refs = [...(raw ? parseSessionLog(raw)?.sessions ?? [] : [])]
+  // the session asking counts too, when it holds this task
+  if (validSessionId(LOG_KEY) && !refs.some(r => r.sessionId === LOG_KEY) && (await resolveActiveTask())?.task.id === task.id) {
+    refs.push({ sessionId: LOG_KEY, startedAt: new Date().toISOString(), projectRoot: projectOf(task), steps: [] })
+  }
+  const known = refs.map(r => ({ ...splitSessionKey(r.sessionId), steps: [...r.steps] })).filter(r => validSessionId(r.id))
+  const since = Date.parse(events[0]?.ts ?? task.created) - 24 * 3600_000
+  const codex = await codexLogs(known.filter(r => r.provider === "codex").map(r => r.id), since)
+
+  const audit = { reReads: 0, redundantCmds: 0, pollingCalls: 0, toolSearchRepeats: 0, blobDumps: 0, repeatReads: 0, examples: [] as string[], calls: 0 }
+  const sessions: SessionInput[] = []
+  for (const s of known) {
+    let usage: SessionInput["usage"] = null
+    if (s.provider === "claude") {
+      const logs = await claudeLogs(s.id)
+      if (logs.length) usage = claudeSessionUse(logs)
+      // every transcript is its own context, so each is audited on its own
+      for (const log of logs) {
+        const calls = transcriptCalls((parseJsonl(log) as Entries).map(e => ({ ...e, isSidechain: false })))
+        const found = auditCalls(calls)
+        audit.calls += calls.length
+        for (const k of ["reReads", "redundantCmds", "pollingCalls", "toolSearchRepeats", "blobDumps", "repeatReads"] as const) audit[k] += found[k]
+        audit.examples.push(...found.examples)
+      }
+    } else if (s.provider === "codex") {
+      const logs = codex.get(s.id) ?? []
+      if (logs.length) usage = codexSessionUse(logs)
+    } else {
+      const log = await readFile(`${HOME}/.copilot/session-state/${s.id}/events.jsonl`)
+      if (log !== null) usage = copilotSessionUse(log)
+    }
+    sessions.push({ provider: s.provider, id: s.id, steps: s.steps, usage })
+  }
+  return buildReport(taskStats(task, events, Date.now()), audit, sessions)
+}
+
+// Shown once, by whoever finishes the task: tm done, tm accept, or the coordinator's next tm run when a worker
+// closed the last step. report.json marks it shown. A report that fails never fails the command.
+async function completionReport(slug: string): Promise<void> {
+  if (IS_WORKER) return
+  try {
+    const task = await loadTask(slug)
+    if (task?.status !== "done") return
+    const marker = `${taskFiles(slug).dir}/report.json`
+    if (await readFile(marker) !== null) return
+    const report = await collectReport(task)
+    console.log(`\n${formatReport(report)}`)
+    await writeCard(`${task.id}-report`, reportHtml(report), `${task.id} report`)
+    await writeFile(marker, JSON.stringify(report, null, 2))
+    console.log(`Analyse it for waste: tm analyse ${task.id}`)
+  } catch (e) { console.error(`completion report not drawn: ${(e as Error).message}`) }
+}
+
+// tm report [<task-id>] [--json]: what the task took. In an Orca chat the same data is also a card.
+async function cmdReport(args: string[]): Promise<void> {
+  const { task } = await activeOrExit(args.find(a => !a.startsWith("--")))
+  const report = await collectReport(task)
+  if (args.includes("--json")) { console.log(JSON.stringify(report, null, 2)); return }
+  console.log(formatReport(report))
+  await writeCard(`${task.id}-report`, reportHtml(report), `${task.id} report`)
+}
+
+// ── tm learn ─────────────────────────────────────────────────────────────────
+// The record behind the tm-learn skill. It never touches a project or tm's own files.
+
+async function cmdLearn(args: string[]): Promise<void> {
+  const usage = "Usage: tm learn <task-id> [offer <file|-> | accept|reject <cause> <target> <change>]"
+  if (IS_WORKER) { console.error("tm learn asks the user: not for workers"); Deno.exit(1) }
+  const [id, verb, ...rest] = args
+  const fail = (why: string): never => { console.error(why); Deno.exit(1) }
+  if (!id) fail(usage)
+  const { task } = await activeOrExit(id)
+  if (task.status !== "done") fail(`${task.id} is not finished: tm learn starts from the completion report`)
+  const file = `${STORE.root}/learn.jsonl`
+  const decisions = parseDecisions(await readFile(file) ?? "")
+
+  if (!verb) {
+    console.log(JSON.stringify({ rejected: rejected(decisions, task.project) }, null, 2))
+  } else if (verb === "offer") {
+    const src = rest[0] ?? "-"
+    const raw = src === "-" ? new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer()) : await readFile(src)
+    let proposals: unknown
+    try { proposals = JSON.parse(raw ?? "") } catch { fail("offer: expected a JSON array of {cause, target, change}") }
+    if (!Array.isArray(proposals)) fail("offer: expected a JSON array of {cause, target, change}")
+    console.log(JSON.stringify(offer(proposals as Proposal[], decisions, task.project), null, 2))
+  } else if (verb === "accept" || verb === "reject") {
+    const [cause, target, ...words] = rest
+    const proposal = { cause: cause ?? "", target: target ?? "", change: words.join(" ") }
+    const why = proposalError(proposal)
+    if (why) fail(why)
+    const decision = verb === "accept" ? "accepted" : "rejected"
+    await appendText(file, JSON.stringify({ ...proposal, decision, task: task.id, project: task.project, at: new Date().toISOString() }) + "\n")
+    console.log(`${decision}: ${proposal.cause} → ${proposal.target}`)
+  } else fail(usage)
 }
 
 // ── tm analyse ────────────────────────────────────────────────────────────────
@@ -3903,12 +4123,16 @@ async function cmdAnalyse(id?: string): Promise<void> {
 
   // Find JSONL files: from sessions.json, from current session, or scan ~/.claude
   const sessionIds = new Set<string>()
-  if (log) log.sessions.forEach(s => sessionIds.add(s.sessionId))
+  if (log) log.sessions.forEach(s => { if (splitSessionKey(s.sessionId).provider === "claude") sessionIds.add(s.sessionId) })
   if (SESSION_ID) sessionIds.add(SESSION_ID)  // always include current session
 
   // Find JSONL paths for known sessions
   const jsonlPaths: string[] = []
   const projectsDir = `${HOME}/.claude/projects`
+  if (!await Deno.stat(projectsDir).catch(() => null)) {
+    console.log("  No Claude transcripts on this machine: the analysis reads only those.")
+    return
+  }
 
   if (sessionIds.size > 0) {
     for await (const projectEntry of Deno.readDir(projectsDir)) {
@@ -4040,7 +4264,9 @@ const BUILD = buildInfo(() => Deno.build.standalone ? Deno.readTextFileSync(new 
 
 // The same two steps as `dot update`, without the rest of the dotfiles install
 async function cmdUpdate(): Promise<void> {
-  const clone = BUILD?.clone ?? Deno.env.get("DOTFILES") ?? `${HOME}/.dotfiles`
+  // the same clone as `dot update`, not whichever checkout the binary was last built from
+  const main = `${HOME}/.dotfiles`
+  const clone = Deno.env.get("DOTFILES") ?? (await Deno.stat(`${main}/.git`).then(() => main, () => BUILD?.clone ?? main))
   const { code } = await new Deno.Command("sh", {
     args: ["-c", UPDATE_SCRIPT, "tm-update", clone], stdin: "inherit", stdout: "inherit", stderr: "inherit",
   }).output()
@@ -4067,6 +4293,8 @@ switch (cmd) {
   case "new":        await cmdNew(rest); break
   case "status":     await cmdStatus(); break
   case "stats":      await cmdStats(rest); break
+  case "report":     await cmdReport(rest); break
+  case "learn":      await cmdLearn(rest); break
   case "done":       await cmdDone(rest); break
   case "accept":     await cmdAccept(rest); break
   case "next":       await cmdNext(rest); break

@@ -1,4 +1,5 @@
 import type { Register, EngineInterface } from "claude-code"
+import { detailLines, nextLine, stepListText } from "../tm-core/report.ts"
 import { atom, read, update } from "claude-code"
 import {
   loadIndex, loadTask, findProjectRoot, resolveActiveTask,
@@ -152,7 +153,27 @@ const sessionId = async ($: EngineInterface) =>
 
 // Runs a tm command, as this session, on the task it holds
 async function tm($: EngineInterface, args: readonly string[], cwd: string, taskId?: string, stdin?: string) {
-  return runTm((argv, init) => $.process.run(argv, init), args, { cwd, sessionId: await sessionId($), taskId, stdin })
+  const r = await runTm((argv, init) => $.process.run(argv, init), args, { cwd, sessionId: await sessionId($), taskId, stdin })
+  cardsDrawn.push(...r.out.match(/^::orca-visual.*$/gm) ?? [])
+  return r
+}
+
+// Orca draws a card only inside a model's reply, never in command output. So a command that drew one drops the
+// same table from its own reply and has the model post the card lines. Elsewhere the text table stays.
+const cardsDrawn: string[] = []
+
+async function showCards($: EngineInterface, run: () => Promise<Reply>): Promise<Reply> {
+  cardsDrawn.length = 0
+  const reply = await run()
+  const cards = cardsDrawn.splice(0)
+  if (!cards.length) return reply
+  let text = reply.text.replace(/^(Put this line in your reply.*|::orca-visual.*|[┌│├└].*)\n?/gm, "")
+  const report = text.indexOf("\n📊")
+  if (report !== -1 && cards.some(c => c.includes(" report\""))) text = text.slice(0, report)
+  $.clock.after(0, () => {
+    void $.prompt.submit({ text: `Message from tm for the user. Reply with exactly these lines, outside any code block, and use no tool:\n\n${cards.join("\n")}` }).catch(() => null)
+  })
+  return { ...reply, text: text.trimEnd() }
 }
 
 // The fork sees this conversation, so it can say what was decided; a failed one never costs the old handoff.
@@ -546,7 +567,8 @@ async function runStatus($: EngineInterface): Promise<Reply> {
   const auto = effectiveAutonomy(spec, (await read($, configAtom)).autonomy)
   const specLine = spec ? `\n${formatSpecStatus(spec)}` : ""
   const autoLine = `\nAutonomy: ${auto}`
-  return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}${specLine}\nContext: ${pct}%${autoLine}` }
+  await tm($, ["status"], await read($, hereRootAtom), id)   // draws the Orca card
+  return { text: `${id}: ${title}\nStep ${step}/${total}: ${stitle}${specLine}\nContext: ${pct}%${autoLine}${slug ? await statusBlock($, slug) : ""}` }
 }
 
 async function runNext($: EngineInterface): Promise<Reply> {
@@ -555,6 +577,35 @@ async function runNext($: EngineInterface): Promise<Reply> {
   if (!slug) return { text: "No active task." }
   // the CLI answers: it also knows what other tasks in this checkout are doing
   return { text: (await tm($, ["next"], await read($, hereRootAtom), await read($, activeTaskId))).out }
+}
+
+// What `tm done` printed of the completion report: without the card line, which only a model's reply can use,
+// and without the command for the analysis, which the mod offers as a question
+function reportText(out: string): string {
+  const from = out.indexOf("\n📊")
+  if (from === -1) return ""
+  return out.slice(from).split("\n")
+    .filter(l => !/^(Put this line in your reply|::orca-visual|Analyse it for waste:)/.test(l)).join("\n").trimEnd()
+}
+
+// Asked after the report is on screen. No, another answer or a dismissed dialog does nothing.
+async function offerAnalysis($: EngineInterface, id: string, cwd: string): Promise<void> {
+  const yes = "Analyse"
+  const answer = await $.ui.ask(`Analyse ${id} for wasted work?`, ["No", yes]).catch(() => "")
+  if (answer !== yes) return
+  const r = await tm($, ["analyse", id], cwd)
+  $.ui.log(r.out)
+}
+
+// The table and the detail lines under a reply that keeps only the first line of what the CLI printed
+async function statusBlock($: EngineInterface, slug: string): Promise<string> {
+  const home = await homeDir($)
+  const task = await loadTask((p) => $.fs.read(p), home, slug)
+  if (!task) return ""
+  const handoff = await $.fs.read(taskPaths(home, slug).handoffMd).then(String, () => null)
+  // a finished task is asked about its analysis, so no command for it here
+  const details = detailLines(task, handoff, "/tm-done").filter(l => !l.startsWith("Do: tm analyse"))
+  return `\n\n${stepListText(task, "steps", nextLine(task), details)}`
 }
 
 async function runDone($: EngineInterface): Promise<Reply> {
@@ -599,9 +650,11 @@ async function runDone($: EngineInterface): Promise<Reply> {
         extra = exitCode === 0 ? `\nGH issue #${task.ghIssue} closed.` : ""
       } catch { /* gh not available */ }
     }
-    return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}\n${handoff}` }
+    const cwd = await read($, hereRootAtom)
+    $.clock.after(0, () => { void offerAnalysis($, id, cwd) })
+    return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}\n${handoff}${await statusBlock($, slug)}${reportText(done.out)}` }
   }
-  return { text: `✓ Step ${task.activeStep} done.\nNext: step ${updated.activeStep}/${updated.steps.length} — ${nextStep?.title}\n${handoff}${over?.act === "stop" ? `\nThe context holds ${commas(over.tokens)} tokens: the conversation is cleared and ${task.id} resumed here.` : ""}` }
+  return { text: `✓ Step ${task.activeStep} done.\n${handoff}${await statusBlock($, slug)}${over?.act === "stop" ? `\nThe context holds ${commas(over.tokens)} tokens: the conversation is cleared and ${task.id} resumed here.` : ""}` }
 }
 
 async function runHandoff($: EngineInterface): Promise<Reply> {
@@ -612,7 +665,7 @@ async function runHandoff($: EngineInterface): Promise<Reply> {
   if (!slug || !id) return { text: "No active task." }
   const { ok, text } = await doWriteHandoff($, slug, id, stepN)
   if (!ok) return { text }
-  return { text: `${text}\n${taskPaths("~", slug).handoffMd}` }
+  return { text: `${text}\n${taskPaths("~", slug).handoffMd}${await statusBlock($, slug)}` }
 }
 
 async function runCheckpoint($: EngineInterface, e: Typed): Promise<Reply> {
@@ -707,7 +760,7 @@ async function runAttach($: EngineInterface, e: Typed): Promise<Reply> {
     const step = task.steps.find(s => s.n === task.activeStep)
     // persistent bar toast — visible on mobile where AbovePrompt band isn't shown
     await $.ui.toast(`${task.id} · ${task.activeStep}/${task.steps.length} · ${step?.title ?? ""}`, { place: "bar", key: "tm-active" })
-    return { text: `Attached to ${task.id}: ${task.title}\nStep ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}` }
+    return { text: `Attached to ${task.id}: ${task.title}\nStep ${task.activeStep}/${task.steps.length}: ${step?.title ?? "?"}${await statusBlock($, entry.slug)}` }
   }
 
   return { text: `Attached to ${entry.id} (task.md not found in the store)` }
@@ -864,7 +917,8 @@ async function runCommand($: EngineInterface, name: string, e: Typed): Promise<R
 async function runTyped($: EngineInterface, prompt: string): Promise<string | null> {
   const m = /^\s+\/(tm(?:-[a-z]+)?)(?:[ \t]+([^\n]*))?\s*$/.exec(prompt)
   const name = m?.[1] ?? "", args = m?.[2]?.trim() ?? ""
-  const reply = name ? await runCommand($, name, { args }) : null
+  let reply: Reply | null = null
+  if (name) await showCards($, async () => (reply = await runCommand($, name, { args })) ?? { text: "" }).then(shown => { if (reply) reply = shown })
   if (!reply) return null
   // the model sees a real command's output; a switch clears the conversation, so nothing is left for it to see
   if (name !== "tm-switch") {
@@ -1035,14 +1089,14 @@ export const register: Register = (on, options) => {
   on("command.run", { command: "tm" }, ($) => runHelp($))
   on("command.run", { command: "tm-list" }, ($) => runList($))
   on("command.run", { command: "tm-new" }, ($, e) => runNew($, e))
-  on("command.run", { command: "tm-status" }, ($) => runStatus($))
-  on("command.run", { command: "tm-next" }, ($) => runNext($))
-  on("command.run", { command: "tm-done" }, ($) => runDone($))
-  on("command.run", { command: "tm-handoff" }, ($) => runHandoff($))
-  on("command.run", { command: "tm-checkpoint" }, ($, e) => runCheckpoint($, e))
+  on("command.run", { command: "tm-status" }, ($) => showCards($, () => runStatus($)))
+  on("command.run", { command: "tm-next" }, ($) => showCards($, () => runNext($)))
+  on("command.run", { command: "tm-done" }, ($) => showCards($, () => runDone($)))
+  on("command.run", { command: "tm-handoff" }, ($) => showCards($, () => runHandoff($)))
+  on("command.run", { command: "tm-checkpoint" }, ($, e) => showCards($, () => runCheckpoint($, e)))
   on("command.run", { command: "tm-resume" }, ($, e) => runResume($, e))
   on("command.run", { command: "tm-switch" }, ($, e) => runSwitch($, e))
-  on("command.run", { command: "tm-attach" }, ($, e) => runAttach($, e))
+  on("command.run", { command: "tm-attach" }, ($, e) => showCards($, () => runAttach($, e)))
   on("command.run", { command: "tm-plan" }, ($, e) => runPlan($, e))
   on("command.run", { command: "tm-audit" }, ($) => runAudit($))
   on("command.run", { command: "tm-cost" }, ($) => runCost($))
@@ -1050,7 +1104,7 @@ export const register: Register = (on, options) => {
   on("command.run", { command: "tm-config" }, ($, e) => runConfig($, e))
   on("command.run", { command: "tm-governor" }, ($, e) => runGovernor($, e))
   on("command.run", { command: "tm-spec" }, ($, e) => runSpec($, e))
-  on("command.run", { command: "tm-note" }, ($, e) => runNote($, e))
+  on("command.run", { command: "tm-note" }, ($, e) => showCards($, () => runNote($, e)))
 
   // ── Pane ──────────────────────────────────────────────────────────────────
 

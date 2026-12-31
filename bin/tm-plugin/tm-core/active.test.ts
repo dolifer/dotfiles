@@ -6,7 +6,7 @@ import { parseTask, storePaths, taskPaths } from "./store.ts"
 import { sessionsDir } from "./current.ts"
 
 // Run inside Orca, a test must never rename the real chat or terminal
-for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]) Deno.env.delete(k)
+for (const k of ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CHAT_SCRATCH_DIR"]) Deno.env.delete(k)
 
 const cli = new URL("../../tm.ts", import.meta.url).pathname
 
