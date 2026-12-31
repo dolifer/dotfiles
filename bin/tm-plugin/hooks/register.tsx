@@ -264,25 +264,38 @@ async function resumeTask($: EngineInterface, target: string, told = BY_USER): P
   }
 }
 
-// Clears the conversation, then resumes the task in it. Only from a timer: /clear waits for the turn or command that
-// asks for it. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
+// An Orca native chat keeps the session id it started the chat with: after /clear it drops what the new session
+// says and resumes the old one with its whole history. So there tm compacts, which keeps the id. A terminal in Orca
+// is not such a chat.
+const isOrcaChat = async ($: EngineInterface) => !!await $.env.get("ORCA_STRUCTURED_SESSION")
+
+// Clears the conversation (an Orca chat: compacts it), then resumes the task in it. Only from a timer: /clear waits
+// for the turn or command that asks for it. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
 // Returns what failed and what to type, or null. A failed clear leaves the session on its old task.
 // /clear answers before the new conversation's start hook has put back the folder and settings, so it waits for that.
 let sessionStarted = () => {}
 async function clearAndResume($: EngineInterface, id: string, told = BY_USER): Promise<string | null> {
+  const isChat = await isOrcaChat($)
   let isCleared = false
   try {
-    const started = new Promise<void>(resolve => { sessionStarted = resolve })
-    await $.command.run({ command: "clear" })
+    if (isChat) {
+      const { skip } = await $.session.compact({ instructions: `tm resumes ${id} from its handoff right after this: keep the summary short.` })
+      if (skip !== undefined) throw new Error(`the compaction was skipped: ${skip}`)
+      // as a /clear does: the closed steps are counted from here
+      update($, closedSeen, () => ({ task: "", closed: 0 }))
+    } else {
+      const started = new Promise<void>(resolve => { sessionStarted = resolve })
+      await $.command.run({ command: "clear" })
+      await Promise.race([started, $.clock.sleep(5000)])
+    }
     isCleared = true
-    await Promise.race([started, $.clock.sleep(5000)])
     const r = await resumeTask($, id, told)
     if (!r.ok) throw new Error(r.text)
     await $.session.append({ message: { type: "user", content: [{ type: "text", text: r.context }] } })
     await $.session.append({ message: { type: "system", content: [{ type: "text", text: r.text }] } })
     return null
   } catch (err) {
-    return `${err instanceof Error ? err.message : err}. Run ${isCleared ? "" : "/clear, then "}/tm-resume ${id}`
+    return `${err instanceof Error ? err.message : err}. Run ${isCleared ? "" : `${isChat ? "/compact" : "/clear"}, then `}/tm-resume ${id}`
   }
 }
 
@@ -370,10 +383,10 @@ function isTmCommand(command: string): boolean {
 // Tools that ask, report or stop something; every other one is work
 const CONTROL_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode", "SendMessage", "TaskStop", "TaskOutput", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TodoWrite"])
 
-function stopText(o: Overflow): string {
+function stopText(o: Overflow, isChat: boolean): string {
   return `tm context governor: this conversation holds ${commas(o.tokens)} tokens, over its ${o.isHard ? "hard" : "soft"} limit${o.isHard ? "" : ", and a step has just closed"}. ` +
     "This call was refused and no part of it ran. Start no more work; tm commands still run, except tm run. End your turn now with one line on where you stopped. " +
-    `tm then writes the handoff, clears the conversation and continues ${o.task.id} here.`
+    `tm then writes the handoff, ${isChat ? "compacts" : "clears"} the conversation and continues ${o.task.id} here.`
 }
 
 // Gives up until a step closes, the conversation changes or /tm-governor on. Claude says why: a chat app may show
@@ -402,7 +415,7 @@ async function restart($: EngineInterface, o: Overflow, turn: number, hasHandoff
     const handoff = await doWriteHandoff($, slug, id, activeStep)
     if (await isLate()) return
     if (!handoff.isWritten) {
-      return holdGovernor($, id, o.closed, `${id}: the context is full (${commas(o.tokens)} tokens), but no new handoff could be written, so nothing was cleared: ${handoff.text.split("\n")[0]}. Run /tm-governor on to try again, or /tm-handoff, /clear and /tm-resume ${id}.`)
+      return holdGovernor($, id, o.closed, `${id}: the context is full (${commas(o.tokens)} tokens), but no new handoff could be written, so nothing was ${await isOrcaChat($) ? "compacted" : "cleared"}: ${handoff.text.split("\n")[0]}. Run /tm-governor on to try again, or /tm-handoff, /clear and /tm-resume ${id}.`)
     }
   }
   await $.store.set(restartKey(id), { closed: o.closed, restarts: await restartsSince($, id, o.closed) + 1 })
@@ -414,9 +427,10 @@ async function restart($: EngineInterface, o: Overflow, turn: number, hasHandoff
   const step = task.activeStep
   // guided and auto-step: the user starts the next step
   const isWaiting = o.hasClosed && !isRun
+  const done = await isOrcaChat($) ? "compacted" : "cleared"
   const failed = await clearAndResume($, id, {
-    why: "tm cleared the conversation because its context was full, and resumed the task.",
-    next: `Begin your reply with this line: "tm: the context was full (${commas(o.tokens)} tokens), so the conversation was cleared. Now at ${id}, step ${step}."\n` +
+    why: `tm ${done} the conversation because its context was full, and resumed the task.`,
+    next: `Begin your reply with this line: "tm: the context was full (${commas(o.tokens)} tokens), so the conversation was ${done}. Now at ${id}, step ${step}."\n` +
       "Act on an ACTION line if there is one. If the handoff waits for a decision of the user, ask for it and stop.",
   })
   if (failed) return holdGovernor($, id, o.closed, `${id}: the handoff is saved, but the restart failed: ${failed}.`)
@@ -654,7 +668,7 @@ async function runDone($: EngineInterface): Promise<Reply> {
     $.clock.after(0, () => { void offerAnalysis($, id, cwd) })
     return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}\n${handoff}${await statusBlock($, slug)}${reportText(done.out)}` }
   }
-  return { text: `✓ Step ${task.activeStep} done.\n${handoff}${await statusBlock($, slug)}${over?.act === "stop" ? `\nThe context holds ${commas(over.tokens)} tokens: the conversation is cleared and ${task.id} resumed here.` : ""}` }
+  return { text: `✓ Step ${task.activeStep} done.\n${handoff}${await statusBlock($, slug)}${over?.act === "stop" ? `\nThe context holds ${commas(over.tokens)} tokens: the conversation is ${await isOrcaChat($) ? "compacted" : "cleared"} and ${task.id} resumed here.` : ""}` }
 }
 
 async function runHandoff($: EngineInterface): Promise<Reply> {
@@ -724,11 +738,14 @@ async function runSwitch($: EngineInterface, e: Typed): Promise<Reply> {
   }
 
   mainTurn++   // ends a restart already on its way
+  const saved = currentId ? `${currentId}: ${handoff}\n` : ""
+  // a compacted chat still holds this task, and a chat takes one task: only the user's /clear starts a new one
+  if (await isOrcaChat($)) return { text: `${saved}Not switched: tm cannot clear an Orca chat. Type /clear, then /tm-resume ${entry.id}.` }
   $.clock.after(0, () => {
     void clearAndResume($, entry.id).then((failed) =>
       failed && $.ui.toast(`switch to ${entry.id} failed: ${failed}`, { place: "bar", key: "tm-active" }))
   })
-  return { text: `${currentId ? `${currentId}: ${handoff}\n` : ""}Switching to ${entry.id}: ${entry.title}. The conversation is cleared, then the task is resumed here.` }
+  return { text: `${saved}Switching to ${entry.id}: ${entry.title}. The conversation is cleared, then the task is resumed here.` }
 }
 
 async function runAttach($: EngineInterface, e: Typed): Promise<Reply> {
@@ -1040,7 +1057,7 @@ export const register: Register = (on, options) => {
   on("tool.call", async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     const over = await overflow($)
-    if (over?.act === "stop" && !CONTROL_TOOLS.has(e.tool) && !(e.tool === "Bash" && isTmCommand(e.command))) return { deny: stopText(over) }
+    if (over?.act === "stop" && !CONTROL_TOOLS.has(e.tool) && !(e.tool === "Bash" && isTmCommand(e.command))) return { deny: stopText(over, await isOrcaChat($)) }
 
     const brief = e.tool === "Agent" ? briefStep(e.prompt) : null
     const wanted = brief ? [brief] : e.tool === "Bash" ? redispatched(e.command, await read($, activeTaskId)) : []

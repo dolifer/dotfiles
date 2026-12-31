@@ -164,7 +164,7 @@ Tasks can share one repo, branch and worktree. A task's checkout is its `tm work
 
 ## Coordinator (auto-task)
 
-A chat takes one task. In Claude Code, `/tm-new`, `/tm-attach`, `/tm-resume` and `/tm-switch` for another task save the handoff, clear the conversation and continue there. The shell commands `tm attach`, `tm resume`, `tm switch` and `tm run <id>` refuse a second task and say what to type: `/tm-switch <id>` in Claude, `/clear` then `tm resume <id>` in Codex. `tm new` still creates the task and leaves the chat on the old one. Copilot gives tm no session id, so this rule does not cover it.
+A chat takes one task. In Claude Code, `/tm-new`, `/tm-attach`, `/tm-resume` and `/tm-switch` for another task save the handoff, clear the conversation and continue there (in an Orca native chat you type `/clear` yourself, see [Context governor](#context-governor)). The shell commands `tm attach`, `tm resume`, `tm switch` and `tm run <id>` refuse a second task and say what to type: `/tm-switch <id>` in Claude, `/clear` then `tm resume <id>` in Codex. `tm new` still creates the task and leaves the chat on the old one. Copilot gives tm no session id, so this rule does not cover it.
 
 When `tm attach`, `tm resume` or `tm run` picks up a task in Orca, it names the calling chat or terminal tab after the task, for example `TM-007: 2. Build auth flow` while step 2 is active and `TM-007 · Build auth flow` with no active step. `tm done` and `tm accept` update it. This also works with `--json`, `--redispatch` and `--via orca`. The name stays after completion. A stopped run, a worker or a shell without an Orca session or terminal handle leaves the title alone. Naming is best effort and never changes the workspace name.
 
@@ -265,10 +265,12 @@ Change them with `/tm-config softTokens 100000` or `tm config softTokens 100000`
 
 | Who | At the limit |
 |---|---|
-| Claude main session | Further work tools are refused (`tm` commands still run, except `tm run`). When the turn ends, tm writes the handoff from the conversation, runs `/clear`, resumes the task and starts the next turn. It waits for running subagents first. After a closed step, `guided` and `auto-step` name the next step and wait for you; `auto-task` goes on with `/tm-run` |
+| Claude main session | Further work tools are refused (`tm` commands still run, except `tm run`). When the turn ends, tm writes the handoff from the conversation, runs `/clear`, resumes the task and starts the next turn. It waits for running subagents first. In an Orca native chat it compacts instead of `/clear` (see below). After a closed step, `guided` and `auto-step` name the next step and wait for you; `auto-task` goes on with `/tm-run` |
 | Orca worker on Claude, Codex or Copilot | Hard limit only. `tm hook` tells it once to reach a clean point, save a note with `tm handoff <n> --from-stdin`, report and stop. When it has reported, `tm run --via orca` starts a new worker on the same step, agent, model and effort, with the note in its brief |
 | Claude subagent worker (`/tm-run`) | Hard limit only, the same message. Its step is not handed out again before it has returned |
 | Codex or Copilot main session | It cannot clear itself. It is told to save the handoff and to give you the command for a new session: `tm resume <id>` |
+
+An Orca native chat (`ORCA_STRUCTURED_SESSION` is set; a terminal in Orca is not one) keeps the session id it started with: after a mod's `/clear` it drops the new session's messages and resumes the old history. So there tm compacts and keeps the session, and `/tm-switch` (also `/tm-new`, `/tm-attach` and `/tm-resume` for another task) saves the handoff and asks you to type `/clear`, which Orca handles itself, then `/tm-resume <id>`.
 
 It does not loop. After two restarts with no step closed, a main session says so and stops restarting until a step closes or you run `/tm-governor on`. The third handoff of one step fails the step: make it smaller with `tm step <n> --from-stdin`, then run `tm run --retry <n>`. For a subagent worker, first run `tm run --redispatch <n>` once it has returned: that marks the step failed. If the handoff cannot be written, nothing is cleared.
 
