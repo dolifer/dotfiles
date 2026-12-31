@@ -61,7 +61,7 @@ Deno.test("[build] the installer repairs a wrong marketplace, a disabled or stuc
   const home = await Deno.realPath(await Deno.makeTempDir())
   const clone = `${home}/clone`
   try {
-    for (const d of ["clone/scripts", "clone/bin/tm-plugin/codex/tm", "clone/bin/tm-plugin/skills/tm-run", "stubs", "state", "other", ".agents/skills"]) {
+    for (const d of ["clone/scripts", "clone/bin/tm-plugin/codex/tm", "clone/bin/tm-plugin/skills/tm-run", "clone/bin/tm-plugin/skills/tm-learn", "stubs", "state", "other", ".agents/skills"]) {
       await Deno.mkdir(`${home}/${d}`, { recursive: true })
     }
     await Deno.copyFile(new URL("../../../scripts/tm-plugin.sh", import.meta.url), `${clone}/scripts/tm-plugin.sh`)
@@ -87,6 +87,7 @@ Deno.test("[build] the installer repairs a wrong marketplace, a disabled or stuc
     await run("bash", "scripts/tm-plugin.sh", "--codex-only")
     assertEquals(await Deno.realPath(`${home}/.agents/skills/tm`), `${clone}/bin/tm-plugin/codex/tm`)
     assertEquals(await Deno.realPath(`${home}/.agents/skills/tm-run`), `${clone}/bin/tm-plugin/skills/tm-run`)
+    assertEquals(await Deno.realPath(`${home}/.agents/skills/tm-learn`), `${clone}/bin/tm-plugin/skills/tm-learn`)
 
     await run("bash", "scripts/tm-plugin.sh")
     assertEquals((await Deno.readTextFile(`${home}/state/market`)).trim(), clone)

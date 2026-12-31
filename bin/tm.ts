@@ -16,6 +16,8 @@ import {
 } from "./tm-plugin/tm-core/store.ts"
 import type { Task, Index, Step, StepDetail, Handoff, IndexEntry, ReviewComments, Thread, ThreadMessage, SessionRef } from "./tm-plugin/tm-core/types.ts"
 import { parseJsonl, extractSessionSummary, aggregateSessions } from "./tm-plugin/tm-core/analyse.ts"
+import { offer, parseDecisions, proposalError, rejected } from "./tm-plugin/tm-core/learn.ts"
+import type { Proposal } from "./tm-plugin/tm-core/learn.ts"
 import {
   DEFAULT_STOP_LINE, parseSpec, serialiseSpec, emptySpec, approveSpec, answerQuestion, addQuestion, setStopLine,
   isStopLine, formatSpecStatus, effectiveDeps, effectiveAutonomy, isAutonomy, setAutonomy, setGoal,
@@ -3319,7 +3321,7 @@ function cmdCompletion(shell: string): void {
     console.log(`# Add to ~/.zshrc:  eval "$(tm completion zsh)"
 _tm() {
   local -a cmds ids
-  cmds=(import list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach checkpoint resume worktree context completion help)
+  cmds=(import list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost learn note switch attach checkpoint resume worktree context completion help)
   ids=(\${(f)"$(tm list --json 2>/dev/null | command grep -o '"id": *"[^"]*"' | command sed 's/.*: *"//;s/"//')"})
   local state
   _arguments \\
@@ -3341,7 +3343,7 @@ compdef _tm tm`)
 _tm_complete() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost note switch attach checkpoint resume worktree context completion help"
+  local cmds="list new status next run brief sync ask fail reviewer pr done accept show step plan spec handoff config audit cost learn note switch attach checkpoint resume worktree context completion help"
   case "\$prev" in
     --task|show|switch|attach|checkpoint|resume|worktree)
       local ids
@@ -4069,6 +4071,40 @@ async function cmdReport(args: string[]): Promise<void> {
   await writeCard(`${task.id}-report`, reportHtml(report), `${task.id} report`)
 }
 
+// ── tm learn ─────────────────────────────────────────────────────────────────
+// The record behind the tm-learn skill. It never touches a project or tm's own files.
+
+async function cmdLearn(args: string[]): Promise<void> {
+  const usage = "Usage: tm learn <task-id> [offer <file|-> | accept|reject <cause> <target> <change>]"
+  if (IS_WORKER) { console.error("tm learn asks the user: not for workers"); Deno.exit(1) }
+  const [id, verb, ...rest] = args
+  const fail = (why: string): never => { console.error(why); Deno.exit(1) }
+  if (!id) fail(usage)
+  const { task } = await activeOrExit(id)
+  if (task.status !== "done") fail(`${task.id} is not finished: tm learn starts from the completion report`)
+  const file = `${STORE.root}/learn.jsonl`
+  const decisions = parseDecisions(await readFile(file) ?? "")
+
+  if (!verb) {
+    console.log(JSON.stringify({ rejected: rejected(decisions, task.project) }, null, 2))
+  } else if (verb === "offer") {
+    const src = rest[0] ?? "-"
+    const raw = src === "-" ? new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer()) : await readFile(src)
+    let proposals: unknown
+    try { proposals = JSON.parse(raw ?? "") } catch { fail("offer: expected a JSON array of {cause, target, change}") }
+    if (!Array.isArray(proposals)) fail("offer: expected a JSON array of {cause, target, change}")
+    console.log(JSON.stringify(offer(proposals as Proposal[], decisions, task.project), null, 2))
+  } else if (verb === "accept" || verb === "reject") {
+    const [cause, target, ...words] = rest
+    const proposal = { cause: cause ?? "", target: target ?? "", change: words.join(" ") }
+    const why = proposalError(proposal)
+    if (why) fail(why)
+    const decision = verb === "accept" ? "accepted" : "rejected"
+    await appendText(file, JSON.stringify({ ...proposal, decision, task: task.id, project: task.project, at: new Date().toISOString() }) + "\n")
+    console.log(`${decision}: ${proposal.cause} → ${proposal.target}`)
+  } else fail(usage)
+}
+
 // ── tm analyse ────────────────────────────────────────────────────────────────
 
 async function cmdAnalyse(id?: string): Promise<void> {
@@ -4258,6 +4294,7 @@ switch (cmd) {
   case "status":     await cmdStatus(); break
   case "stats":      await cmdStats(rest); break
   case "report":     await cmdReport(rest); break
+  case "learn":      await cmdLearn(rest); break
   case "done":       await cmdDone(rest); break
   case "accept":     await cmdAccept(rest); break
   case "next":       await cmdNext(rest); break

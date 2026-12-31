@@ -82,13 +82,13 @@ install_hook() {
 
 skill_status=0
 if [[ ${1:-} == --codex-only ]] || { [[ -z ${1:-} ]] && command -v codex >/dev/null 2>&1; }; then
-  link_skills "$HOME/.agents/skills" codex/tm skills/tm-run || skill_status=1
+  link_skills "$HOME/.agents/skills" codex/tm skills/tm-run skills/tm-learn || skill_status=1
   install_hook codex || skill_status=1
   if [[ ${1:-} == --codex-only ]]; then exit "$skill_status"; fi
 fi
 
 if [[ ${1:-} == --copilot-only ]] || { [[ -z ${1:-} ]] && command -v copilot >/dev/null 2>&1; }; then
-  link_skills "$HOME/.copilot/skills" copilot/tm skills/tm-run || skill_status=1
+  link_skills "$HOME/.copilot/skills" copilot/tm skills/tm-run skills/tm-learn || skill_status=1
   install_hook copilot || skill_status=1
   if [[ ${1:-} == --copilot-only ]]; then exit "$skill_status"; fi
 fi

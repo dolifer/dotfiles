@@ -43,3 +43,5 @@ by an older tm come in with `tm import <folder> --dry-run`, then `tm import
   completion because each can replace the file with a stub.
 - For a request to run the task autonomously, load `tm:tm-run` (or `tm-run`)
   with the task ID. A status or planning request never starts workers.
+- To learn from a finished task (analyse it and propose fixes), load `tm:tm-learn`
+  (or `tm-learn`) with the task ID.

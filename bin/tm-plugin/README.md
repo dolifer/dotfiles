@@ -15,7 +15,7 @@ Claude Code and Codex use the same CLI, configuration and `~/.tm` store. Codex u
 
 ## GitHub Copilot
 
-From the dotfiles checkout, run `bash scripts/tm-plugin.sh --copilot-only` with Deno installed. This builds `~/.local/bin/tm` and links the `tm` and `tm-run` skills under `~/.copilot/skills`. The normal installer links them when the `copilot` CLI is on `PATH`. Keep the checkout in place and `~/.local/bin` on `PATH`.
+From the dotfiles checkout, run `bash scripts/tm-plugin.sh --copilot-only` with Deno installed. This builds `~/.local/bin/tm` and links the `tm`, `tm-run` and `tm-learn` skills under `~/.copilot/skills`. The normal installer links them when the `copilot` CLI is on `PATH`. Keep the checkout in place and `~/.local/bin` on `PATH`.
 
 Copilot loads the task-management skill for ordinary `tm` requests and `tm-run` for autonomous coordination. The coordinator uses `tm run <id> --json --max 1` and Copilot's native subagent delegation when available. The Claude pane and transcript reports remain Claude-specific; the [context governor](#context-governor) covers Copilot too, through `tm hook`.
 
@@ -316,6 +316,12 @@ On by default: every session gets compact, action-first response rules (from `AD
 On by default: every session also gets a few token-budget rules (`WORK_RULES` in `hooks/register.tsx`): run multi-file reviews as an agent with subagents, read each file once, never move files by printing base64, keep command output small. They come from what `/tm-audit` kept finding. Turn off with `/tm-config workRules off`.
 
 `/tm-audit` checks the current session for: re-reads after edit, repeat reads of an unchanged file (Read or `cat`/`sed -n`/`head`), the same command run twice, sleep-wait loops, ToolSearch repeats, and base64 or large byte ranges printed into the transcript. Sleeps in code being written, sampling loops and retries with backoff don't count.
+
+## Learning from a finished task
+
+`/tm-learn <id>` (the `tm-learn` skill, in Claude Code, Codex and Copilot) reads the completion report and names at most five causes of waste or retries with their evidence. Each gets a fix as a diff: tm config or routing, the project's CLAUDE.md, or tm's own prompts and rules. It asks about each one, applies only the approved ones and never commits or pushes. Transcript findings (`tm analyse`, the audit) cover Claude sessions only.
+
+`tm learn` keeps the record in `~/.tm/learn.jsonl`, and a rejected fix is not offered again. A fix is matched by its cause and target, not its wording; a CLAUDE.md rejection holds for that project only. To get a fix offered again, record it as accepted (`tm learn <id> accept <cause> <target> "<change>"`) or delete its line.
 
 ## Configuration
 

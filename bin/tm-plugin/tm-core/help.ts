@@ -30,6 +30,7 @@ const WORK = `While working
   /tm-note <text>                 add a note to the active step
   /tm-handoff                     write the handoff doc now
   /tm-checkpoint <line>           log one line and save a new handoff
+  /tm-learn <id>                  finished task: propose fixes, apply the ones you approve
   /tm-resume <id>                 in a fresh session: attach and load the task`
 
 const SPEC = `Spec

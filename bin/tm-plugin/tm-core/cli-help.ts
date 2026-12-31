@@ -41,6 +41,7 @@ export const COMMANDS: Readonly<Record<string, readonly [string, string]>> = {
   import:     ["[<folder>] [--dry-run]", "copy tasks from an old per-folder task folder into the store"],
   serve:      ["", "local dashboard on port 7373"],
   token:      ["", "print the serve token"],
+  learn:      ["<task-id> [offer <file|-> | accept|reject <cause> <target> <change>]", "proposed fixes for a finished task: what was rejected, what to ask, record a decision"],
   analyse:    ["[<task-id>]", "session efficiency report (also: analyze)"],
   version:    ["", "version of this tm, from git (also: --version, -v)"],
   update:     ["", "get the newest dotfiles, rebuild tm and refresh the Claude, Codex and Copilot parts"],
