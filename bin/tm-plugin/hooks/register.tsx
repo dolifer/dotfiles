@@ -247,7 +247,7 @@ async function loadConfig(read: (p: string) => Promise<string>, home: string): P
 }
 
 type Told = { readonly why: string; readonly next: string }
-const BY_USER: Told = { why: "The user resumed a tm task.", next: "Act on an ACTION line if there is one, then wait for the user's next message." }
+const BY_USER: Told = { why: "The user resumed a tm task.", next: "Act on an ACTION line if there is one. Start no work on the step until the user says so." }
 
 // Attaches the task to this session. text is for the person, context for the model
 async function resumeTask($: EngineInterface, target: string, told = BY_USER): Promise<{ ok: boolean; text: string; context: string }> {
@@ -265,29 +265,21 @@ async function resumeTask($: EngineInterface, target: string, told = BY_USER): P
 }
 
 // An Orca native chat keeps the session id it started the chat with: after /clear it drops what the new session
-// says and resumes the old one with its whole history. So there tm compacts, which keeps the id. A terminal in Orca
-// is not such a chat.
+// says and resumes the old one with its whole history. So there tm stops, and the user starts a new chat. A terminal
+// in Orca is not such a chat.
 const isOrcaChat = async ($: EngineInterface) => !!await $.env.get("ORCA_STRUCTURED_SESSION")
 
-// Clears the conversation (an Orca chat: compacts it), then resumes the task in it. Only from a timer: /clear waits
-// for the turn or command that asks for it. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
+// Clears the conversation, then resumes the task in it. Never in an Orca chat. Only from a timer: /clear waits for
+// the turn or command that asks for it. Not through /tm-resume: a plugin's own hooks do not answer the commands it runs.
 // Returns what failed and what to type, or null. A failed clear leaves the session on its old task.
 // /clear answers before the new conversation's start hook has put back the folder and settings, so it waits for that.
 let sessionStarted = () => {}
 async function clearAndResume($: EngineInterface, id: string, told = BY_USER): Promise<string | null> {
-  const isChat = await isOrcaChat($)
   let isCleared = false
   try {
-    if (isChat) {
-      const { skip } = await $.session.compact({ instructions: `tm resumes ${id} from its handoff right after this: keep the summary short.` })
-      if (skip !== undefined) throw new Error(`the compaction was skipped: ${skip}`)
-      // as a /clear does: the closed steps are counted from here
-      update($, closedSeen, () => ({ task: "", closed: 0 }))
-    } else {
-      const started = new Promise<void>(resolve => { sessionStarted = resolve })
-      await $.command.run({ command: "clear" })
-      await Promise.race([started, $.clock.sleep(5000)])
-    }
+    const started = new Promise<void>(resolve => { sessionStarted = resolve })
+    await $.command.run({ command: "clear" })
+    await Promise.race([started, $.clock.sleep(5000)])
     isCleared = true
     const r = await resumeTask($, id, told)
     if (!r.ok) throw new Error(r.text)
@@ -295,7 +287,7 @@ async function clearAndResume($: EngineInterface, id: string, told = BY_USER): P
     await $.session.append({ message: { type: "system", content: [{ type: "text", text: r.text }] } })
     return null
   } catch (err) {
-    return `${err instanceof Error ? err.message : err}. Run ${isCleared ? "" : `${isChat ? "/compact" : "/clear"}, then `}/tm-resume ${id}`
+    return `${err instanceof Error ? err.message : err}. Run ${isCleared ? "" : "/clear, then "}/tm-resume ${id}`
   }
 }
 
@@ -386,7 +378,7 @@ const CONTROL_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode", "SendMessage",
 function stopText(o: Overflow, isChat: boolean): string {
   return `tm context governor: this conversation holds ${commas(o.tokens)} tokens, over its ${o.isHard ? "hard" : "soft"} limit${o.isHard ? "" : ", and a step has just closed"}. ` +
     "This call was refused and no part of it ran. Start no more work; tm commands still run, except tm run. End your turn now with one line on where you stopped. " +
-    `tm then writes the handoff, ${isChat ? "compacts" : "clears"} the conversation and continues ${o.task.id} here.`
+    (isChat ? `tm then writes the handoff, and ${o.task.id} goes on in a new chat.` : `tm then writes the handoff, clears the conversation and continues ${o.task.id} here.`)
 }
 
 // Gives up until a step closes, the conversation changes or /tm-governor on. Claude says why: a chat app may show
@@ -395,6 +387,15 @@ async function holdGovernor($: EngineInterface, id: string, closed: number, text
   update($, governorHeld, () => heldKey(id, closed))
   $.ui.toast(text, { place: "bar", key: "tm-governor" })
   await $.prompt.submit({ text: `Message from tm for the user. Reply with exactly this text and use no tool:\n\n${text}` }).catch(() => null)
+}
+
+// After a resume the user asked for: a short summary and a question. Only the context governor goes on by itself.
+async function askToGoOn($: EngineInterface, id: string) {
+  try {
+    await $.prompt.submit({ text: `Message from tm for the user: ${id} is resumed. Act on an ACTION line if there is one. Then reply with at most four short lines: the task, the step (n of m), where it stopped, and what waits for the user. End by asking whether to go on.` })
+  } catch (err) {
+    $.ui.toast(`${id} is resumed, but no turn started: ${err instanceof Error ? err.message : err}. Send a message to continue`, { place: "bar", key: "tm-active" })
+  }
 }
 
 // Once the hook or command that asks for it is over
@@ -415,8 +416,11 @@ async function restart($: EngineInterface, o: Overflow, turn: number, hasHandoff
     const handoff = await doWriteHandoff($, slug, id, activeStep)
     if (await isLate()) return
     if (!handoff.isWritten) {
-      return holdGovernor($, id, o.closed, `${id}: the context is full (${commas(o.tokens)} tokens), but no new handoff could be written, so nothing was ${await isOrcaChat($) ? "compacted" : "cleared"}: ${handoff.text.split("\n")[0]}. Run /tm-governor on to try again, or /tm-handoff, /clear and /tm-resume ${id}.`)
+      return holdGovernor($, id, o.closed, `${id}: the context is full (${commas(o.tokens)} tokens), but no new handoff could be written, so nothing was cleared: ${handoff.text.split("\n")[0]}. Run /tm-governor on to try again, or /tm-handoff, then /tm-resume ${id} in a new conversation.`)
     }
+  }
+  if (await isOrcaChat($)) {
+    return holdGovernor($, id, o.closed, `${id}: the context is full (${commas(o.tokens)} tokens) and the handoff is saved. Start a new chat and type /tm-resume ${id}.`)
   }
   await $.store.set(restartKey(id), { closed: o.closed, restarts: await restartsSince($, id, o.closed) + 1 })
 
@@ -425,20 +429,15 @@ async function restart($: EngineInterface, o: Overflow, turn: number, hasHandoff
   const isRun = auto === "auto-task" && !!spec && specState(spec) === "approved"
   const task = await loadTask((p) => $.fs.read(p), await homeDir($), slug) ?? o.task
   const step = task.activeStep
-  // guided and auto-step: the user starts the next step
-  const isWaiting = o.hasClosed && !isRun
-  const done = await isOrcaChat($) ? "compacted" : "cleared"
   const failed = await clearAndResume($, id, {
-    why: `tm ${done} the conversation because its context was full, and resumed the task.`,
-    next: `Begin your reply with this line: "tm: the context was full (${commas(o.tokens)} tokens), so the conversation was ${done}. Now at ${id}, step ${step}."\n` +
+    why: `tm cleared the conversation because its context was full, and resumed the task.`,
+    next: `Begin your reply with this line: "tm: the context was full (${commas(o.tokens)} tokens), so the conversation was cleared. Now at ${id}, step ${step}."\n` +
       "Act on an ACTION line if there is one. If the handoff waits for a decision of the user, ask for it and stop.",
   })
   if (failed) return holdGovernor($, id, o.closed, `${id}: the handoff is saved, but the restart failed: ${failed}.`)
   try {
     if (isRun) await $.command.run({ command: "tm:tm-run", args: id })
-    else await $.prompt.submit({ text: isWaiting
-      ? `A step of ${id} was closed. Tell the user that step ${step} is next and wait for their go-ahead.`
-      : `Continue step ${step} of ${id} from its handoff.` })
+    else await $.prompt.submit({ text: `Continue step ${step} of ${id} from its handoff.` })
   } catch (err) {
     $.ui.toast(`${id} is resumed, but no turn started: ${err instanceof Error ? err.message : err}. Send a message to continue`, { place: "bar", key: "tm-governor" })
   }
@@ -668,7 +667,7 @@ async function runDone($: EngineInterface): Promise<Reply> {
     $.clock.after(0, () => { void offerAnalysis($, id, cwd) })
     return { text: `✓ ${task.id} complete — all ${task.steps.length} steps done.${extra}\n${handoff}${await statusBlock($, slug)}${reportText(done.out)}` }
   }
-  return { text: `✓ Step ${task.activeStep} done.\n${handoff}${await statusBlock($, slug)}${over?.act === "stop" ? `\nThe context holds ${commas(over.tokens)} tokens: the conversation is ${await isOrcaChat($) ? "compacted" : "cleared"} and ${task.id} resumed here.` : ""}` }
+  return { text: `✓ Step ${task.activeStep} done.\n${handoff}${await statusBlock($, slug)}${over?.act === "stop" ? `\nThe context holds ${commas(over.tokens)} tokens: ${await isOrcaChat($) ? `start a new chat and type /tm-resume ${task.id}` : `the conversation is cleared and ${task.id} resumed here`}.` : ""}` }
 }
 
 async function runHandoff($: EngineInterface): Promise<Reply> {
@@ -708,6 +707,7 @@ async function runResume($: EngineInterface, e: Typed): Promise<Reply> {
   if (await isOtherTask($, target)) return runSwitch($, { ...e, args: target })
   const r = await resumeTask($, target)
   if (!r.ok) return { text: `Not resumed: ${r.text}` }
+  $.clock.after(0, () => { void askToGoOn($, target) })
   return { text: r.text, isTextDisplayOnly: true, context: [r.context] }
 }
 
@@ -739,11 +739,12 @@ async function runSwitch($: EngineInterface, e: Typed): Promise<Reply> {
 
   mainTurn++   // ends a restart already on its way
   const saved = currentId ? `${currentId}: ${handoff}\n` : ""
-  // a compacted chat still holds this task, and a chat takes one task: only the user's /clear starts a new one
-  if (await isOrcaChat($)) return { text: `${saved}Not switched: tm cannot clear an Orca chat. Type /clear, then /tm-resume ${entry.id}.` }
+  // a chat takes one task, and tm cannot clear an Orca chat
+  if (await isOrcaChat($)) return { text: `${saved}Not switched: start a new chat and type /tm-resume ${entry.id}.` }
   $.clock.after(0, () => {
-    void clearAndResume($, entry.id).then((failed) =>
-      failed && $.ui.toast(`switch to ${entry.id} failed: ${failed}`, { place: "bar", key: "tm-active" }))
+    void clearAndResume($, entry.id).then((failed) => failed
+      ? $.ui.toast(`switch to ${entry.id} failed: ${failed}`, { place: "bar", key: "tm-active" })
+      : askToGoOn($, entry.id))
   })
   return { text: `${saved}Switching to ${entry.id}: ${entry.title}. The conversation is cleared, then the task is resumed here.` }
 }

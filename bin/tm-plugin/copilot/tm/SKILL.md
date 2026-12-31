@@ -14,7 +14,8 @@ by an older tm come in with `tm import <folder> --dry-run`, then `tm import
 <folder>`, when the user asks.
 
 - A fresh session starts with `tm resume <id>`: Copilot holds no current task, so always name it. it prints the task and
-  what changed since the handoff. Follow its ACTION line before other work.
+  what changed since the handoff. Follow its ACTION line first. Then give a short
+  summary (task, step n of m, where it stopped) and ask whether to go on.
 - After a milestone (commit, decision, finding, rejected approach) run
   `tm checkpoint <id> --handoff-stdin "<one line>"` with the new handoff on
   stdin (`## Decisions made`, `## Traps to avoid`, `## Files touched`,

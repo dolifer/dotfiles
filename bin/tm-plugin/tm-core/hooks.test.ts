@@ -187,6 +187,10 @@ out.usage = [(await command("tm-resume", s, "")).text, (await command("tm-checkp
 out.unknown = await command("tm-resume", s, "TM-999")
 out.flag = await command("tm-resume", s, "--task=TM-001")
 out.resume = await command("tm-resume", s, "TM-001")
+s.prompts.length = 0
+await s.later()
+await s.idle()
+out.asked = [...s.prompts]
 out.attached = [task(s), pointers()]
 s.reply = { isAnswered: true, text: "## Decisions made\\n- from the fork\\n\\n## Next step\\nGo on." }
 out.saved = (await command("tm-checkpoint", s, "--task=TM-9 stays text")).text
@@ -465,12 +469,9 @@ const restart = async () => {
 }
 const out = {}
 out.deny = await restart()
-out.restart = [s.ran.length, s.compacted.length, task(s), pointers(), s.rows[0].content[0].text, [...s.prompts]]
-s.compaction = { skip: "vetoed" }
-s.reply.text = s.reply.text.replace("- chat", "- again")
+out.restart = [s.ran.length, s.compacted.length, task(s), pointers(), [...s.prompts]]
 s.prompts.length = 0
-await restart()
-out.skipped = s.prompts
+out.again = [await restart(), s.prompts.length]
 s.later = undefined
 out.switch = [(await command("tm-switch", s, "TM-002")).text, s.later === undefined, s.ran.length, task(s)]
 console.log(JSON.stringify(out))
@@ -505,6 +506,7 @@ Deno.test("[hooks] /tm-checkpoint saves line and handoff, /tm-resume loads the t
 
   assertEquals(out.resume.text.split("\n").slice(0, 2), ["Task TM-001 — Hooked  [active]", "Attached to this session."])
   assertEquals(out.resume.isTextDisplayOnly, true)
+  assert(out.asked.length === 1 && out.asked[0].includes("TM-001 is resumed") && out.asked[0].includes("asking whether to go on"), String(out.asked))
   assert(out.resume.context[0].includes("## Steps") && out.resume.context[0].includes("# Since the handoff"), out.resume.context[0])
   assertEquals(out.attached, ["TM-001", { s1: "TM-001" }])
 
@@ -568,7 +570,7 @@ Deno.test("[hooks] the context governor: soft, hard, waiting, pause, failures", 
   assert(out.softDeny.includes("soft limit, and a step has just closed"), out.softDeny)
   assertEquals([out.softTimer, out.soft.ran, out.soft.task, out.soft.asked], [true, ["clear"], "TM-001", 1])
   assert(out.soft.handoff.includes("- soft"), out.soft.handoff)
-  assert(out.soft.prompts.length === 1 && out.soft.prompts[0].includes("Tell the user that step 2 is next and wait"), out.soft.prompts[0])
+  assert(out.soft.prompts.length === 1 && out.soft.prompts[0] === "Continue step 2 of TM-001 from its handoff.", out.soft.prompts[0])
   assert(out.soft.rows[0].includes("# Task TM-001") && out.soft.rows[0].includes('Begin your reply with this line: "tm: the context was full (130,000 tokens)'), out.soft.rows[0])
   assertEquals(out.soft.store, { "governor:TM-001": { closed: 1, restarts: 1 } })
 
@@ -603,19 +605,19 @@ Deno.test("[hooks] the context governor: soft, hard, waiting, pause, failures", 
 
   assert(out.done.includes("the conversation is cleared and TM-001 resumed here"), out.done)
   assertEquals([out.afterDone.ran, out.afterDone.asked, out.afterDone.prompts.length], [["clear"], 1, 1])
-  assertEquals([out.hardClosed.ran, out.hardClosed.prompts], [["clear"], ["A step of TM-001 was closed. Tell the user that step 5 is next and wait for their go-ahead."]])
+  assertEquals([out.hardClosed.ran, out.hardClosed.prompts], [["clear"], ["Continue step 5 of TM-001 from its handoff."]])
   assertEquals([out.run.ran, out.run.prompts], [["clear", "tm:tm-run TM-001"], []])
 })
 
-Deno.test("[hooks] an Orca chat is compacted, never cleared; another task waits for the user's /clear", async () => {
+Deno.test("[hooks] an Orca chat is never cleared or compacted: the run stops and asks for a new chat", async () => {
   const out = await play(ORCA_CHAT)
-  assert(out.deny.includes("compacts the conversation"), out.deny)
-  const [ran, compacted, held, pointers, forClaude, prompts] = out.restart
-  assertEquals([ran, compacted, held, pointers], [0, 1, "TM-001", { s1: "TM-001" }])
-  assert(forClaude.includes("# Task TM-001") && forClaude.includes("so the conversation was compacted"), forClaude)
-  assertEquals(prompts, ["Continue step 1 of TM-001 from its handoff."])
-  assert(out.skipped[0].includes("the compaction was skipped: vetoed. Run /compact, then /tm-resume TM-001"), out.skipped[0])
-  assert(out.switch[0].includes("Not switched") && out.switch[0].includes("Type /clear, then /tm-resume TM-002"), out.switch[0])
+  assert(out.deny.includes("goes on in a new chat"), out.deny)
+  const [ran, compacted, held, pointers, prompts] = out.restart
+  assertEquals([ran, compacted, held, pointers, prompts.length], [0, 0, "TM-001", { s1: "TM-001" }, 1])
+  assert(prompts[0].includes("Start a new chat and type /tm-resume TM-001"), prompts[0])
+  // said once: the governor holds until a step closes
+  assertEquals(out.again, [null, 0])
+  assert(out.switch[0].includes("Not switched") && out.switch[0].includes("start a new chat and type /tm-resume TM-002"), out.switch[0])
   assertEquals(out.switch.slice(1), [true, 0, "TM-001"])
 })
 
